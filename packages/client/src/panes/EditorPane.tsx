@@ -23,6 +23,7 @@ import { Icon } from '../ui/icons';
 import { editorLayoutOptions, observeEditorWidth } from './editor-layout';
 import { focusEditor, registerEditor, unregisterEditor } from './editor-registry';
 import { onGoto, takeGoto } from './editor-goto';
+import { onTabFocusRequest, takeTabFocus } from '../session/tab-focus';
 
 const AUTOSAVE_MS = 2000;
 
@@ -65,6 +66,8 @@ interface EditorPaneProps {
    * buffer. A host that previews the tab pins it on this.
    */
   onSaved?: (() => void) | undefined;
+  /** The tab a focus request names, when `tabId` is not it (a file passes its path as `tabId`). */
+  focusKey?: string | undefined;
 }
 
 /** `clean`: nothing to write. `started`: a PUT began. `queued`: one is in flight, re-run after it. */
@@ -78,6 +81,7 @@ export const EditorPane = ({
   filePath,
   onSaveError,
   onSaved,
+  focusKey = tabId,
 }: EditorPaneProps) => {
   const hostRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -305,6 +309,18 @@ export const EditorPane = ({
     window.addEventListener('keydown', onKey, { capture: true });
     return () => window.removeEventListener('keydown', onKey, { capture: true });
   }, [active]);
+
+  // The tab was just chosen or created: take the keyboard once Monaco exists, which for a new
+  // editor is after the fetch and the lazy chunk. `active` is false while hidden and in Read view.
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!active || state !== 'ready' || !editor) return;
+    const take = () => {
+      if (takeTabFocus(focusKey)) editor.focus();
+    };
+    take();
+    return onTabFocusRequest(take);
+  }, [active, state, focusKey]);
 
   return (
     <div className="pane-frame" data-testid={`editor-pane-${tabId}`}>

@@ -30,6 +30,7 @@ import { WsClient } from '../lib/ws';
 import { downloadFromServer } from './download';
 import { wsUrlFor } from '../session/session-url';
 import type { PaneApi, SplitRegistry } from '../session/SplitFocusContext';
+import { onTabFocusRequest, takeTabFocus } from '../session/tab-focus';
 
 /** How long a pane evicted by a move waits for the broadcast that moves its tab away before it
  *  offers Take back: App's hold on an unconfirmed move (`OPTIMISTIC_MOVE_MS`) has the same bound. */
@@ -244,6 +245,18 @@ export const TerminalPane = ({
   const instanceRef = useRef(instance);
   instanceRef.current = instance;
   const wrapRef = useRef<HTMLDivElement>(null);
+
+  // The tab was just chosen (a pill, a chord): take the keyboard. A switch between two terminals of
+  // this pane keeps the same xterm, so nothing else would move focus off the pill that was clicked.
+  // The exit overlay's button keeps focus while it is up: it is the only way out of that state.
+  useEffect(() => {
+    if (!instance || exited || detached) return;
+    const take = () => {
+      if (takeTabFocus(sessionId)) instance.focus();
+    };
+    take();
+    return onTabFocusRequest(take);
+  }, [instance, sessionId, exited, detached]);
 
   const onUploaded = useCallback(() => {
     if (!resolveMobileMode(settingsRef.current.mobileMode)) instanceRef.current?.focus();

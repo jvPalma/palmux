@@ -20,6 +20,7 @@ import {
 } from '../settings/settings';
 import { Icon } from '../ui/icons';
 import { hasGoto, requestGoto, resetEditorGoto } from './editor-goto';
+import { requestTabFocus, resetTabFocus } from '../session/tab-focus';
 
 // ── fake monaco ───────────────────────────────────────────────────────────────
 let value = '';
@@ -588,5 +589,74 @@ describe('EditorPane over a file path', () => {
     // the blank surface this message exists to prevent.
     expect(await screen.findByTestId('editor-load-error')).toHaveTextContent('9000000 bytes');
     expect(fakeMonaco.editor.create).not.toHaveBeenCalled();
+  });
+});
+
+// A new editor (Ctrl+Alt+N, the chooser) or a chosen editor pill takes the keyboard once Monaco
+// exists, which for a new one is after the fetch and the lazy chunk.
+describe('EditorPane keyboard focus', () => {
+  beforeEach(() => resetTabFocus());
+
+  it('takes the keyboard once Monaco is ready, when its tab was asked for', async () => {
+    requestTabFocus('6');
+    render(<EditorPane tabId="6" active onDirtyChange={vi.fn()} />);
+    await screen.findByText('saved');
+    expect(fakeEditor.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('takes it at once when already loaded and shown', async () => {
+    await renderPane();
+    expect(fakeEditor.focus).not.toHaveBeenCalled();
+    requestTabFocus('6');
+    expect(fakeEditor.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('a hidden editor leaves the keyboard alone, then takes it when shown', async () => {
+    requestTabFocus('6');
+    const { rerender } = render(<EditorPane tabId="6" active={false} onDirtyChange={vi.fn()} />);
+    await screen.findByText('saved');
+    expect(fakeEditor.focus).not.toHaveBeenCalled();
+    rerender(<EditorPane tabId="6" active onDirtyChange={vi.fn()} />);
+    expect(fakeEditor.focus).toHaveBeenCalledTimes(1);
+  });
+
+  // A file tab passes its path as `tabId`; the request names the tab. Read view has no input.
+  const serveJson = (path: string) =>
+    fetchMock.mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ text: 'x', path, size: 1 }),
+    }));
+
+  it('a file tab in Read leaves the keyboard alone', async () => {
+    serveJson('/p/a.md');
+    requestTabFocus('9');
+    render(
+      <FileTabPane
+        tabId="9"
+        path="/p/a.md"
+        focused
+        onChangePath={vi.fn()}
+        onDirtyChange={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(fakeMonaco.editor.create).toHaveBeenCalled());
+    expect(screen.getByTestId('file-pane-read').getAttribute('data-active')).toBe('true');
+    expect(fakeEditor.focus).not.toHaveBeenCalled();
+  });
+
+  it('a file tab that opens in Edit answers to its tab id, not its path', async () => {
+    serveJson('/p/a.ts');
+    requestTabFocus('9');
+    render(
+      <FileTabPane
+        tabId="9"
+        path="/p/a.ts"
+        focused
+        onChangePath={vi.fn()}
+        onDirtyChange={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(fakeEditor.focus).toHaveBeenCalledTimes(1));
   });
 });

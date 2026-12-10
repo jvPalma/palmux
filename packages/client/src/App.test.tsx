@@ -15,6 +15,7 @@ import { fileReviewUrl, type CliGoto, type CliResultEntry } from '@palmux/shared
 import { hasGoto, resetEditorGoto, takeGoto } from './panes/editor-goto';
 import { App, shouldRestoreKeyboard, type DrawerCloseOptions } from './App';
 import { GROUP_DND_TYPE, TAB_DIRTY_DND_TYPE, TAB_DND_TYPE } from './session/SessionTabs';
+import { resetTabFocus, takeTabFocus } from './session/tab-focus';
 import type { SessionDrawer as SessionDrawerComponent } from './session/SessionDrawer';
 import type { DrawerDrop } from './session/drawer-tree';
 import type { PaneApi, SlotId, SplitRegistry } from './session/SplitFocusContext';
@@ -176,6 +177,8 @@ const paneApiFake = vi.hoisted(() => ({
   typed: [] as string[],
   /** The panes (by slot) a picker was opened on: which terminal an Upload reached. */
   pickers: [] as string[],
+  /** How many times a pane was asked to re-rasterise its glyphs. */
+  fontRefreshes: 0,
 }));
 const UploadingPaneApi = (p: { registry: SplitRegistry; slot: SlotId; sessionId: string }) => {
   const { openPicker, openImagePicker } = useFileUpload({
@@ -207,7 +210,7 @@ const UploadingPaneApi = (p: { registry: SplitRegistry; slot: SlotId; sessionId:
       focus: noop,
       blur: noop,
       refit: () => void paneApiFake.refits++,
-      refreshFont: noop,
+      refreshFont: () => void paneApiFake.fontRefreshes++,
       refreshTheme: noop,
       exportScrollback: () => null,
       copyLastOutput: () => null,
@@ -394,6 +397,15 @@ vi.mock('./panes/monaco-loader', () => ({ getMonaco: () => monacoFake.monaco }))
 
 // Reload is the one thing here that would navigate the test page away.
 const { reloadApp } = vi.hoisted(() => ({ reloadApp: vi.fn(() => Promise.resolve()) }));
+// The font stacks App asked to fetch; the fetch itself is the browser's.
+const fontsSpy = vi.hoisted(() => ({ stacks: [] as string[] }));
+vi.mock('./settings/fonts', async (orig) => ({
+  ...(await orig<typeof import('./settings/fonts')>()),
+  loadFontStack: (stack: string) => {
+    fontsSpy.stacks.push(stack);
+    return Promise.resolve();
+  },
+}));
 vi.mock('./settings/app-reload', async (orig) => ({
   ...(await orig<typeof import('./settings/app-reload')>()),
   reloadApp,
@@ -606,6 +618,46 @@ const TWO_COLUMNS = JSON.stringify({
   },
   focused: 'p0',
   nextId: 2,
+});
+
+describe('server fonts', () => {
+  const face = (family: string) => ({ family, weight: 400, style: 'normal', url: '/fonts/a.ttf' });
+  beforeEach(() => {
+    fontsSpy.stacks = [];
+    paneApiFake.fontRefreshes = 0;
+    paneApiFake.enabled = true;
+  });
+  afterEach(() => {
+    paneApiFake.enabled = false;
+  });
+
+  it('fetches the terminal faces once the server lists its fonts, then re-rasterises every pane', async () => {
+    setup(['0', '1']);
+    splitVia('1');
+    expect(fontsSpy.stacks).toEqual([]);
+    send({ type: 'fonts', fonts: [face('Hack Nerd Font')] });
+    await waitFor(() => expect(paneApiFake.fontRefreshes).toBe(2));
+    expect(fontsSpy.stacks).toEqual([expect.stringContaining(DEFAULTS.fontFamily)]);
+  });
+
+  it('fetches again, and re-rasterises again, when the font family changes', async () => {
+    setup(['0']);
+    send({ type: 'fonts', fonts: [face('Hack Nerd Font')] });
+    await waitFor(() => expect(paneApiFake.fontRefreshes).toBe(1));
+    send({
+      type: 'settings',
+      settings: { ...DEFAULTS, fontFamily: '"Hack Nerd Font", monospace' },
+    });
+    await waitFor(() => expect(paneApiFake.fontRefreshes).toBe(2));
+    expect(fontsSpy.stacks.at(-1)).toContain('"Hack Nerd Font", monospace');
+  });
+
+  it('fetches when the only server face is the symbols fallback, which the picker does not list', async () => {
+    setup(['0']);
+    send({ type: 'fonts', fonts: [face('Noto Sans Symbols2')] });
+    await waitFor(() => expect(paneApiFake.fontRefreshes).toBe(1));
+    expect(fontsSpy.stacks).toHaveLength(1);
+  });
 });
 
 describe('editor groups', () => {
@@ -7373,15 +7425,25 @@ describe('Source Control keys and comments in the app', () => {
     it('are left to the terminal when no review is the focused tab', () => {
       render(<App />);
       broadcast(['0']);
+      // Ctrl+Alt+N and its Shift are not here: off a review they open a new tab (below).
       for (const init of [
         { key: 'j', ...CTRL_ALT },
         { key: 'J', ...CTRL_ALT, shiftKey: true },
-        { key: 'n', ...CTRL_ALT },
-        { key: 'N', ...CTRL_ALT, shiftKey: true },
         { key: 'Enter', ...CTRL_ALT },
       ]) {
         expect(press(init), JSON.stringify(init)).toBe(false);
       }
+    });
+
+    // Owner, 2026-12-02: the review's next/previous file chords open a new editor / a new
+    // terminal on any other tab.
+    it('Ctrl+Alt+N opens a new editor tab and Ctrl+Alt+Shift+N a new terminal off a review', () => {
+      render(<App />);
+      broadcast(['0']);
+      expect(press({ key: 'n', ...CTRL_ALT })).toBe(true);
+      expect(server().created).toEqual([{ kind: 'editor' }]);
+      expect(press({ key: 'N', ...CTRL_ALT, shiftKey: true })).toBe(true);
+      expect(panes()).toEqual([{ slot: 'p0', session: '1', focused: false }]);
     });
 
     it('reach the review that is the focused tab, each its own action', async () => {
@@ -7401,6 +7463,8 @@ describe('Source Control keys and comments in the app', () => {
       expect(api.prevFile).toHaveBeenCalledTimes(1);
       expect(press({ key: 'Enter', ...CTRL_ALT })).toBe(true);
       expect(api.reviewCurrent).toHaveBeenCalledTimes(1);
+      // On a review the shared chords are the review's: no new tab.
+      expect(server().created).toEqual([]);
     });
 
     it('Alt+Z is left to xterm on a terminal', () => {
@@ -10448,5 +10512,38 @@ describe('palmux open and palmux git', () => {
       expect(stored()).toMatchObject({ scmRepos: [REPO], scmActiveRepo: REPO });
       expect(screen.queryByTestId('dock')).toBeNull();
     });
+  });
+});
+
+// Owner, 2026-12-02: a chosen or new tab takes the keyboard, so a terminal needs no extra click.
+// The panes are mocked here; what App owes them is the request (see `session/tab-focus.ts`).
+describe('a chosen tab takes the keyboard', () => {
+  const press = (init: KeyboardEventInit): boolean => !fireEvent.keyDown(window, init);
+  const CTRL_ALT = { ctrlKey: true, altKey: true } as const;
+  beforeEach(() => resetTabFocus());
+
+  it('a pill click asks for it', () => {
+    setup();
+    clickTab('1');
+    expect(takeTabFocus('1')).toBe(true);
+  });
+
+  it('a new terminal from the chord asks at once, a new editor when the server answers', () => {
+    render(<App />);
+    broadcast(['0']);
+    expect(press({ key: 'N', ...CTRL_ALT, shiftKey: true })).toBe(true);
+    expect(takeTabFocus('1')).toBe(true);
+    expect(press({ key: 'n', ...CTRL_ALT })).toBe(true);
+    expect(takeTabFocus('2')).toBe(false);
+    send({ type: 'tabCreated', id: '2' });
+    expect(takeTabFocus('2')).toBe(true);
+  });
+
+  // An Explorer or Source Control preview, a CLI open: the tab is shown and focus stays put.
+  it('a tab this window did not choose asks nothing', () => {
+    render(<App />);
+    broadcast(['0']);
+    send({ type: 'tabCreated', id: '2' });
+    expect(takeTabFocus('2')).toBe(false);
   });
 });

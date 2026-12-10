@@ -249,6 +249,34 @@ distinct browser rules break it in ways that all look identical (a blank frame, 
    `/ws`, i.e. reach the shell. It only ever reaches loopback ports on the palmux host, so it trusts
    what you already chose to run there. `/artifacts/*` keeps the opaque origin.
 
+**App shortcuts work inside a PROXIED frame, and only there.** A key typed in an iframe fires in the
+frame's window and never reaches the app's, so Ctrl+Alt+D (dictation) and every other chord did nothing
+while a web page had focus (reported 2026-12-02). `WebPane`'s `onLoad` adds the app's own keybinding
+handler (`forwardKeydown`, `keybindings/useKeybindings.ts`, a stable identity, so a repeat add is a no-op)
+to the frame's window on every load, because each load is a new window. Only a same-origin frame can take
+it, which is a proxied loopback page; a cross-origin site and an opaque `/artifacts/*` frame throw a
+SecurityError, which is caught, and keep their keys: no page can listen to another origin's keyboard. A
+chord the app runs is TAKEN from the framed app (`preventDefault` + `stopPropagation` in its window's
+capture phase), exactly as on the app's own window; an unbound or unwired key stays the page's.
+A pane that stops being shown blurs its frame (`visible`, from `PaneHost`'s `shown`): a forwarded chord
+that switched tabs left focus in the hidden frame, and the next keys reached the hidden page (measured).
+
+**A chosen tab takes the keyboard** (owner, 2026-12-02: "no extra click"). A pill click (`chooseTab`), a
+chooser create and Ctrl+Alt+N / Ctrl+Alt+Shift+N (`createChosenTab`, `createTab(spec, true)`) park a
+request in `session/tab-focus.ts`, and the pane showing that tab takes it once it can: `TerminalPane`
+focuses its xterm (a switch between two terminals of one pane keeps the same xterm, which is why focus
+used to stay on the pill), `EditorPane` focuses Monaco once it is `ready` and `active` (a server kind's id
+arrives in `tabCreated`, so App asks then, within `FOCUS_CREATE_MS`). A file tab answers to its tab id
+through `focusKey`, and only in Edit. A request is taken once, replaced by a newer one, and dropped by any
+`pointerdown` or by focus landing in another text field (not an `.xterm` or `.monaco-editor` surface), so
+a pane that is ready late never takes the keyboard from where the user went meanwhile. Measured: a
+double-click on a terminal's pill while an editor was shown let the terminal, mounting after the rename
+input took focus, take it back.
+What does NOT ask: an Explorer, Source Control or CLI open (focus stays in the list, as VS Code's preview
+does; known gap: a request no pane took, for a web tab or a file in Read, lives until the next press, so a
+keyboard-only open that swaps that same preview tab to a file in Edit takes the keyboard), a tab a broadcast shows, a web pane (its frame would take the app's chords; see above), the exit
+overlay (its button keeps focus) and the mobile layer, where `#mobile-kbd` is the keyboard.
+
 **Terminal panes (desktop split) + de-singletonized terminal.** The terminal is NOT a singleton:
 each on-screen terminal is a `terminal/TerminalPane.tsx` owning its own xterm + data
 `/ws?session=<id>` socket + replay-suppression + DA/DSR report gate (per-document `hasFocus()`,
@@ -1496,7 +1524,13 @@ Sorting is case-insensitive but PUNCTUATION-SIGNIFICANT: `localeCompare` at base
 the whole `api_gateway_*` group it belongs with. The list is fetched when the picker OPENS and
 never cached (it belongs to a tmux server palmux does not manage), scrolls, and grows a filter past
 8 entries — a real host had 26. tmux missing entirely (`ENOENT`) hides the section; a tmux with no
-server running is a working tmux with an empty list, and the `＋ New` row still starts one.
+server running is a working tmux with an empty list, and the `＋ New` row still starts one. "No server"
+is read from tmux's own two messages, `no server running` (a stale socket) and `error connecting to
+<path> (No such file or directory)` (no socket; tmux localises only LC_CTYPE and LC_TIME, so the errno text
+is always English). ANY other failure (a timeout, a crash, a socket it may not open) answers `error`, and the picker shows "Could not list tmux sessions: <why>." with a Retry
+(`dash-tmux-retry`): it used to read every failure as an empty server, and showed "No tmux sessions
+running." over 23 live ones when tmux answered `server exited unexpectedly` (2026-12-02). A failed REQUEST
+is an error too, never "tmux is not installed".
 
 **Tab groups.** A group is `{id, name?, color}` (`session/tab-groups.ts` +
 `shared/protocol.ts` `TabGroup`; ids match `isGroupId` `/^g[0-9a-z]{5,12}$/`, minted server-side via
@@ -2569,11 +2603,17 @@ Alt+F7 (move window) before the browser sees it and a Mac's F-row is media keys;
 for Source Control is out because it is `copyLastOutput` here and `matchAction` answers the FIRST match, so
 reusing it would make one of the two unreachable. Ctrl+Alt+K stays `downloadFile`. The model is one `Chord`
 per action end to end (`DEFAULT_BINDINGS`, `loadBindings`, `matchAction`, the panel), so each action has
-exactly one default, and a test asserts every default chord is unique and that `copyLastOutput` keeps
-Ctrl+Shift+G. **The five review actions are wired only while the active tab is a review**, found by tab id
+exactly one default, and a test asserts every default chord is unique within its SCOPE (the five review
+actions, and everything else) and that `copyLastOutput` keeps Ctrl+Shift+G. **The five review actions are wired only while the active tab is a review**, found by tab id
 through `review/review-registry.ts` (a ref registry like `panes/editor-registry.ts`, read when the key is
 pressed so a handler never re-binds as a pane re-renders), so with any other tab focused the chord falls
 through to the terminal and the palette does not offer them, and a hidden review ignores them.
+**Ctrl+Alt+N and Ctrl+Alt+Shift+N are SHARED** (owner, 2026-12-02): on a review they are next and previous
+file, on every other tab `newEditorTab` and `newTerminalTab` (a new note, a new terminal, no chooser).
+`matchAction` counts only WIRED actions (`isWired`, which `useKeybindings` answers from its handlers) and
+prefers a review action (`REVIEW_ACTIONS`) among them, so the order of `ACTIONS` decides nothing here, and
+`findConflict` never reports a review action against a global one, so either can be rebound onto the other's
+chord. Two actions of one scope on one chord are still a conflict.
 `openSourceControl` is the exception: the dock view on a desktop, the drawer's view on a phone, and one
 function behind the chord, the palette entry and the review bar's Files button. A CHANGE is one block of
 changed lines; a file with no line to show (binary, too large, converted, conflicted, a mode change, a

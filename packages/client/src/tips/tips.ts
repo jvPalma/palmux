@@ -323,6 +323,20 @@ export const TIPS: Tip[] = [
   },
   {
     category: 'Keyboard',
+    title: 'New editor tab',
+    description:
+      'Opens a new editor tab (a note) straight away, without the chooser. In a review the same chord is Next file.',
+    action: 'newEditorTab',
+  },
+  {
+    category: 'Keyboard',
+    title: 'New terminal tab',
+    description:
+      'Opens a new terminal tab straight away, without the chooser. In a review the same chord is Previous file.',
+    action: 'newTerminalTab',
+  },
+  {
+    category: 'Keyboard',
     title: 'Search scrollback',
     description: 'Find text in the terminal buffer.',
     action: 'search',
@@ -364,7 +378,7 @@ export const TIPS: Tip[] = [
     category: 'Review',
     title: 'Next file',
     description:
-      'Moves to the next file of the review; hold Shift for the previous one. From inside a file, previous goes to the start of that file first. These are letters rather than F7 because GNOME takes Alt+F7 before the browser sees it.',
+      'Moves to the next file of the review; hold Shift for the previous one. From inside a file, previous goes to the start of that file first. These are letters rather than F7 because GNOME takes Alt+F7 before the browser sees it. On any other tab the same chords open a new editor and a new terminal.',
     action: 'scmNextFile',
   },
   {

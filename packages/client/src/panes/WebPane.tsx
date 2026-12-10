@@ -15,23 +15,46 @@
 // installed PWA has no browser chrome at all, which is why these buttons must
 // exist here.
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { TabMeta } from '@palmux/shared';
 import { isEmbeddableUrl, isSameOriginUrl, normalizeUrl } from './normalize-url';
 import { isProxiedUrl, proxiedFrameUrl } from './webproxy-url';
 import { Icon } from '../ui/icons';
+import { forwardKeydown } from '../keybindings/useKeybindings';
 
 interface WebPaneProps {
   tab: TabMeta;
   onChangeUrl: (url: string) => void;
   /** Mobile: opens the session drawer (iframes swallow edge swipes). */
   onMenu?: (() => void) | undefined;
+  /** False while the tab is shown in no pane (it stays mounted). */
+  visible?: boolean | undefined;
 }
 
-export const WebPane = ({ tab, onChangeUrl, onMenu }: WebPaneProps) => {
+/**
+ * Lets the app's shortcuts (Ctrl+Alt+D and the rest) work while focus is inside the frame. Only a
+ * same-origin frame, a proxied localhost page, can be listened to: the browser refuses a
+ * cross-origin site and an opaque `/artifacts/*` frame, and their keys stay theirs.
+ */
+const listenForShortcuts = (frame: HTMLIFrameElement) => {
+  try {
+    frame.contentWindow?.addEventListener('keydown', forwardKeydown, { capture: true });
+  } catch {
+    // A cross-origin or opaque frame: the SecurityError is the expected answer.
+  }
+};
+
+export const WebPane = ({ tab, onChangeUrl, onMenu, visible = true }: WebPaneProps) => {
   const [reloadNonce, setReloadNonce] = useState(0);
   const [draft, setDraft] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const frameRef = useRef<HTMLIFrameElement>(null);
+
+  // A shortcut typed inside the frame can hide this pane (Ctrl+Alt+N, Ctrl+Alt+Shift+N) and leave the
+  // keyboard focus in it: measured, the next keys reached the hidden page's own handlers.
+  useEffect(() => {
+    if (!visible && document.activeElement === frameRef.current) frameRef.current?.blur();
+  }, [visible]);
   const url = tab.url ?? '';
   // Defense in depth: the server already rejects non-embeddable urls, but never
   // hand a `javascript:`/`data:` url to an iframe src (it would run in our
@@ -155,10 +178,13 @@ export const WebPane = ({ tab, onChangeUrl, onMenu }: WebPaneProps) => {
           surviving context, which is what pushes the history entry. */}
       <iframe
         key={`${sandbox}#${reloadNonce}`}
+        ref={frameRef}
         className="pane-iframe"
         src={frameUrl}
         title={tab.name ?? url}
         sandbox={sandbox}
+        // Every load is a new document with a new window, so the listener goes on again.
+        onLoad={(e) => listenForShortcuts(e.currentTarget)}
         data-testid={`pane-iframe-${tab.id}`}
       />
     </div>

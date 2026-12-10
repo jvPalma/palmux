@@ -31,6 +31,8 @@ export interface FileTabPaneProps {
   onSaved?: (() => void) | undefined;
   /** The tab is the focused pane's shown one: only then does Ctrl+S belong to its editor. */
   focused: boolean;
+  /** The tab this file is shown in, which a focus request names. */
+  tabId?: string | undefined;
 }
 
 export function FileTabPane({
@@ -39,6 +41,7 @@ export function FileTabPane({
   onDirtyChange,
   onSaved,
   focused,
+  tabId,
 }: FileTabPaneProps) {
   // Read first for anything with a rendered form; FilePane downgrades to Edit
   // by itself for a file that has none, so this is a preference, not a claim.
@@ -55,6 +58,7 @@ export function FileTabPane({
       onDirtyChange={onDirtyChange}
       onSaved={onSaved}
       focused={focused}
+      tabId={tabId}
       // No onClose: the TAB's ✕ closes it. A second close control inside the
       // pane would leave the tab behind with nothing in it.
     />

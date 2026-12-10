@@ -25,6 +25,12 @@ export interface TmuxListing {
   available: boolean;
   /** Alphabetical, case-insensitive. Empty when no server is running. */
   sessions: TmuxSession[];
+  /**
+   * tmux ran and failed for a reason other than "no server running" (a timeout, a
+   * crash). The chooser shows it with a Retry: read as an empty server, it said
+   * "No tmux sessions running" over a host with 23 live ones.
+   */
+  error?: string;
 }
 
 /**
@@ -92,25 +98,50 @@ function tmuxBinary(): string | null {
   return resolvedTmux;
 }
 
-function runTmuxList(bin: string): Promise<{ code: number; stdout: string; missing: boolean }> {
+const LIST_TIMEOUT_MS = 3000;
+
+interface TmuxRun {
+  code: number;
+  stdout: string;
+  stderr: string;
+  missing: boolean;
+  timedOut: boolean;
+}
+
+function runTmuxList(bin: string): Promise<TmuxRun> {
   return new Promise((resolve) => {
     execFile(
       bin,
       ['list-sessions', '-F', LIST_FORMAT],
-      { timeout: 3000, maxBuffer: 1024 * 1024 },
-      (err, stdout) => {
-        const code = (err as { code?: unknown } | null)?.code;
-        // ENOENT is the only answer that means "there is no tmux here". Every
-        // other failure — most often exit 1, "no server running on ..." — is a
-        // working tmux with nothing to list.
+      { timeout: LIST_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const failure = err as { code?: unknown; killed?: boolean } | null;
+        const code = failure?.code;
+        // ENOENT is the only answer that means "there is no tmux here".
         resolve({
           code: typeof code === 'number' ? code : err ? 1 : 0,
           stdout,
+          stderr,
           missing: code === 'ENOENT',
+          timedOut: failure?.killed === true,
         });
       },
     );
   });
+}
+
+/**
+ * What tmux prints when there is simply no server: a working tmux with nothing to list. A stale
+ * socket is "no server running on <path>"; no socket at all is "error connecting to <path>
+ * (No such file or directory)". Any other connect error (a socket we may not open) is a failure.
+ * tmux localises only LC_CTYPE and LC_TIME, so the errno text is always the C locale's.
+ */
+const NO_SERVER = /no server running|^error connecting to .*\(No such file or directory\)$/m;
+
+/** Why a listing failed, in words the chooser can show. */
+function listFailure(run: TmuxRun): string {
+  if (run.timedOut) return `tmux did not answer within ${LIST_TIMEOUT_MS / 1000} s`;
+  return run.stderr.trim().split('\n')[0] || `tmux exited with code ${run.code}`;
 }
 
 /** The tmux sessions running on this host, alphabetical. Never throws. */
@@ -125,6 +156,9 @@ export async function listTmuxSessions(): Promise<TmuxListing> {
   }
   const { stdout, missing } = out;
   if (missing) return { available: false, sessions: [] };
+  if (out.code !== 0 && !NO_SERVER.test(out.stderr)) {
+    return { available: true, sessions: [], error: listFailure(out) };
+  }
   const sessions: TmuxSession[] = [];
   for (const line of stdout.split('\n')) {
     if (!line) continue;

@@ -10,6 +10,8 @@ export type Action =
   | 'commandPalette'
   | 'search'
   | 'newTab'
+  | 'newEditorTab'
+  | 'newTerminalTab'
   | 'closeTab'
   | 'nextTab'
   | 'prevTab'
@@ -39,6 +41,8 @@ export const ACTIONS: readonly Action[] = [
   'commandPalette',
   'search',
   'newTab',
+  'newEditorTab',
+  'newTerminalTab',
   'closeTab',
   'nextTab',
   'prevTab',
@@ -69,6 +73,8 @@ export const ACTION_LABELS: Record<Action, string> = {
   commandPalette: 'Command palette',
   search: 'Search scrollback',
   newTab: 'New tab',
+  newEditorTab: 'New editor tab',
+  newTerminalTab: 'New terminal tab',
   closeTab: 'Close tab',
   nextTab: 'Next tab',
   prevTab: 'Previous tab',
@@ -131,6 +137,10 @@ export const DEFAULT_BINDINGS: Record<Action, Chord> = {
   scmPrevChange: { key: 'j', ctrl: true, alt: true, shift: true },
   scmNextFile: { key: 'n', ctrl: true, alt: true },
   scmPrevFile: { key: 'n', ctrl: true, alt: true, shift: true },
+  // The same two chords as the review's next and previous file (owner, 2026-12-02): a review
+  // action wins while a review is the active tab, and these act everywhere else.
+  newEditorTab: { key: 'n', ctrl: true, alt: true },
+  newTerminalTab: { key: 'n', ctrl: true, alt: true, shift: true },
   scmReviewed: { key: 'Enter', ctrl: true, alt: true },
   toggleWrap: { key: 'z', alt: true },
   increaseFontSize: { key: '=', ctrl: true },
@@ -183,24 +193,46 @@ export function chordEq(a: Chord, b: Chord): boolean {
 
 const MODIFIER_KEYS = new Set(['Control', 'Alt', 'Shift', 'Meta']);
 
-/** Resolve a keydown to a bound Action, or null if nothing matches / bare modifier. */
-export function matchAction(bindings: Record<Action, Chord>, e: KeyboardEvent): Action | null {
+/**
+ * The actions App wires only while a review is the active tab. One of them may share its chord
+ * with an action of the rest, which then acts on every other tab.
+ */
+export const REVIEW_ACTIONS: ReadonlySet<Action> = new Set<Action>([
+  'scmNextChange',
+  'scmPrevChange',
+  'scmNextFile',
+  'scmPrevFile',
+  'scmReviewed',
+]);
+
+/**
+ * Resolve a keydown to a bound Action, or null if nothing matches / bare modifier. Only actions
+ * `isWired` accepts count, so a chord a review action shares falls through to the other action
+ * when no review is active; a wired review action wins over it.
+ */
+export function matchAction(
+  bindings: Record<Action, Chord>,
+  e: KeyboardEvent,
+  isWired: (action: Action) => boolean = () => true,
+): Action | null {
   if (MODIFIER_KEYS.has(e.key)) return null;
   const chord = chordFromEvent(e);
-  for (const action of ACTIONS) {
-    if (chordEq(chord, bindings[action])) return action;
-  }
-  return null;
+  const hits = ACTIONS.filter((a) => isWired(a) && chordEq(chord, bindings[a]));
+  return hits.find((a) => REVIEW_ACTIONS.has(a)) ?? hits[0] ?? null;
 }
 
-/** Another action already bound to `chord` (for the editor's conflict check). */
+/**
+ * Another action already bound to `chord` (for the editor's conflict check). A review action and
+ * an action of the rest may share a chord, so they never conflict.
+ */
 export function findConflict(
   bindings: Record<Action, Chord>,
   action: Action,
   chord: Chord,
 ): Action | null {
+  const review = REVIEW_ACTIONS.has(action);
   for (const a of ACTIONS) {
-    if (a !== action && chordEq(bindings[a], chord)) return a;
+    if (a !== action && REVIEW_ACTIONS.has(a) === review && chordEq(bindings[a], chord)) return a;
   }
   return null;
 }

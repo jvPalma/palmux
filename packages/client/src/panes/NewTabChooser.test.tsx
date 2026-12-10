@@ -342,6 +342,36 @@ describe('icons', () => {
     expect(port.querySelector('.dash-srow-icon-live svg')?.innerHTML).toBe(iconPaths('record'));
     expect(port.textContent).toBe('5173node');
   });
+
+  // A failed listing used to read "No tmux sessions running." over a host with 23
+  // live sessions. It says what failed, and Retry asks again.
+  it('shows a failed tmux listing with a Retry that asks again', async () => {
+    let calls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/tmux-sessions') calls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () =>
+            url === '/ports'
+              ? { available: false, ports: [] }
+              : calls === 1
+                ? { available: true, sessions: [], error: 'server exited unexpectedly' }
+                : { available: true, sessions: [{ name: 'build', attached: false }] },
+        };
+      }),
+    );
+    renderChooser();
+    const error = await screen.findByTestId('dash-tmux-error');
+    expect(error).toHaveTextContent('Could not list tmux sessions: server exited unexpectedly.');
+    expect(screen.queryByText('No tmux sessions running.')).toBeNull();
+    tap(screen.getByTestId('dash-tmux-retry'));
+    expect(await screen.findByTestId('dash-tmux-build')).toBeInTheDocument();
+    expect(screen.queryByTestId('dash-tmux-error')).toBeNull();
+    expect(calls).toBe(2);
+  });
 });
 
 describe('quick links', () => {

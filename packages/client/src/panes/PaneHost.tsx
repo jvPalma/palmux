@@ -90,7 +90,12 @@ export const PaneHost = memo(function PaneHost({
             onMouseDown={() => onFocus(tab.id)}
           >
             {tab.kind === 'web' && (
-              <WebPane tab={tab} onChangeUrl={(url) => onChangeUrl(tab.id, url)} onMenu={onMenu} />
+              <WebPane
+                tab={tab}
+                visible={shown}
+                onChangeUrl={(url) => onChangeUrl(tab.id, url)}
+                onMenu={onMenu}
+              />
             )}
             {tab.kind === 'dashboard' && (
               <DashboardTab
@@ -107,6 +112,7 @@ export const PaneHost = memo(function PaneHost({
             {tab.kind === 'editor' &&
               (tab.url ? (
                 <FileTabPane
+                  tabId={tab.id}
                   path={tab.url}
                   onChangePath={(path) => onChangeUrl(tab.id, path)}
                   onDirtyChange={(dirty) => onDirtyChange(tab.id, dirty)}

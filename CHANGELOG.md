@@ -4,6 +4,47 @@ All notable changes to palmux are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] — Unreleased
+
+Two new shortcuts, a chosen tab that takes the keyboard at once, app shortcuts inside a proxied web
+page, a tmux picker that tells a failure from an empty server, and a much lighter app load.
+
+### Added
+
+- **Ctrl+Alt+N opens a new editor tab** (a note) and **Ctrl+Alt+Shift+N a new terminal tab**, with
+  no chooser. In a review the same chords are still next and previous file. Both are in the command
+  palette, the keybindings panel and Tips, and either can be rebound.
+- **App shortcuts work inside a proxied web page.** With focus in a `localhost` page shown through
+  palmux's proxy, Ctrl+Alt+D (dictation) and every other app chord now run. A cross-origin site and
+  an `/artifacts/` page keep their keys: the browser lets no page listen to another origin's keyboard.
+- **Retry in the tmux picker.** When tmux cannot list its sessions, the picker says why ("Could not
+  list tmux sessions: <reason>.") and offers Retry.
+
+### Changed
+
+- **A chosen tab takes the keyboard.** Clicking a tab pill, creating a tab from the New-tab chooser
+  or with Ctrl+Alt+N / Ctrl+Alt+Shift+N puts the cursor in it: a terminal's prompt or the editor.
+  Switching between two terminals no longer needs a second click. Opens from the Explorer, Source
+  Control and the CLI leave focus in the list, as before, and so does the phone.
+- **Fonts load on demand.** The app registers your `~/.fonts` faces without downloading them and
+  fetches only the faces the terminal draws with (regular, bold, italic, bold italic). Measured on
+  the owner's host: every load used to fetch 112 faces, 273 MB.
+
+### Fixed
+
+- **"No tmux sessions running" over live sessions.** Any tmux failure (a timeout, `server exited
+  unexpectedly`, a socket palmux may not open) read as an empty server; the picker showed that over
+  23 live sessions. Only tmux's own "no server" messages mean empty now. A failed request is an
+  error too, never "tmux is not installed".
+- **Keys reaching a hidden web page.** A shortcut typed inside a web page that switched tabs left
+  focus in the hidden page, and the next keys went to it. A web pane now gives up focus when it is
+  hidden.
+
+### Upgrade notes
+
+- **The tmux error and Retry need a server restart.** Until then the picker behaves as in 1.3.0.
+  Everything else is client-only: rebuild the client and reload each window.
+
 ## [1.3.0] — 2026-11-12
 
 Preview tabs like VS Code's, Source Control actions on every row (stage, unstage and discard, each

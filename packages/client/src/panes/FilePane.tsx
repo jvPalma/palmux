@@ -50,6 +50,8 @@ export interface FilePaneProps {
    * previews the tab would pin it.
    */
   focused?: boolean | undefined;
+  /** The tab this file is shown in, which a focus request names. */
+  tabId?: string | undefined;
 }
 
 const READABLE_EXT = new Set(['md', 'markdown']);
@@ -77,6 +79,7 @@ export const FilePane = ({
   onDirtyChange,
   onSaved,
   focused = true,
+  tabId,
 }: FilePaneProps) => {
   const [dirty, setDirty] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -184,6 +187,7 @@ export const FilePane = ({
             <div className="fp-view" data-active={active === 'edit'} data-testid="file-pane-edit">
               <EditorPane
                 tabId={path}
+                focusKey={tabId}
                 filePath={path}
                 active={focused && active === 'edit'}
                 onDirtyChange={onDirty}

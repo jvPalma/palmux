@@ -147,6 +147,7 @@ export const DashboardBody = ({
   const [mdDraft, setMdDraft] = useState('');
   const [mdNote, setMdNote] = useState<string | null>(null);
   const [tmuxList, setTmuxList] = useState<TmuxListing | null>(null);
+  const [tmuxAttempt, setTmuxAttempt] = useState(0);
   const [tmuxFilter, setTmuxFilter] = useState('');
   const [ports, setPorts] = useState<PortListing>(NO_PORTS);
   const [adding, setAdding] = useState(false);
@@ -156,7 +157,7 @@ export const DashboardBody = ({
   const tmuxRef = useRef<HTMLDivElement>(null);
   const tmuxSeen = useSeenOpen(tmuxRef);
 
-  // `tmuxSeen` only ever goes false → true, so this runs at most once per mount.
+  // `tmuxSeen` only ever goes false → true, so this runs once per mount and once per Retry.
   useEffect(() => {
     if (!tmuxSeen) return;
     let live = true;
@@ -166,7 +167,12 @@ export const DashboardBody = ({
     return () => {
       live = false;
     };
-  }, [tmuxSeen]);
+  }, [tmuxSeen, tmuxAttempt]);
+
+  const retryTmux = () => {
+    setTmuxList(null);
+    setTmuxAttempt((n) => n + 1);
+  };
 
   // Ports are fetched even while the section is collapsed: whether the section
   // exists at all is the answer to this request.
@@ -339,7 +345,7 @@ export const DashboardBody = ({
         title={
           <SectionTitle
             label="tmux"
-            {...(tmuxList?.available ? { count: tmuxList.sessions.length } : {})}
+            {...(tmuxList?.available && !tmuxList.error ? { count: tmuxList.sessions.length } : {})}
           />
         }
         storageKey="palmux-dash-tmux"
@@ -351,7 +357,15 @@ export const DashboardBody = ({
           {tmuxSeen && tmuxList === null && (
             <div className="dash-note">Looking for tmux sessions…</div>
           )}
-          {tmuxList?.available === false && (
+          {tmuxList?.error !== undefined && (
+            <div className="dash-note" role="alert" data-testid="dash-tmux-error">
+              Could not list tmux sessions: {tmuxList.error}.{' '}
+              <Button size="sm" data-testid="dash-tmux-retry" {...pressKbdMove(retryTmux)}>
+                Retry
+              </Button>
+            </div>
+          )}
+          {tmuxList?.available === false && tmuxList.error === undefined && (
             <div className="dash-note" data-testid="dash-tmux-missing">
               tmux is not installed on this host.
             </div>
@@ -399,7 +413,7 @@ export const DashboardBody = ({
                   {s.attached && <span className="dash-srow-state">attached</span>}
                 </Button>
               ))}
-              {tmuxList.sessions.length === 0 && (
+              {tmuxList.sessions.length === 0 && tmuxList.error === undefined && (
                 <div className="dash-note">No tmux sessions running.</div>
               )}
             </>
