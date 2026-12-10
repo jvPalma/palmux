@@ -12,8 +12,22 @@ import { PaneHost } from './PaneHost';
 vi.mock('./WebPane', () => ({ WebPane: () => <div data-testid="mock-web" /> }));
 vi.mock('./DashboardTab', () => ({ DashboardTab: () => <div data-testid="mock-dashboard" /> }));
 vi.mock('./EditorPane', () => ({ EditorPane: () => <div data-testid="mock-editor" /> }));
-vi.mock('./MarkdownPane', () => ({ MarkdownPane: () => <div data-testid="mock-markdown" /> }));
-vi.mock('./FileTabPane', () => ({ FileTabPane: () => <div data-testid="mock-file" /> }));
+// What a file or markdown pane is handed for its path menus: the host's open, and a focus of ITS pane.
+const pathMenu = vi.hoisted(() => ({
+  seen: [] as { kind: string; onOpenFile: unknown; onFocusPane: (() => void) | undefined }[],
+}));
+vi.mock('./MarkdownPane', () => ({
+  MarkdownPane: (p: { onOpenFile?: unknown; onFocusPane?: () => void }) => {
+    pathMenu.seen.push({ kind: 'markdown', onOpenFile: p.onOpenFile, onFocusPane: p.onFocusPane });
+    return <div data-testid="mock-markdown" />;
+  },
+}));
+vi.mock('./FileTabPane', () => ({
+  FileTabPane: (p: { onOpenFile?: unknown; onFocusPane?: () => void }) => {
+    pathMenu.seen.push({ kind: 'file', onOpenFile: p.onOpenFile, onFocusPane: p.onFocusPane });
+    return <div data-testid="mock-file" />;
+  },
+}));
 
 const reviewProps = vi.hoisted(() => ({
   seen: [] as { id: string; url: string | undefined; visible: boolean; focused: boolean }[],
@@ -69,6 +83,7 @@ const full = { left: 0, top: 0, width: 100, height: 100 };
 const lastSeen = (id: string) => reviewProps.seen.filter((s) => s.id === id).at(-1);
 
 beforeEach(() => {
+  pathMenu.seen.length = 0;
   reviewProps.seen.length = 0;
   rectCssSpy.mockClear();
 });
@@ -170,5 +185,41 @@ describe('body offset', () => {
     const pane = screen.getByTestId('mock-review-3').parentElement!;
     expect(pane.style.top).toBe('0%');
     expect(pane.style.height).toBe('100%');
+  });
+});
+
+describe('path menus', () => {
+  const fileTab: TabMeta = { id: '6', kind: 'editor', url: '/work/a.md' };
+  const mdTab: TabMeta = { id: '7', kind: 'markdown', url: '/work/b.md' };
+
+  it('hands a file tab and a markdown tab the open of the host, and a focus of their own pane', () => {
+    const onOpenFile = vi.fn();
+    const onFocus = vi.fn();
+    render(
+      <PaneHost
+        tabs={[fileTab, mdTab]}
+        rects={{ '6': full, '7': full }}
+        bodyOffset={false}
+        focusedId={null}
+        inSplit={false}
+        webApps={none}
+        quickLinks={none}
+        onCreate={noop}
+        onUpdateQuickLinks={noop}
+        onChangeUrl={noop}
+        onDirtyChange={noop}
+        onFocus={onFocus}
+        onOpenFile={onOpenFile}
+      />,
+    );
+    const file = pathMenu.seen.find((s) => s.kind === 'file');
+    const markdown = pathMenu.seen.find((s) => s.kind === 'markdown');
+    expect(file?.onOpenFile).toBe(onOpenFile);
+    expect(markdown?.onOpenFile).toBe(onOpenFile);
+    // A menu that opens focuses the pane it is in, whichever pane that is.
+    markdown?.onFocusPane?.();
+    expect(onFocus).toHaveBeenLastCalledWith('7');
+    file?.onFocusPane?.();
+    expect(onFocus).toHaveBeenLastCalledWith('6');
   });
 });

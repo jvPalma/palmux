@@ -68,6 +68,12 @@ interface EditorPaneProps {
   onSaved?: (() => void) | undefined;
   /** The tab a focus request names, when `tabId` is not it (a file passes its path as `tabId`). */
   focusKey?: string | undefined;
+  /**
+   * `/file` refused to hand this file over as text (413 too large, 415 binary or not UTF-8) and
+   * says why. A host that can say something better than an empty editor box (FilePane's "cannot
+   * show this file" panel) takes it; the pane still reports its own load failure.
+   */
+  onUnreadable?: ((reason: string) => void) | undefined;
 }
 
 /** `clean`: nothing to write. `started`: a PUT began. `queued`: one is in flight, re-run after it. */
@@ -82,6 +88,7 @@ export const EditorPane = ({
   onSaveError,
   onSaved,
   focusKey = tabId,
+  onUnreadable,
 }: EditorPaneProps) => {
   const hostRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -95,6 +102,8 @@ export const EditorPane = ({
   onSaveErrorRef.current = onSaveError;
   const onSavedRef = useRef(onSaved);
   onSavedRef.current = onSaved;
+  const onUnreadableRef = useRef(onUnreadable);
+  onUnreadableRef.current = onUnreadable;
 
   const src = filePath
     ? `/file?path=${encodeURIComponent(filePath)}`
@@ -132,6 +141,9 @@ export const EditorPane = ({
           if (!disposed) {
             setFailure(message);
             setState('error');
+            if (filePath && (res.status === 413 || res.status === 415)) {
+              onUnreadableRef.current?.(message);
+            }
           }
           return;
         }

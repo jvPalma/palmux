@@ -65,6 +65,7 @@ const instance = {
   textarea: null,
   modes: { bracketedPasteMode: false },
   buffer: { active: { viewportY: 0 } },
+  parser: { registerOscHandler: () => ({ dispose: () => {} }) },
   reset: () => {},
   write: () => {},
   focus: vi.fn(),

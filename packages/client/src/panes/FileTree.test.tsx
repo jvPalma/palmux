@@ -273,7 +273,10 @@ describe('FilePane', () => {
   it('shows the path and offers both views for markdown', () => {
     render(<FilePane path="/p/CLAUDE.md" mode="read" onMode={vi.fn()} />);
 
-    expect(screen.getByTestId('file-pane-path')).toHaveTextContent('/p/CLAUDE.md');
+    // The path is breadcrumbs now: one crumb per segment, the whole path as its title.
+    const path = screen.getByTestId('file-pane-path');
+    expect(path).toHaveAttribute('title', '/p/CLAUDE.md');
+    expect(within(path).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['p', 'CLAUDE.md']);
     expect(screen.getByTestId('file-pane-mode-read')).not.toBeDisabled();
     expect(screen.getByTestId('file-pane-read')).toHaveAttribute('data-active', 'true');
     expect(screen.getByTestId('file-pane-edit')).toHaveAttribute('data-active', 'false');
@@ -346,13 +349,14 @@ describe('FilePane', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  // The failed-image notice is an alert: its leading ⚠ is the warning icon, and
-  // the sentence stays whole (an aria-hidden icon adds nothing to its name).
+  // A viewer that cannot show its file puts up the one "cannot show this file" panel (an alert):
+  // its leading ⚠ is the warning icon, and the sentence stays whole (an aria-hidden icon adds
+  // nothing to its name).
   it('names a failed image load with the warning icon', () => {
     render(<FilePane path="/p/photo.png" mode="read" onMode={vi.fn()} />);
     fireEvent.error(screen.getByTestId('file-pane-image').querySelector('img') as Element);
     const alert = screen.getByRole('alert');
-    expect(alert).toHaveTextContent(/^Could not load this image/);
+    expect(alert).toHaveTextContent(/^palmux cannot show this file/);
     expect(alert.querySelector('svg')?.innerHTML).toBe(iconPaths('warning'));
   });
 

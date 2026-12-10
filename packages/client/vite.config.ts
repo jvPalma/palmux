@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import { precompress } from './vite-precompress';
+import { pdfjsAssets } from './vite-pdfjs-assets';
 
 // Dev: Vite serves the UI and proxies the backend endpoints to a running
 // palmux server (PALMUX_PORT, default 44040). Prod: the server hosts the
@@ -10,7 +11,7 @@ const backendPort = process.env.PALMUX_PORT || '44040';
 const backend = `http://localhost:${backendPort}`;
 
 export default defineConfig({
-  plugins: [react(), precompress()],
+  plugins: [react(), pdfjsAssets(), precompress()],
   resolve: {
     alias: {
       '@palmux/shared': fileURLToPath(new URL('../shared/src/index.ts', import.meta.url)),
@@ -35,6 +36,11 @@ export default defineConfig({
       // broken enough to point here. The route itself is `GET /file?path=`, so
       // the only shapes that may proxy are '/file' and '/file?…'.
       '^/file(\\?.*)?$': backend,
+      // The file viewers' routes, anchored for the same reason: each is a whole path and a bare
+      // prefix would claim neighbours. /file-image was missing here, so a dev image tab 404'd.
+      '^/file-image(\\?.*)?$': backend,
+      '^/file-raw(\\?.*)?$': backend,
+      '^/file-download(\\?.*)?$': backend,
       '/config-file': backend,
       '/ports': backend,
       '/tmux-sessions': backend,

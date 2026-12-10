@@ -218,20 +218,6 @@
   padding: var(--sp-2) var(--sp-3);
 }
 
-.fp-path {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: var(--fs-1);
-  color: var(--t-subtext);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.fp-path-name {
-  color: var(--t-text);
-}
-
 .fp-state {
   font-size: var(--fs-1);
   color: var(--t-subtext);
@@ -292,11 +278,137 @@
   object-fit: contain;
 }
 
-.fp-image-error {
+/* Audio and video: centred in the body, never wider than the pane. */
+.fp-audio {
   margin: auto;
-  color: var(--t-subtext);
+  width: min(100%, 480px);
+}
+
+.fp-video {
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+/* The one panel for a file the pane cannot show: binary, not UTF-8, over the editor's limit,
+ * a viewer that failed, or a server too old for the viewer. Centred, with the reason in plain
+ * words and the literal Download under it. */
+.fp-panel {
+  margin: auto;
+  max-width: min(100%, 420px);
+  padding: var(--sp-5);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
   text-align: center;
-  padding: 0 24px;
+  color: var(--t-subtext);
+  font-size: var(--fs-2);
+}
+
+.fp-panel-title {
+  margin: 0;
+  color: var(--t-text);
+  font-size: var(--fs-3);
+  font-weight: 600;
+}
+
+.fp-panel-reason,
+.fp-panel-hint {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ── PDF viewer ────────────────────────────────────────────────────────────── */
+
+.pdf-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pdf-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
+  border-bottom: 1px solid var(--t-surface);
+  color: var(--t-subtext);
+  font-size: var(--fs-1);
+}
+
+.pdf-count {
+  flex: 1 1 auto;
+}
+
+/* The scroller. Its own native bar, as VirtualList wears (a Radix bar cannot be the scroller
+ * of an element the pages measure), and none on a phone, where touch pans natively. */
+.pdf-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-2);
+  scrollbar-width: thin;
+  scrollbar-color: var(--ui-scroll-thumb) transparent;
+}
+
+:root[data-mobile='true'] .pdf-scroll {
+  scrollbar-width: none;
+}
+
+/* The width the pages are fitted to is this column's own content box (ResizeObserver). */
+.pdf-pages {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+/* A page is a placeholder of the right proportions (its aspect-ratio is set from the page) and
+ * holds a canvas only while it is near the viewport. The surface shows until pdf.js paints. */
+.pdf-page {
+  position: relative;
+  width: 100%;
+  background: var(--t-surface);
+}
+
+.pdf-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pdf-page-error {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--t-subtext);
+  font-size: var(--fs-1);
+}
+
+.pdf-password {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  max-width: 320px;
+  margin: var(--sp-4) auto;
+  padding: 0 var(--sp-3);
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.pdf-password-label {
+  color: var(--t-text);
+  font-size: var(--fs-2);
+}
+
+.pdf-password-actions {
+  display: flex;
+  gap: var(--sp-2);
 }
 
 /* ── Explorer roots ────────────────────────────────────────────────────────────

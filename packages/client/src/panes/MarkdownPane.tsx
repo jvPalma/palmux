@@ -18,7 +18,9 @@ import {
 import type { TabMeta } from '@palmux/shared';
 import { renderMarkdown } from './markdown-render';
 import { Icon } from '../ui/icons';
-import { loadSettings, onSettingsChange } from '../settings/settings';
+import { useMarkdownFontPx } from '../settings/markdown-font-size';
+import { MarkdownFontStepper } from './MarkdownFontStepper';
+import { Breadcrumbs } from './Breadcrumbs';
 
 interface Listing {
   dir: string | null;
@@ -34,22 +36,38 @@ interface MarkdownPaneProps {
   onChangePath: (path: string) => void;
   /** Mobile: opens the session drawer. */
   onMenu?: (() => void) | undefined;
+  /**
+   * The pane is the Read view of a file tab, whose own header carries the path and the size
+   * stepper: this one draws none. Hiding a second header in CSS would leave a second bar of
+   * controls mounted behind it.
+   */
+  embedded?: boolean | undefined;
+  /** Open a file picked in the header's path menus, as an Explorer click does. */
+  onOpenFile?: ((path: string) => void) | undefined;
+  /** A path menu is opening: focus this pane first, so the pick lands in it. */
+  onFocusPane?: (() => void) | undefined;
 }
 
 const baseName = (p: string): string => p.split('/').pop() ?? p;
 
-export const MarkdownPane = ({ tab, onChangePath, onMenu }: MarkdownPaneProps) => {
+export const MarkdownPane = ({
+  tab,
+  onChangePath,
+  onMenu,
+  embedded = false,
+  onOpenFile,
+  onFocusPane,
+}: MarkdownPaneProps) => {
   const path = tab.url;
   const [browsing, setBrowsing] = useState(path === undefined);
   const [browseDir, setBrowseDir] = useState<string | null>(null);
   const [listing, setListing] = useState<Listing | null>(null);
   const [html, setHtml] = useState('');
   const bodyRef = useRef<HTMLDivElement>(null);
-  // Prose base size follows the terminal font size (matches the editor's +1),
-  // so the markdown tab scales like every other tab. All prose uses em units,
-  // so setting the base scales headings/code/etc. proportionally.
-  const [mdFontSize, setMdFontSize] = useState(() => loadSettings().fontSize + 1);
-  useEffect(() => onSettingsChange((s) => setMdFontSize(s.fontSize + 1)), []);
+  // Prose base size: its own once the device chose one, else the terminal's plus one (as the
+  // editor's). All prose uses em units, so setting the base scales headings/code/etc.
+  // proportionally.
+  const mdFontSize = useMarkdownFontPx();
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [error, setError] = useState('');
   const [nonce, setNonce] = useState(0); // refresh = re-fetch the same path
@@ -169,55 +187,74 @@ export const MarkdownPane = ({ tab, onChangePath, onMenu }: MarkdownPaneProps) =
 
   return (
     <div className="pane-frame" data-testid="markdown-pane">
-      <div className="pane-header">
-        {onMenu && (
+      {!embedded && (
+        <div className="pane-header">
+          {onMenu && (
+            <button
+              className="pane-btn"
+              aria-label="Menu"
+              onPointerDown={(e) => (e.preventDefault(), onMenu())}
+            >
+              <Icon name="menu" />
+            </button>
+          )}
+          {path !== undefined && !browsing ? (
+            <>
+              <span className="pane-title">
+                <Icon name="book" />
+              </span>
+              <Breadcrumbs
+                path={path}
+                onOpenFile={onOpenFile}
+                onOpen={onFocusPane}
+                data-testid="md-breadcrumbs"
+              />
+            </>
+          ) : (
+            <>
+              <span className="pane-title">
+                <Icon name="book" /> {path ? baseName(path) : 'markdown'}
+              </span>
+              <span className="md-path" title={path ?? ''}>
+                {browsing ? (browseDir ?? 'roots') : (path ?? '')}
+              </span>
+            </>
+          )}
+          <span className="spacer" />
+          {path !== undefined && !browsing && <MarkdownFontStepper />}
           <button
             className="pane-btn"
-            aria-label="Menu"
-            onPointerDown={(e) => (e.preventDefault(), onMenu())}
+            title="Browse configured folders"
+            data-testid="md-browse"
+            onClick={() => {
+              setBrowseDir(null);
+              setBrowsing(true);
+            }}
           >
-            <Icon name="menu" />
+            <Icon name="folder-open" />
           </button>
-        )}
-        <span className="pane-title">
-          <Icon name="book" /> {path ? baseName(path) : 'markdown'}
-        </span>
-        <span className="md-path" title={path ?? ''}>
-          {browsing ? (browseDir ?? 'roots') : (path ?? '')}
-        </span>
-        <span className="spacer" />
-        <button
-          className="pane-btn"
-          title="Browse configured folders"
-          data-testid="md-browse"
-          onClick={() => {
-            setBrowseDir(null);
-            setBrowsing(true);
-          }}
-        >
-          <Icon name="folder-open" />
-        </button>
-        {path !== undefined && !browsing && (
-          <button
-            className="pane-btn"
-            title="Re-read the file"
-            data-testid="md-refresh"
-            onClick={() => setNonce((n) => n + 1)}
-          >
-            <Icon name="reload" />
-          </button>
-        )}
-        {path !== undefined && browsing && (
-          <button
-            className="pane-btn"
-            title="Back to the document"
-            data-testid="md-back"
-            onClick={() => setBrowsing(false)}
-          >
-            <Icon name="back" />
-          </button>
-        )}
-      </div>
+          {path !== undefined && !browsing && (
+            <button
+              className="pane-btn"
+              title="Re-read the file"
+              data-testid="md-refresh"
+              onClick={() => setNonce((n) => n + 1)}
+            >
+              <Icon name="reload" />
+            </button>
+          )}
+          {path !== undefined && browsing && (
+            <button
+              className="pane-btn"
+              title="Back to the document"
+              data-testid="md-back"
+              onClick={() => setBrowsing(false)}
+            >
+              <Icon name="back" />
+            </button>
+          )}
+        </div>
+      )}
 
       {browsing ? (
         <div className="md-browser" data-testid="md-browser">
@@ -273,16 +310,20 @@ export const MarkdownPane = ({ tab, onChangePath, onMenu }: MarkdownPaneProps) =
       ) : status === 'loading' ? (
         <p className="pane-loading">Loading…</p>
       ) : (
-        <div
-          ref={bodyRef}
-          className="md-body"
-          data-testid="md-body"
-          style={{ fontSize: mdFontSize }}
-          onClick={onBodyClick}
-          // Rendered through marked → DOMPurify → link rewriting (markdown-render.ts),
-          // then coloured in place by Monaco's tokenizer (markdown-code.ts).
-          dangerouslySetInnerHTML={{ __html: html }}
-        />
+        // The scroller spans the pane, so its scrollbar sits on the pane's edge; the reading
+        // column (.md-body) keeps its max-width inside it.
+        <div className="md-scroll" data-testid="md-scroll">
+          <div
+            ref={bodyRef}
+            className="md-body"
+            data-testid="md-body"
+            style={{ fontSize: mdFontSize }}
+            onClick={onBodyClick}
+            // Rendered through marked → DOMPurify → link rewriting (markdown-render.ts),
+            // then coloured in place by Monaco's tokenizer (markdown-code.ts).
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+        </div>
       )}
     </div>
   );

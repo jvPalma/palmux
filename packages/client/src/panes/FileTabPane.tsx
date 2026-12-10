@@ -33,6 +33,15 @@ export interface FileTabPaneProps {
   focused: boolean;
   /** The tab this file is shown in, which a focus request names. */
   tabId?: string | undefined;
+  /** The server has the file viewers' routes (`ready.fileViewers`). */
+  fileViewers?: boolean | undefined;
+  /** The tab is on screen: a viewer loads nothing before then. */
+  shown?: boolean | undefined;
+  onToast?: ((message: string) => void) | undefined;
+  /** Open a file picked in the header's path menus (an Explorer click, in the focused pane). */
+  onOpenFile?: ((path: string) => void) | undefined;
+  /** A path menu is opening: focus this pane first. */
+  onFocusPane?: (() => void) | undefined;
 }
 
 export function FileTabPane({
@@ -42,6 +51,11 @@ export function FileTabPane({
   onSaved,
   focused,
   tabId,
+  fileViewers,
+  shown,
+  onToast,
+  onOpenFile,
+  onFocusPane,
 }: FileTabPaneProps) {
   // Read first for anything with a rendered form; FilePane downgrades to Edit
   // by itself for a file that has none, so this is a preference, not a claim.
@@ -59,6 +73,11 @@ export function FileTabPane({
       onSaved={onSaved}
       focused={focused}
       tabId={tabId}
+      fileViewers={fileViewers}
+      shown={shown}
+      onToast={onToast}
+      onOpenFile={onOpenFile}
+      onFocusPane={onFocusPane}
       // No onClose: the TAB's ✕ closes it. A second close control inside the
       // pane would leave the tab behind with nothing in it.
     />

@@ -41,8 +41,10 @@
 // free to scroll the panel, and still answers Enter, Space and assistive tech
 // through the click.
 //
-// Every row still reads and writes through the single `onChange` prop, so a host
-// needs to know nothing about which control a setting happens to use.
+// Every row reads and writes through the single `onChange` prop, so a host needs to
+// know nothing about which control a setting happens to use. The one exception is the
+// markdown viewer's size, which is not a `ClientSettings` field (see
+// settings/markdown-font-size.ts) and so has no `onChange` to go through.
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode, Ref } from 'react';
@@ -66,6 +68,7 @@ import { allProfiles, type ColorProfile } from './themes';
 import { ThemeBrowser } from './ThemeBrowser';
 import { useSystemPrefersDark } from './useSystemPrefersDark';
 import { reloadApp } from './app-reload';
+import { useMarkdownFontSize, writeMarkdownFontSize } from './markdown-font-size';
 import type { PwaInstallState } from './pwa-install';
 import { onPwaInstallChange, promptPwaInstall, pwaInstallState } from './pwa-install';
 import { Button, Collapsible, Input, Segmented, Select, Switch } from '../ui';
@@ -311,6 +314,25 @@ function FontSizeInput({
         if (e.key === 'Enter') settle();
       }}
     />
+  );
+}
+
+/**
+ * The markdown viewer's own size. It reads and writes its own per-device key, never the
+ * settings object: a whole-object save from a window with stale settings would otherwise
+ * erase a size another window chose.
+ */
+function MarkdownSizeRow() {
+  return (
+    <Row label="Markdown font size" sub="rendered documents, this device" htmlFor="set-markdown-size">
+      <FontSizeInput
+        id="set-markdown-size"
+        value={useMarkdownFontSize()}
+        optional
+        placeholder="Default"
+        onCommit={writeMarkdownFontSize}
+      />
+    </Row>
   );
 }
 
@@ -664,6 +686,8 @@ export function SettingsFields({
             onCommit={(codeFontSize) => onChange({ codeFontSize })}
           />
         </Row>
+
+        <MarkdownSizeRow />
 
         <ToggleRow
           id="set-editor-wrap"

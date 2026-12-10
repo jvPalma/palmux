@@ -3,11 +3,13 @@
 // The renderer is mocked (its own real-DOM contract lives in
 // markdown-render.test.ts); here we verify OUR fetch/navigation glue.
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TabMeta } from '@palmux/shared';
 import { MarkdownPane } from './MarkdownPane';
 import { Icon } from '../ui/icons';
+import { loadSettings } from '../settings/settings';
+import { MARKDOWN_FONT_SIZE_KEY, readMarkdownFontSize } from '../settings/markdown-font-size';
 
 vi.mock('./markdown-render', () => ({
   renderMarkdown: (text: string) => Promise.resolve(`<p data-src>${text}</p>`),
@@ -24,6 +26,7 @@ const errRes = (status: number, msg: string) => ({
 });
 
 beforeEach(() => {
+  localStorage.clear();
   fetchMock = vi.fn();
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -136,7 +139,7 @@ describe('browser view', () => {
 describe('header icons', () => {
   const paneHeader = () => screen.getByTestId('markdown-pane').querySelector('.pane-header');
 
-  it('names the document header controls and draws the book beside the file name', async () => {
+  it('names the document header controls and draws the book before the path', async () => {
     fetchMock.mockResolvedValueOnce(textRes('doc'));
     const onMenu = vi.fn();
     render(<MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} onMenu={onMenu} />);
@@ -148,9 +151,14 @@ describe('header icons', () => {
     fireEvent.pointerDown(menu);
     expect(onMenu).toHaveBeenCalledTimes(1);
 
+    // The document's own header says where the file is as breadcrumbs, so the book stands alone
+    // before them and the file name is the last crumb, not a second copy beside the path.
     const title = paneHeader()?.querySelector('.pane-title');
-    expect(title).toHaveTextContent(/^a\.md$/);
+    expect(title?.textContent?.trim()).toBe('');
     expect(title?.querySelector('svg')?.innerHTML).toBe(iconPaths('book'));
+    expect(paneHeader()?.querySelector('.md-path')).toBeNull();
+    const crumbs = within(screen.getByTestId('md-breadcrumbs')).getAllByRole('listitem');
+    expect(crumbs.map((li) => li.textContent)).toEqual(['docs', 'a.md']);
 
     const refresh = screen.getByTestId('md-refresh');
     expect(refresh).toHaveAttribute('title', 'Re-read the file');
@@ -194,5 +202,146 @@ describe('internal-link modifier clicks', () => {
 
     fireEvent.click(link); // plain → in-pane nav
     expect(onChangePath).toHaveBeenCalledWith('/docs/b.md');
+  });
+});
+
+// The scroller spans the pane and the reading column sits inside it, so the scrollbar is at the
+// pane's edge. happy-dom has no layout; markdown-css.test.ts holds the stylesheet half.
+describe('scroller and column', () => {
+  it('puts the reading column inside a scroller of its own', async () => {
+    fetchMock.mockResolvedValueOnce(textRes('doc'));
+    render(<MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} />);
+    const body = await screen.findByTestId('md-body');
+    expect(body.parentElement).toBe(screen.getByTestId('md-scroll'));
+    expect(screen.getByTestId('md-scroll').parentElement).toBe(screen.getByTestId('markdown-pane'));
+  });
+});
+
+describe('font size', () => {
+  const size = () => Number.parseFloat(screen.getByTestId('md-body').style.fontSize);
+
+  it('follows the terminal plus one until the device chooses', async () => {
+    fetchMock.mockResolvedValueOnce(textRes('doc'));
+    render(<MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} />);
+    await screen.findByTestId('md-body');
+    expect(size()).toBe(loadSettings().fontSize + 1);
+    expect(screen.getByTestId('md-size')).toHaveTextContent(String(loadSettings().fontSize + 1));
+  });
+
+  it('steps from the size it is drawn at, and changes only the markdown size', async () => {
+    fetchMock.mockResolvedValueOnce(textRes('doc'));
+    const terminal = loadSettings().fontSize;
+    render(<MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} />);
+    await screen.findByTestId('md-body');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Larger text' }));
+    expect(size()).toBe(terminal + 2);
+    expect(readMarkdownFontSize()).toBe(terminal + 2);
+    fireEvent.click(screen.getByRole('button', { name: 'Smaller text' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Smaller text' }));
+    expect(size()).toBe(terminal);
+    // The terminal's own size, and the settings object that holds it, never moved.
+    expect(loadSettings().fontSize).toBe(terminal);
+    expect(localStorage.getItem('palmux-settings')).toBeNull();
+  });
+
+  it('stops at the terminal font range', async () => {
+    localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, '48');
+    fetchMock.mockResolvedValueOnce(textRes('doc'));
+    render(<MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} />);
+    await screen.findByTestId('md-body');
+    expect(screen.getByRole('button', { name: 'Larger text' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Smaller text' })).toBeEnabled();
+  });
+
+  it('keeps the chosen size when the terminal zooms, and follows a size another window sets', async () => {
+    localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, '13');
+    fetchMock.mockResolvedValueOnce(textRes('doc'));
+    render(<MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} />);
+    await screen.findByTestId('md-body');
+    expect(size()).toBe(13);
+    act(() => {
+      localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, '22');
+      window.dispatchEvent(new StorageEvent('storage', { key: MARKDOWN_FONT_SIZE_KEY, newValue: '22' }));
+    });
+    expect(size()).toBe(22);
+  });
+
+  it('is offered by the document view and not by the roots browser', async () => {
+    fetchMock.mockResolvedValueOnce(textRes('doc'));
+    render(<MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} />);
+    await screen.findByTestId('md-body');
+    expect(screen.getByRole('group', { name: 'Markdown font size' })).toBeInTheDocument();
+    fetchMock.mockResolvedValueOnce(jsonRes({ dir: null, root: null, dirs: ['/docs'], files: [] }));
+    fireEvent.click(screen.getByTestId('md-browse'));
+    await screen.findByTestId('md-browser');
+    expect(screen.queryByRole('group', { name: 'Markdown font size' })).toBeNull();
+  });
+});
+
+// The path is breadcrumbs in the document view only. The roots browser keeps its own text path and
+// crumbs: it browses a confined listing, which is not what the file menus list.
+describe('path in the header', () => {
+  it('is breadcrumbs for a document and text for the roots browser', async () => {
+    fetchMock.mockResolvedValueOnce(textRes('doc'));
+    render(<MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} />);
+    await screen.findByTestId('md-body');
+    expect(screen.getByTestId('md-breadcrumbs')).toBeInTheDocument();
+    fetchMock.mockResolvedValueOnce(jsonRes({ dir: null, root: null, dirs: ['/docs'], files: [] }));
+    fireEvent.click(screen.getByTestId('md-browse'));
+    await screen.findByTestId('md-browser');
+    expect(screen.queryByTestId('md-breadcrumbs')).toBeNull();
+    expect(screen.getByTestId('markdown-pane').querySelector('.md-path')).toHaveTextContent('roots');
+  });
+
+  it('is plain text with no menus until the host can open files', async () => {
+    fetchMock.mockResolvedValueOnce(textRes('doc'));
+    render(<MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} />);
+    await screen.findByTestId('md-body');
+    expect(within(screen.getByTestId('md-breadcrumbs')).queryAllByRole('button')).toHaveLength(0);
+  });
+
+  it('opens a crumb menu, focusing the pane first, and a file picked there goes to the host', async () => {
+    fetchMock.mockResolvedValueOnce(textRes('doc'));
+    const onOpenFile = vi.fn();
+    const onFocusPane = vi.fn();
+    render(
+      <MarkdownPane
+        tab={mdTab('/docs/a.md')}
+        onChangePath={vi.fn()}
+        onOpenFile={onOpenFile}
+        onFocusPane={onFocusPane}
+      />,
+    );
+    await screen.findByTestId('md-body');
+    // The menu asks for the folder and, once, for the icon index (which may fail: icons are optional).
+    fetchMock.mockImplementation((url: string) =>
+      Promise.resolve(
+        url.startsWith('/files/list')
+          ? jsonRes({
+              path: '/docs',
+              parent: '/',
+              entries: [{ name: 'b.md', dir: false, size: 1, mtime: 1, symlink: false }],
+            })
+          : errRes(404, 'no icons'),
+      ),
+    );
+    fireEvent.pointerDown(screen.getByTestId('bc-crumb-1'), { button: 0, ctrlKey: false });
+    expect(onFocusPane).toHaveBeenCalledTimes(1);
+    fireEvent.click(await screen.findByTestId('bc-menu-f:b.md'));
+    expect(onOpenFile).toHaveBeenCalledWith('/docs/b.md');
+  });
+});
+
+// FilePane's Read view embeds this pane under a header of its own, which carries the path and
+// the size control. Hiding the nested header in CSS would leave a second copy mounted.
+describe('embedded in a file pane', () => {
+  it('draws the document and no header', async () => {
+    fetchMock.mockResolvedValueOnce(textRes('doc'));
+    render(<MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} embedded />);
+    await screen.findByTestId('md-body');
+    expect(screen.getByTestId('markdown-pane').querySelector('.pane-header')).toBeNull();
+    expect(screen.queryByTestId('md-size')).toBeNull();
+    expect(screen.queryByTestId('md-refresh')).toBeNull();
   });
 });

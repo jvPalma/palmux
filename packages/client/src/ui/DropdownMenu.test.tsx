@@ -273,3 +273,85 @@ describe('DropdownMenu stepper', () => {
     expect(screen.getByTestId('m-size-decrease')).not.toHaveAttribute('data-disabled');
   });
 });
+
+// A menu that is a LIST the user walks (the breadcrumbs): an action can keep the menu open, and the
+// caller can hold the open state. Both are opt-in, so every other menu still closes on an action.
+describe('DropdownMenu keepOpen and controlled open', () => {
+  it('closes on an action unless the action keeps the menu open', async () => {
+    const stay = vi.fn();
+    const leave = vi.fn();
+    render(
+      <DropdownMenu
+        items={[
+          { id: 'stay', label: 'Stay', keepOpen: true, onSelect: stay },
+          { id: 'leave', label: 'Leave', onSelect: leave },
+        ]}
+        testidPrefix="m"
+      >
+        <IconButton label="Menu" data-testid="trigger" />
+      </DropdownMenu>,
+    );
+    await userEvent.click(screen.getByTestId('trigger'));
+    await userEvent.click(screen.getByTestId('m-stay'));
+    expect(stay).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    await userEvent.click(screen.getByTestId('m-leave'));
+    expect(leave).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('keeps the menu open on Enter too, and the roving focus stays inside it', async () => {
+    const stay = vi.fn();
+    render(
+      <DropdownMenu
+        items={[{ id: 'stay', label: 'Stay', keepOpen: true, onSelect: stay }]}
+        testidPrefix="m"
+      >
+        <IconButton label="Menu" data-testid="trigger" />
+      </DropdownMenu>,
+    );
+    await openFromKeyboard();
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    expect(stay).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+  });
+
+  it('is told when it opens and closes, and opens only as the caller says', async () => {
+    const onOpenChange = vi.fn();
+    const Held = () => {
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <DropdownMenu
+            items={[{ id: 'a', label: 'A', onSelect: () => {} }]}
+            open={open}
+            onOpenChange={(next) => {
+              onOpenChange(next);
+              setOpen(next);
+            }}
+          >
+            <IconButton label="Menu" data-testid="trigger" />
+          </DropdownMenu>
+          <button data-testid="outside-open" onClick={() => setOpen(true)} />
+        </>
+      );
+    };
+    render(<Held />);
+    await userEvent.click(screen.getByTestId('trigger'));
+    expect(onOpenChange).toHaveBeenLastCalledWith(true);
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    await userEvent.keyboard('{Escape}');
+    expect(onOpenChange).toHaveBeenLastCalledWith(false);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('stays closed while the caller holds it closed', async () => {
+    render(
+      <DropdownMenu items={[{ id: 'a', label: 'A', onSelect: () => {} }]} open={false}>
+        <IconButton label="Menu" data-testid="trigger" />
+      </DropdownMenu>,
+    );
+    await userEvent.click(screen.getByTestId('trigger'));
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+});

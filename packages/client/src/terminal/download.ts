@@ -41,10 +41,15 @@ export async function downloadFromServer(pattern: string): Promise<string | null
     const body = (await res.text().catch(() => '')).slice(0, 120);
     return body || `Download failed (${res.status})`;
   }
-  const name = filenameFromDisposition(
-    res.headers.get('content-disposition'),
-    fallbackName(pattern),
+  await saveResponse(
+    res,
+    filenameFromDisposition(res.headers.get('content-disposition'), fallbackName(pattern)),
   );
+  return null;
+}
+
+/** Hand a response body to the browser's download flow under `name`. */
+async function saveResponse(res: Response, name: string): Promise<void> {
   const url = URL.createObjectURL(await res.blob());
   const a = document.createElement('a');
   a.href = url;
@@ -54,5 +59,40 @@ export async function downloadFromServer(pattern: string): Promise<string | null
   a.remove();
   // Let the click's navigation grab the blob before the URL is torn down.
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+/**
+ * Download ONE file by its literal absolute path, from `GET /file-download`. `/download` reads its
+ * path as a glob, so `report[1].zip` fetched `report1.zip`; this route never does.
+ *
+ * A server without the route answers the path with the app shell (200, text/html), and saving
+ * that as "the file" would be silent corruption. So the response is saved only when it carries
+ * `x-palmux-literal`; the `ready` capability decides what the pane offers, this decides what is
+ * written. Resolves to null on success, or a short user-facing error message.
+ */
+export async function downloadLiteral(path: string): Promise<string | null> {
+  let res: Response;
+  try {
+    res = await fetch(`/file-download?path=${encodeURIComponent(path)}`);
+  } catch {
+    return 'Download failed — server unreachable';
+  }
+  if (!res.ok) {
+    // The route's own refusals are JSON `{ error }`.
+    const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+    return typeof body?.error === 'string' ? `Download failed — ${body.error}` : `Download failed (${res.status})`;
+  }
+  if (res.headers.get('x-palmux-literal') !== '1') {
+    void res.body?.cancel().catch(() => {});
+    return 'Download failed — this server cannot download this file; restart it';
+  }
+  // The name is the path's last segment as it is: fallbackName would read `report[1].zip` as a glob.
+  await saveResponse(
+    res,
+    filenameFromDisposition(
+      res.headers.get('content-disposition'),
+      path.split('/').filter(Boolean).pop() ?? 'download',
+    ),
+  );
   return null;
 }

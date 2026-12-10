@@ -110,6 +110,9 @@ export const TerminalPane = ({
   const takeSpawnTmuxRef = useRef(takeSpawnTmux);
   takeSpawnTmuxRef.current = takeSpawnTmux;
   const replayPendingRef = useRef(false);
+  // Replay chunks xterm is parsing right now, counted by write-queue position (see the OSC 52 guard
+  // below), so it is deliberately not tied to a socket generation.
+  const replayDepthRef = useRef(0);
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
   const isBlockedRef = useRef(isBlocked);
@@ -246,6 +249,24 @@ export const TerminalPane = ({
   instanceRef.current = instance;
   const wrapRef = useRef<HTMLDivElement>(null);
 
+  // A replay must never copy. The server's ring holds every OSC 52 the program printed, so each
+  // snapshot (a tab switch, a socket reconnect, a cold-start restore) would hand the addon the same
+  // text again, and on a phone the keyboard animates for each copy. The decision is made INSIDE the
+  // parser so it is ordered with the writes: a byte filter cannot agree with xterm about where an
+  // OSC starts or ends (`052`, U+009D, C1 ST, CAN, a frame that stops mid-sequence), and a plain flag
+  // is cleared before xterm parses a replay that was queued ahead of a session switch.
+  // xterm tries OSC handlers newest first and stops at the first that returns true, so this one has
+  // to be registered AFTER ClipboardAddon: useTerminal loads the addon in an effect declared before
+  // this one, in the same commit that hands the pane its instance. A live OSC 52 is not a replay and
+  // reaches the addon untouched.
+  useEffect(() => {
+    if (!instance) return;
+    // A new instance has an empty write queue, so no pending callback can undo this.
+    replayDepthRef.current = 0;
+    const handler = instance.parser.registerOscHandler(52, () => replayDepthRef.current > 0);
+    return () => handler.dispose();
+  }, [instance]);
+
   // The tab was just chosen (a pill, a chord): take the keyboard. A switch between two terminals of
   // this pane keeps the same xterm, so nothing else would move focus off the pill that was clicked.
   // The exit overlay's button keeps focus while it is up: it is the only way out of that state.
@@ -330,6 +351,11 @@ export const TerminalPane = ({
     mouseGateRef.current?.dispose();
     setExited(false);
     setDetached(false);
+    // `reset()` keeps xterm's parser state, and a replay can stop inside an unfinished escape
+    // sequence. Without this the new session's first BEL would complete the old session's OSC 52 and
+    // copy its text. CAN aborts any control string and does nothing in the ground state; it goes
+    // through the write queue so it lands after whatever the old session still has queued.
+    instance.write('\x18');
     instance.reset();
     // A reset restarts absolute buffer coordinates, and the OSC 8 ranges are
     // keyed by them — without this a link from the previous tab survives and
@@ -371,7 +397,16 @@ export const TerminalPane = ({
           // so the latin1Decode that used to run before the `if` was building a
           // string of up to 512 KB, character by character, purely to discard
           // it — once per tab switch, on the path the user is waiting on.
+          //
+          // The empty write marks where the replay starts in xterm's queue: its callback runs once
+          // everything queued before it is parsed, and the replay's own callback runs once the replay
+          // is, so the OSC 52 guard is up for exactly the replay's bytes whatever a reset, a session
+          // switch or a live frame has queued around them.
+          instance.write('', () => {
+            replayDepthRef.current += 1;
+          });
           instance.write(new Uint8Array(buf), () => {
+            replayDepthRef.current -= 1;
             if (wsGenRef.current === gen) suppressInputRef.current = false;
           });
         } else {

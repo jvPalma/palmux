@@ -16,6 +16,7 @@ import { reloadApp } from './app-reload';
 import { DEFAULTS, type ClientSettings } from './settings';
 import { allProfiles, registerDynamicThemes, type ColorProfile } from './themes';
 import { Icon } from '../ui/icons';
+import { MARKDOWN_FONT_SIZE_KEY, readMarkdownFontSize } from './markdown-font-size';
 
 // The reload itself is the one thing here that navigates the page away.
 vi.mock('./app-reload', () => ({ reloadApp: vi.fn(() => Promise.resolve()) }));
@@ -2417,5 +2418,68 @@ describe('theme sub-view: Match system', () => {
     // What the user chose to edit stays chosen; the note now reads against the new scheme.
     expect(screen.getByTestId('set-theme-slot-light')).toHaveAttribute('data-state', 'on');
     expect(screen.getByTestId('theme-slots-note')).not.toHaveTextContent(/shows when/i);
+  });
+});
+
+// ── Markdown font size: its own key, never the settings object ─────────────────
+describe('Markdown font size row', () => {
+  beforeEach(() => localStorage.clear());
+  const input = () => screen.getByTestId('set-markdown-size');
+
+  it('is a number input under Code font size, in the same column and range', () => {
+    render(<SettingsFields settings={DEFAULTS} onChange={() => {}} />);
+    expect(input()).toHaveAttribute('type', 'number');
+    expect(input()).toHaveClass('ui-input', 'srow-num');
+    expect(input()).toHaveAttribute('min', '6');
+    expect(input()).toHaveAttribute('max', '48');
+    expect(input().closest('.srow-control')).not.toBeNull();
+    expect(screen.getByText('Markdown font size').closest('label')).toHaveAttribute(
+      'for',
+      'set-markdown-size',
+    );
+    const rows = [...document.querySelectorAll('.srow')].map((row) => row.textContent);
+    const at = (label: string) => rows.findIndex((text) => text?.startsWith(label));
+    expect(at('Markdown font size')).toBe(at('Code font size') + 1);
+  });
+
+  it('is empty, with the word Default in it, while the device never chose', () => {
+    render(<SettingsFields settings={DEFAULTS} onChange={() => {}} />);
+    expect(input()).toHaveValue(null);
+    expect(input()).toHaveAttribute('placeholder', 'Default');
+  });
+
+  it('shows the stored size and follows a change made elsewhere', () => {
+    localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, '17');
+    render(<SettingsFields settings={DEFAULTS} onChange={() => {}} />);
+    expect(input()).toHaveValue(17);
+    act(() => {
+      localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, '19');
+      window.dispatchEvent(new StorageEvent('storage', { key: MARKDOWN_FONT_SIZE_KEY, newValue: '19' }));
+    });
+    expect(input()).toHaveValue(19);
+  });
+
+  it('writes its own key and never goes through onChange, so a settings save cannot carry it', () => {
+    const onChange = vi.fn();
+    render(<SettingsFields settings={DEFAULTS} onChange={onChange} />);
+    fireEvent.change(input(), { target: { value: '18' } });
+    expect(readMarkdownFontSize()).toBe(18);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('clears back to the default with an empty field', () => {
+    localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, '18');
+    render(<SettingsFields settings={DEFAULTS} onChange={() => {}} />);
+    fireEvent.change(input(), { target: { value: '' } });
+    fireEvent.blur(input());
+    expect(localStorage.getItem(MARKDOWN_FONT_SIZE_KEY)).toBeNull();
+  });
+
+  it('leaves the terminal and code sizes to their own rows', () => {
+    const onChange = vi.fn();
+    render(<SettingsFields settings={{ ...DEFAULTS, fontSize: 15, codeFontSize: 12 }} onChange={onChange} />);
+    fireEvent.change(input(), { target: { value: '30' } });
+    expect(screen.getByTestId('set-size')).toHaveValue(15);
+    expect(screen.getByTestId('set-code-size')).toHaveValue(12);
   });
 });

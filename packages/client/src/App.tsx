@@ -449,6 +449,8 @@ export function App() {
   // The server announced batch writes in its last `ready`: until then the Source Control list
   // offers no row actions, because an older server has none of the routes they call.
   const [capScmBatch, setCapScmBatch] = useState(false);
+  // Whether the server has /file-raw and the literal /file-download (the PDF, audio and video viewers).
+  const [capFileViewers, setCapFileViewers] = useState(false);
   // The server's last `ready` said it has no detached windows. A ref beside the state: the first
   // `sessions` handler reads it in the same tick, before any render could show the state.
   const detachedUnsupportedRef = useRef(false);
@@ -2091,6 +2093,7 @@ export function App() {
         setWebApps(msg.webApps);
         setCapDetached(msg.detachedWindows === true);
         setCapScmBatch(msg.scmBatchWrites === true);
+        setCapFileViewers(msg.fileViewers === true);
         previewSupportedRef.current = msg.previewTabs === true;
         // A pin sent just before the socket went down may never have arrived.
         if (previewSupportedRef.current) {
@@ -2946,6 +2949,12 @@ export function App() {
       openPreview({ kind: 'editor', url: path, pin: !(opts?.preview ?? false) }),
     [openPreview],
   );
+  // A file picked in a path menu (a file or markdown tab's header): the Explorer's click, a preview
+  // open in the focused pane and no keyboard request. The pane focuses itself as its menu opens.
+  const openPreviewFile = useCallback(
+    (path: string): void => void openFileTab(path, { preview: true }),
+    [openFileTab],
+  );
 
   // `palmux open`: the paths open in the order typed and only the last one is selected. A create is
   // answered after every tab this call selects at once, so an earlier path that is shown would end
@@ -3699,6 +3708,9 @@ export function App() {
               onPinTab={pinTab}
               onPaneFocus={focusPaneOf}
               paneMenu={mobileActive ? openDrawer : undefined}
+              fileViewers={capFileViewers}
+              onToast={showToast}
+              onOpenFile={openPreviewFile}
             />
           </ReviewHostContext.Provider>
 

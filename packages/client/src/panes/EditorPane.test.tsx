@@ -590,6 +590,60 @@ describe('EditorPane over a file path', () => {
     expect(await screen.findByTestId('editor-load-error')).toHaveTextContent('9000000 bytes');
     expect(fakeMonaco.editor.create).not.toHaveBeenCalled();
   });
+
+  // FilePane swaps the editor for its "cannot show this file" panel on these two answers, and only
+  // on these: a 500 or a 404 is a failure worth the editor's own message, not a file that is
+  // not text.
+  it.each([
+    [413, 'file is 9000000 bytes; the editor limit is 52428800'],
+    [415, 'binary file'],
+    [415, 'not valid UTF-8 text'],
+  ])('reports a %i refusal to its host as unreadable', async (status, error) => {
+    fetchMock.mockImplementation(async () => ({ ok: false, status, json: async () => ({ error }) }));
+    const onUnreadable = vi.fn();
+    render(
+      <EditorPane
+        tabId="/p/a.bin"
+        filePath="/p/a.bin"
+        active
+        onDirtyChange={vi.fn()}
+        onUnreadable={onUnreadable}
+      />,
+    );
+    await waitFor(() => expect(onUnreadable).toHaveBeenCalledWith(error));
+    expect(onUnreadable).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not report a missing file or a server fault as unreadable', async () => {
+    const onUnreadable = vi.fn();
+    for (const status of [404, 500]) {
+      fetchMock.mockImplementation(async () => ({
+        ok: false,
+        status,
+        json: async () => ({ error: 'nope' }),
+      }));
+      const { unmount } = render(
+        <EditorPane
+          tabId="/p/a.txt"
+          filePath="/p/a.txt"
+          active
+          onDirtyChange={vi.fn()}
+          onUnreadable={onUnreadable}
+        />,
+      );
+      await screen.findByTestId('editor-load-error');
+      unmount();
+    }
+    expect(onUnreadable).not.toHaveBeenCalled();
+  });
+
+  it('does not report a tab note that fails to load', async () => {
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 415, text: async () => '' }));
+    const onUnreadable = vi.fn();
+    render(<EditorPane tabId="3" active onDirtyChange={vi.fn()} onUnreadable={onUnreadable} />);
+    await screen.findByTestId('editor-load-error');
+    expect(onUnreadable).not.toHaveBeenCalled();
+  });
 });
 
 // A new editor (Ctrl+Alt+N, the chooser) or a chosen editor pill takes the keyboard once Monaco

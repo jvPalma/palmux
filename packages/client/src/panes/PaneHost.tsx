@@ -46,6 +46,12 @@ interface PaneHostProps {
   onFocus: (id: string) => void;
   /** Set on mobile: pane headers get a ☰ that opens the session drawer. */
   onMenu?: (() => void) | undefined;
+  /** The server has `/file-raw` and `/file-download` (`ready.fileViewers`). */
+  fileViewers?: boolean | undefined;
+  /** A short message for the user (a file tab's Download failing). */
+  onToast?: ((message: string) => void) | undefined;
+  /** Open a file picked in a file or markdown tab's path menus, as an Explorer click does. */
+  onOpenFile?: ((path: string) => void) | undefined;
 }
 
 const rectStyle = (r: Rect, bodyOffset: boolean): CSSProperties => ({
@@ -69,6 +75,9 @@ export const PaneHost = memo(function PaneHost({
   onPinTab,
   onFocus,
   onMenu,
+  fileViewers,
+  onToast,
+  onOpenFile,
 }: PaneHostProps) {
   const panes = tabs.filter((t) => t.kind !== 'terminal');
   if (panes.length === 0) return null;
@@ -118,6 +127,11 @@ export const PaneHost = memo(function PaneHost({
                   onDirtyChange={(dirty) => onDirtyChange(tab.id, dirty)}
                   onSaved={() => onPinTab?.(tab.id)}
                   focused={focused}
+                  fileViewers={fileViewers}
+                  shown={shown}
+                  onToast={onToast}
+                  onOpenFile={onOpenFile}
+                  onFocusPane={() => onFocus(tab.id)}
                 />
               ) : (
                 <EditorPane
@@ -132,6 +146,8 @@ export const PaneHost = memo(function PaneHost({
                 tab={tab}
                 onChangePath={(path) => onChangeUrl(tab.id, path)}
                 onMenu={onMenu}
+                onOpenFile={onOpenFile}
+                onFocusPane={() => onFocus(tab.id)}
               />
             )}
             {/* A review is told whether it is shown and whether its slot has focus, and
