@@ -149,6 +149,17 @@ const postJson = async (body: unknown) => {
   return { status: res.statusCode, body: res.json() as Record<string, unknown> };
 };
 
+describe('the ready frame', () => {
+  it('announces the file viewers, so a client knows /file-raw and /file-download exist', async () => {
+    const { ws, messages } = await attach('0');
+    try {
+      expect(messages.find((m) => m.type === 'ready')).toMatchObject({ fileViewers: true });
+    } finally {
+      ws.close();
+    }
+  });
+});
+
 describe('POST /cli requests', () => {
   it('answers 400 for a request that names no command, an unknown one, or lacks a field', async () => {
     const { ws, messages } = await attach('0');
@@ -376,6 +387,29 @@ describe('POST /cli open', () => {
     await new Promise((r) => setTimeout(r, 100));
     expect(messages.some((m) => m.type === 'cliOpen')).toBe(false);
     ws.close();
+  });
+
+  it('opens a viewable file past the editor limit, and still refuses any other file past it', async () => {
+    const { ws, messages } = await attach('0');
+    try {
+      const pdf = join(files, 'open-big.pdf');
+      writeFileSync(pdf, Buffer.alloc(EDIT_LIMIT + 1, 0x25));
+      const text = textFile('open-big-too.txt', EDIT_LIMIT + 1);
+      const pending = post({ cmd: 'open', tty: shellTty, paths: [pdf, text] });
+      const sent = await frame(messages, 'cliOpen');
+      // Only the PDF reached the window: its viewer streams it, the editor would refuse the text.
+      expect(sent.paths).toEqual([pdf]);
+      answer(ws, sent.requestId, [{ path: pdf, ok: true }]);
+      const res = await pending;
+      expect(res.json()).toMatchObject({
+        opened: [pdf],
+        failed: [
+          { path: text, error: `file is ${EDIT_LIMIT + 1} bytes; the editor limit is ${EDIT_LIMIT}` },
+        ],
+      });
+    } finally {
+      ws.close();
+    }
   });
 
   it('keeps argument order across opened and failed, and reports window refusals and silences', async () => {

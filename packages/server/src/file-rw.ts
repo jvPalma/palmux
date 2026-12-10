@@ -71,7 +71,18 @@ export async function regularFile(path: string): Promise<FileError | { ok: true;
   return { ok: true, mode: st.mode };
 }
 
-/** Read a file as UTF-8 text. `maxBytes` guards the editor against a huge file. */
+/** The bytes inspected for a NUL, which is git's own `FIRST_FEW_BYTES`. */
+const BINARY_PROBE_BYTES = 8000;
+
+/**
+ * Read a file as UTF-8 text. `maxBytes` guards the editor against a huge file.
+ *
+ * What is not text is refused with 415 and not decoded: the editor's autosave writes its buffer
+ * back, so a lossy decode would rewrite every invalid byte of a binary file as U+FFFD on the
+ * first keystroke. A NUL in the first bytes is "binary file"; the strict decode catches the rest
+ * ("not valid UTF-8 text"), wherever in the file the bad byte is. A leading BOM stays in the text
+ * (`ignoreBOM`), as `readFile(…, 'utf8')` always returned it, so a save writes it back.
+ */
 export async function readTextFile(path: string, maxBytes: number): Promise<FileRead | FileError> {
   const gate = await regularFile(path);
   if (!gate.ok) return gate;
@@ -79,10 +90,22 @@ export async function readTextFile(path: string, maxBytes: number): Promise<File
   if (st.size > maxBytes) {
     return err(413, `file is ${st.size} bytes; the editor limit is ${maxBytes}`);
   }
+  let bytes: Buffer;
   try {
-    return { ok: true, text: await readFile(path, 'utf8'), path, size: st.size };
+    bytes = await readFile(path);
   } catch (e) {
     return err(400, `cannot read: ${String((e as { code?: string }).code ?? e)}`);
+  }
+  // The file may have grown since the stat: the cap is on what was read.
+  if (bytes.length > maxBytes) {
+    return err(413, `file is ${bytes.length} bytes; the editor limit is ${maxBytes}`);
+  }
+  if (bytes.subarray(0, BINARY_PROBE_BYTES).includes(0)) return err(415, 'binary file');
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    return { ok: true, text, path, size: bytes.length };
+  } catch {
+    return err(415, 'not valid UTF-8 text');
   }
 }
 

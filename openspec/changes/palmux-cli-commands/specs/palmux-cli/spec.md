@@ -86,8 +86,9 @@ exit status SHALL be 1 when any path failed.
 
 `palmux open <path>...` SHALL open each file as a pinned editor tab in the window, in the order given,
 showing the last one. A file already open in that window SHALL be selected, not opened twice. A path
-that is missing, a directory, not a regular file or over the editor's size limit SHALL be refused
-before anything is sent, with its reason.
+that is missing, a directory, not a regular file or, unless a viewer can show it (an image, PDF,
+audio or video file), over the editor's size limit SHALL be refused before anything is sent, with its
+reason. A viewable file opens in its viewer whatever its size.
 
 #### Scenario: Open one file
 

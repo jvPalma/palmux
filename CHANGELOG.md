@@ -7,7 +7,8 @@ All notable changes to palmux are documented here. The format follows
 ## [1.4.0] — Unreleased
 
 Two new shortcuts, a chosen tab that takes the keyboard at once, app shortcuts inside a proxied web
-page, a tmux picker that tells a failure from an empty server, and a much lighter app load.
+page, a tmux picker that tells a failure from an empty server, PDF, audio and video viewers, and a
+much lighter app load.
 
 ### Added
 
@@ -19,6 +20,15 @@ page, a tmux picker that tells a failure from an empty server, and a much lighte
   an `/artifacts/` page keep their keys: the browser lets no page listen to another origin's keyboard.
 - **Retry in the tmux picker.** When tmux cannot list its sessions, the picker says why ("Could not
   list tmux sessions: <reason>.") and offers Retry.
+- **PDF, audio and video files open in a viewer.** A PDF is drawn page by page, fitted to the pane,
+  with a page count, a reload button and a password prompt; audio and video play with the browser's
+  own controls and seek. A 78 MB PDF draws its first page after about 5 MB, because only the
+  bytes a page needs are fetched. `palmux open` opens these files whatever their size (other files
+  keep the editor limit). The PDF viewer shows no text layer, annotations, forms or search.
+- **A file palmux cannot show says so.** A binary file, a file that is not UTF-8, one over the
+  editor limit, or a viewer that fails now shows "palmux cannot show this file" with the reason and
+  a **Download** button, instead of an empty editor. Download takes the file exactly as named:
+  `report[1].zip` no longer fetches `report1.zip`.
 
 ### Changed
 
@@ -32,10 +42,17 @@ page, a tmux picker that tells a failure from an empty server, and a much lighte
 
 ### Fixed
 
+- **A binary file no longer opens as garbage in the editor.** A file with NUL bytes or invalid UTF-8
+  used to open in the editor, and one save rewrote every invalid byte. The server now refuses it
+  (415) and the pane shows the panel above.
 - **"No tmux sessions running" over live sessions.** Any tmux failure (a timeout, `server exited
   unexpectedly`, a socket palmux may not open) read as an empty server; the picker showed that over
   23 live sessions. Only tmux's own "no server" messages mean empty now. A failed request is an
   error too, never "tmux is not installed".
+- **A copy from the terminal no longer repeats.** After a copy with OSC 52 (Claude Code `/copy`,
+  `dr copy`, `cat file | dr copy`), switching tabs and back, or a reconnect, copied the same text again,
+  and on a phone the keyboard animated each time. A replay of the terminal's history never writes the
+  clipboard now; a copy you make afterwards still does.
 - **Keys reaching a hidden web page.** A shortcut typed inside a web page that switched tabs left
   focus in the hidden page, and the next keys went to it. A web pane now gives up focus when it is
   hidden.
@@ -44,6 +61,11 @@ page, a tmux picker that tells a failure from an empty server, and a much lighte
 
 - **The tmux error and Retry need a server restart.** Until then the picker behaves as in 1.3.0.
   Everything else is client-only: rebuild the client and reload each window.
+- **The viewers, the literal Download and the binary-file refusal need a server restart too.** A
+  restart costs every live terminal, so choose the moment. Until then a client that has the new
+  build shows PDF, audio and video files with "this needs a newer palmux server (restart it)" and no
+  Download button; images keep working. The build now also copies pdf.js's data files to `pdfjs/`
+  next to the app: serve the whole client directory, not only `index.html` and `assets/`.
 
 ## [1.3.0] — 2026-11-12
 

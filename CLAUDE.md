@@ -1494,6 +1494,44 @@ so `onSaveError` carries the server's own message up to `FilePane`'s header. `Re
 for a form that renders (`.md`), DISABLED rather than hidden for anything else, and both views stay
 mounted so a toggle cannot discard unsaved text.
 
+**A file a browser can show opens in a viewer, not in Monaco** (1.4.0, `shared/image-file.ts`
+`viewableKind`, `panes/FilePane.tsx`, `PdfView.tsx`, `server/file-raw.ts`). The kind comes from the
+extension through one Map-based table (a plain object answered `notes.constructor` with a function):
+image, pdf, audio, video. An image keeps `/file-image`; the rest read `GET /file-raw?path=<abs>`, which
+opens the file ONCE (`O_RDONLY | O_NONBLOCK`, so a FIFO named `x.mp4` cannot hang the request),
+`fstat`s that handle, and streams the extent from it (Range, 206 and 416, HEAD), `private, no-store`,
+`nosniff` and a `sandbox` CSP. Fastify's derived HEAD route sends `content-length: 0` and drains a stream
+payload, so both routes are declared `['GET', 'HEAD']` with `exposeHeadRoute: false`. A viewer kind
+hides Read/Edit and the save state, and `palmux open` of one skips the editor size limit (a 78 MB
+manual opens; any other file past it is still refused). **`/file` refuses what is not text** with
+415 (`binary file`: a NUL in the first 8000 bytes; `not valid UTF-8 text`: a FATAL decode, because a
+lossy one would let one autosave rewrite every invalid byte as U+FFFD; a BOM stays in the text), and
+`EditorPane` reports 413 and 415 through `onUnreadable`. That, and any viewer that fails (an
+`<img>` error, a media error, a pdf.js rejection; a 404 reads "File not found"), puts up ONE panel,
+"palmux cannot show this file", with a **Download that is literal**: `GET /file-download?path=` is one
+file with no glob (`/download` would read `report[1].zip` as a pattern and fetch `report1.zip`), with
+`content-disposition: attachment` and a marker header `x-palmux-literal: 1`, and the client saves ONLY a
+response that carries it (a server without the route answers the SPA shell, 200 text/html, which must
+save nothing). A `palmux open file:line` position parked for a viewer or the panel is taken and dropped.
+**Mixed versions:** `ready.fileViewers` is presentation only. Without it a pdf, audio or video tab says
+"this needs a newer palmux server (restart it)", makes no `/file-raw` request and offers NO Download
+(the literal route and its marker do not exist there); images still use `/file-image`.
+**pdf.js** (`pdfjs-dist`, pinned exact, Apache-2.0) is a lazy chunk: `FilePane` mounts `PdfView` only once
+its tab has been SHOWN (`PaneHost` mounts every restored tab, and a PDF behind the terminal must cost no
+chunk, worker or request; audio and video get their `src` the same way). Pages are placeholders fitted to
+the pane's width; only those near the viewport hold a canvas (at `min(devicePixelRatio, 2)`), and a page
+that scrolls away cancels its render and zeroes the canvas. `disableStream` AND `disableAutoFetch` are both
+on: with streaming left on pdf.js reads the first request to its end in the background whatever
+`disableAutoFetch` says (measured on a 78 MB, 36-page manual: all 78 MB to draw page 1; now 5.5 MB for page 1
+and about 7 MB more for three jumps further down). The assets pdf.js loads on demand (`cmaps/`, `standard_fonts/`, `wasm/`, `iccs/`) are
+copied to `<dist>/pdfjs/` by `vite-pdfjs-assets.ts` (and served from `node_modules` in dev) because the
+cookie gate must serve them; **a miss there answers the SPA shell with a 200**, so check content type and
+bytes, never the status. A password-protected PDF shows a pane-local field (wrong password: "Incorrect
+password"; dismissed: the panel). **Known limit, accepted by the owner (no version binding, no 412):** a
+PDF regenerated while it is open can show pages of both versions until its ⟳ reloads it. No text layer,
+annotations, forms or search. The Vite dev proxy lists `/file-image`, `/file-raw` and `/file-download`
+anchored, like `/file`.
+
 **tmux session picker.** `[+]` → "New terminal (tmux)…" lists the host's tmux sessions
 (`server/tmux.ts`, `GET /tmux-sessions`, client `panes/tmux-sessions.ts`) with `＋ New tmux session`
 pinned on top. Picking one spawns the terminal straight inside it. Three things make this work:
@@ -2998,6 +3036,33 @@ user-facing interaction.
   Known limit, unfixed: once the scrollback is FULL every absolute index shifts
   down by one per new line, so long-lived ranges drift — that needs an xterm marker
   per range rather than a number.
+- **A replay never copies: OSC 52 is suppressed IN THE PARSER while a replay is parsed** (`TerminalPane`,
+  `TerminalPane.osc52.test.tsx`). The server's 512 KB ring holds every OSC 52 a program printed, and each
+  snapshot (a tab switch, a WebSocket reconnect, the cold-start restore) wrote the clipboard again through
+  `ClipboardAddon`, which on a phone animates the keyboard each time (Claude Code `/copy`, `dr copy`).
+  Measured against tmux 3.7b (isolated `-L` server, `set-clipboard on`, `allow-passthrough on`): an OSC 52
+  reaches the client once and a `switch-client` away and back sends none, so a tmux session switch is not
+  the cause; the repeats are palmux replays. The pane registers `parser.registerOscHandler(52, () =>
+  replayDepthRef.current > 0)` AFTER the addon (xterm calls OSC handlers newest first and stops at the first
+  that returns `true`; `useTerminal` loads the addon in an effect declared before the pane's own, in the
+  commit that hands the pane its instance), so the order is a test, not a hope. The replay branch is
+  `write('', depth++)` then `write(bytes, depth--)`: xterm runs a chunk's callback after that chunk is parsed
+  and before the next, so the depth is above 0 exactly while the replay's bytes are parsed, whatever a
+  `reset()`, a session switch or a live frame has queued around them. It counts queue positions, so it is
+  NOT generation-gated and is zeroed only when the pane gets a new instance (a disposed one fires no
+  callbacks). Two designs were rejected: a plain flag (`reset()` keeps xterm's write queue, so a snapshot
+  queued before a fast switch is parsed after the flag was cleared) and a byte filter on the frame (it cannot
+  agree with xterm about where an OSC starts or ends: `052` is handler 52, U+009D is an OSC introducer, CAN,
+  SUB, a bare ESC and C1 ST end or abort one, and a frame can stop mid-sequence). **Session boundary:**
+  `reset()` keeps the parser's state too, so an OSC left open at the end of session A's replay would be
+  finished by session B's first BEL and copy A's text. Every session swap queues `write('\x18')` (CAN: aborts
+  any control string, does nothing in the ground state) BEFORE the reset; within one session nothing is
+  cancelled. Live output is untouched. Pinned against xterm 6.0.0 and addon-clipboard 0.2.0 with the real
+  parser and addon (a bump re-runs them). **Known limit, unfixed:** `PtySession.snapshot()` appends mode-restore
+  CSIs after the ring, so a client that attaches while a program is in the middle of printing an OSC 52 gets
+  that one sequence ended by the CSI's ESC: that copy is lost and its tail can show once as text. It needs an
+  attach inside the few ms of one PTY chunk, it is not the repeated copy, and fixing it is a server change.
+  **Also unfixed:** `suppressInputRef` (the DA/DSR report gate) has the same queue race.
 
 **The PWA manifest is SERVED, not static** (`server/manifest.ts`): an installed app paints its
   system bars from the MANIFEST, never from the `<meta name="theme-color">` the client rewrites on

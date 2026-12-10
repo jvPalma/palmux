@@ -32,6 +32,7 @@ import {
   type ReadSnapshot,
   type ScmStatus,
   type ServerMessage,
+  viewableKind,
 } from '@palmux/shared';
 import { expandHome, resolveDownload } from './download';
 import { regularFile } from './file-rw';
@@ -281,10 +282,12 @@ export function registerCliRoutes(
     };
   }
 
-  /** The reason a file cannot be opened in the editor, or null. */
+  /** The reason a file cannot be opened in its tab, or null. */
   async function openRefusal(path: string): Promise<string | null> {
     const gate = await regularFile(path);
     if (!gate.ok) return gate.message;
+    // A viewable file opens in its viewer, which streams it with ranges: the editor's cap is not its limit.
+    if (viewableKind(path) !== null) return null;
     let size: number;
     try {
       size = (await stat(path)).size;

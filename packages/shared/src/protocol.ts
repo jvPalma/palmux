@@ -137,6 +137,11 @@ export interface ReadyMessage {
   previewTabs?: true;
   /** Present (`true`) when the server has the batch stage, unstage and discard routes. */
   scmBatchWrites?: true;
+  /**
+   * Present (`true`) when the server has `/file-raw` (pdf, audio and video viewers) and the literal
+   * `/file-download`. Decides presentation only; the download's own marker header decides saving.
+   */
+  fileViewers?: true;
 }
 
 /** Current server-persisted settings. Sent on connect and after any change. */
@@ -650,6 +655,7 @@ export function parseServerMessage(data: string): ServerMessage | null {
           ...(raw['detachedWindows'] === true ? { detachedWindows: true as const } : {}),
           ...(raw['previewTabs'] === true ? { previewTabs: true as const } : {}),
           ...(raw['scmBatchWrites'] === true ? { scmBatchWrites: true as const } : {}),
+          ...(raw['fileViewers'] === true ? { fileViewers: true as const } : {}),
         };
       }
       return null;

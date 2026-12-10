@@ -47,6 +47,37 @@ describe('readTextFile', () => {
     const r = await readTextFile(f, 10);
     expect(r).toMatchObject({ ok: false, status: 413 });
   });
+
+  it('answers 415 binary file for a NUL in the first bytes', async () => {
+    const f = join(tmp(), 'a.bin');
+    writeFileSync(f, Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.from([0, 1, 2]), Buffer.from('rest')]));
+    expect(await readTextFile(f, CAP)).toEqual({ ok: false, status: 415, message: 'binary file' });
+  });
+
+  it('answers 415 not valid UTF-8 for a bad byte past the first 8000, where no NUL probe reaches', async () => {
+    const f = join(tmp(), 'late.txt');
+    writeFileSync(f, Buffer.concat([Buffer.from('a'.repeat(9000)), Buffer.from([0xff, 0xfe]), Buffer.from('tail')]));
+    expect(await readTextFile(f, CAP)).toEqual({ ok: false, status: 415, message: 'not valid UTF-8 text' });
+  });
+
+  it('reads valid multibyte text, and keeps a leading BOM in the text as readFile did', async () => {
+    const text = 'ação — 日本語 😀\n';
+    const plain = join(tmp(), 'u.txt');
+    writeFileSync(plain, text);
+    expect(await readTextFile(plain, CAP)).toMatchObject({ ok: true, text, size: Buffer.byteLength(text) });
+    // A save writes this text back, so a BOM that was dropped here would be stripped from the file.
+    const bom = join(tmp(), 'bom.txt');
+    const body = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text)]);
+    writeFileSync(bom, body);
+    const r = await readTextFile(bom, CAP);
+    expect(r).toMatchObject({ ok: true, text: `\uFEFF${text}`, size: body.length });
+  });
+
+  it('reads an empty file as empty text', async () => {
+    const f = join(tmp(), 'empty.txt');
+    writeFileSync(f, '');
+    expect(await readTextFile(f, CAP)).toMatchObject({ ok: true, text: '', size: 0 });
+  });
 });
 
 describe('writeTextFile', () => {
