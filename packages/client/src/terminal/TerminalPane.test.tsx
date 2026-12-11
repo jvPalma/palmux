@@ -6,6 +6,7 @@ import type { CliGoto, CliResultEntry, CliResultMessage, ServerMessage } from '@
 import { DEFAULTS } from '../settings/settings';
 import { createSplitRegistry } from '../session/SplitFocusContext';
 import { TerminalPane } from './TerminalPane';
+import { requestTabFocus, resetTabFocus } from '../session/tab-focus';
 
 const { sockets } = vi.hoisted(() => ({
   sockets: [] as Array<{
@@ -64,9 +65,10 @@ const instance = {
   textarea: null,
   modes: { bracketedPasteMode: false },
   buffer: { active: { viewportY: 0 } },
+  parser: { registerOscHandler: () => ({ dispose: () => {} }) },
   reset: () => {},
   write: () => {},
-  focus: () => {},
+  focus: vi.fn(),
   blur: () => {},
   hasSelection: () => false,
 };
@@ -84,6 +86,7 @@ const terminal = {
   linkAt: () => null,
   outputZone: () => null,
   clearLinks: () => {},
+  clearOutputZone: () => {},
 };
 vi.mock('./useTerminal', () => ({ openLink: () => {}, useTerminal: () => terminal }));
 vi.mock('./useFileUpload', () => ({
@@ -181,6 +184,45 @@ describe('TerminalPane eviction', () => {
     expect(overlay()).not.toBeNull();
     rerender(pane('4'));
     expect(overlay()).toBeNull();
+  });
+});
+
+// A pill click or a chord asks for the keyboard. A switch between two terminals of one pane keeps
+// the same xterm, so without the request focus stayed on the pill and the shell needed a click.
+describe('TerminalPane keyboard focus', () => {
+  beforeEach(() => {
+    sockets.length = 0;
+    instance.focus.mockClear();
+    resetTabFocus();
+  });
+
+  it('takes the keyboard when the tab it switches to was chosen, once', () => {
+    const { rerender } = render(pane('3'));
+    requestTabFocus('4');
+    expect(instance.focus).not.toHaveBeenCalled();
+    rerender(pane('4'));
+    expect(instance.focus).toHaveBeenCalledTimes(1);
+    rerender(pane('4'));
+    expect(instance.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('takes it at once for the tab it already shows', () => {
+    render(pane('3'));
+    requestTabFocus('3');
+    expect(instance.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the keyboard alone on a switch nobody chose (a broadcast)', () => {
+    const { rerender } = render(pane('3'));
+    rerender(pane('4'));
+    expect(instance.focus).not.toHaveBeenCalled();
+  });
+
+  it("leaves the exit overlay's button focused", () => {
+    render(pane('3'));
+    act(() => socketFor('3').message({ type: 'detached' }));
+    requestTabFocus('3');
+    expect(instance.focus).not.toHaveBeenCalled();
   });
 });
 

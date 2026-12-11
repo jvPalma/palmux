@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { isTmuxSessionName, listTmuxSessions, tmuxAttachCommand } from './tmux';
 
@@ -84,6 +87,68 @@ describe('listTmuxSessions', () => {
     } finally {
       process.env['PATH'] = real ?? '';
     }
+  });
+
+  // A tmux that RUNS and fails used to read as an empty server, so the chooser said
+  // "No tmux sessions running" over a host with 23 live sessions. Each case puts a
+  // fake tmux alone on PATH, so the answer does not depend on this machine's tmux.
+  describe('with a tmux that fails', () => {
+    const withFakeTmux = async (script: string) => {
+      const real = process.env['PATH'];
+      const dir = mkdtempSync(join(tmpdir(), 'palmux-fake-tmux-'));
+      writeFileSync(join(dir, 'tmux'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      process.env['PATH'] = dir;
+      try {
+        return await listTmuxSessions();
+      } finally {
+        process.env['PATH'] = real ?? '';
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    it('reads "no server running" as an empty server, not an error', async () => {
+      const out = await withFakeTmux(
+        'echo "no server running on /tmp/tmux-1000/default" >&2; exit 1',
+      );
+      expect(out).toEqual({ available: true, sessions: [] });
+    });
+
+    it('reads a missing socket as an empty server, not an error', async () => {
+      const out = await withFakeTmux(
+        'echo "error connecting to /tmp/tmux-1000/default (No such file or directory)" >&2; exit 1',
+      );
+      expect(out).toEqual({ available: true, sessions: [] });
+    });
+
+    it('reports a socket it may not open as a failure', async () => {
+      const out = await withFakeTmux(
+        'echo "error connecting to /tmp/tmux-1000/default (Permission denied)" >&2; exit 1',
+      );
+      expect(out).toEqual({
+        available: true,
+        sessions: [],
+        error: 'error connecting to /tmp/tmux-1000/default (Permission denied)',
+      });
+    });
+
+    it('reports any other failure with what tmux said', async () => {
+      const out = await withFakeTmux('echo "server exited unexpectedly" >&2; exit 1');
+      expect(out).toEqual({ available: true, sessions: [], error: 'server exited unexpectedly' });
+    });
+
+    it('reports a silent failure by its exit code', async () => {
+      const out = await withFakeTmux('exit 3');
+      expect(out).toEqual({ available: true, sessions: [], error: 'tmux exited with code 3' });
+    });
+
+    it('reports a tmux that never answers', { timeout: 10_000 }, async () => {
+      const out = await withFakeTmux('exec /bin/sleep 10');
+      expect(out).toEqual({
+        available: true,
+        sessions: [],
+        error: 'tmux did not answer within 3 s',
+      });
+    });
   });
 
   it('never throws and never reports a missing tmux as an empty server', async () => {

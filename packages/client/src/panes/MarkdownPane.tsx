@@ -18,7 +18,10 @@ import {
 import type { TabMeta } from '@palmux/shared';
 import { renderMarkdown } from './markdown-render';
 import { Icon } from '../ui/icons';
-import { loadSettings, onSettingsChange } from '../settings/settings';
+import { useMarkdownFontPx } from '../settings/markdown-font-size';
+import { MarkdownFontStepper } from './MarkdownFontStepper';
+import { Breadcrumbs } from './Breadcrumbs';
+import { useFileWatch } from './file-watch';
 
 interface Listing {
   dir: string | null;
@@ -30,29 +33,67 @@ interface Listing {
 
 interface MarkdownPaneProps {
   tab: TabMeta;
-  /** Persist a new file path for this tab (routes through updateTab{url}). */
+  /**
+   * Follow a relative .md link. A markdown tab moves to it (updateTab{url}); the Read view of a file
+   * tab hands it to the host's open instead, since that tab is an editor (see PaneHost).
+   */
   onChangePath: (path: string) => void;
   /** Mobile: opens the session drawer. */
   onMenu?: (() => void) | undefined;
+  /**
+   * The pane is the Read view of a file tab, whose own header carries the path and the size
+   * stepper: this one draws none. Hiding a second header in CSS would leave a second bar of
+   * controls mounted behind it.
+   */
+  embedded?: boolean | undefined;
+  /** Open a file picked in the header's path menus, as an Explorer click does. */
+  onOpenFile?: ((path: string) => void) | undefined;
+  /** A path menu is opening: focus this pane first, so the pick lands in it. */
+  onFocusPane?: (() => void) | undefined;
+  /**
+   * The tab is on screen: a path menu left open closes when it is hidden (see Breadcrumbs), and the
+   * file is followed on disk only while it is.
+   */
+  visible?: boolean | undefined;
+  /**
+   * The server answers ETags (`ready.fileEtags`): the shown document is checked against the file and
+   * re-rendered, in place, when it changed.
+   */
+  fileEtags?: boolean | undefined;
 }
 
 const baseName = (p: string): string => p.split('/').pop() ?? p;
 
-export const MarkdownPane = ({ tab, onChangePath, onMenu }: MarkdownPaneProps) => {
+export const MarkdownPane = ({
+  tab,
+  onChangePath,
+  onMenu,
+  embedded = false,
+  onOpenFile,
+  onFocusPane,
+  visible = true,
+  fileEtags = false,
+}: MarkdownPaneProps) => {
   const path = tab.url;
   const [browsing, setBrowsing] = useState(path === undefined);
   const [browseDir, setBrowseDir] = useState<string | null>(null);
   const [listing, setListing] = useState<Listing | null>(null);
   const [html, setHtml] = useState('');
   const bodyRef = useRef<HTMLDivElement>(null);
-  // Prose base size follows the terminal font size (matches the editor's +1),
-  // so the markdown tab scales like every other tab. All prose uses em units,
-  // so setting the base scales headings/code/etc. proportionally.
-  const [mdFontSize, setMdFontSize] = useState(() => loadSettings().fontSize + 1);
-  useEffect(() => onSettingsChange((s) => setMdFontSize(s.fontSize + 1)), []);
+  // Prose base size: its own once the device chose one, else the terminal's plus one (as the
+  // editor's). All prose uses em units, so setting the base scales headings/code/etc.
+  // proportionally.
+  const mdFontSize = useMarkdownFontPx();
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [error, setError] = useState('');
   const [nonce, setNonce] = useState(0); // refresh = re-fetch the same path
+  // What the shown document was rendered from: its path, the file's version and its text. The
+  // identity is the key: a check whose answer finds another record than the one it started from
+  // describes a document that is gone.
+  const shownRef = useRef<{ path: string; etag: string; text: string } | null>(null);
+  // Read by the load below, which must not re-run when the server's `ready` arrives.
+  const fileEtagsRef = useRef(fileEtags);
+  fileEtagsRef.current = fileEtags;
 
   // A path appearing (created-with-path, or navigation) shows the document; a
   // path-less tab only ever browses. Adjusting `browsing` on a path CHANGE during
@@ -73,8 +114,11 @@ export const MarkdownPane = ({ tab, onChangePath, onMenu }: MarkdownPaneProps) =
       try {
         const res = await fetch(`/md-file?path=${encodeURIComponent(path)}`);
         if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-        const rendered = await renderMarkdown(await res.text(), path);
+        const text = await res.text();
+        const etag = fileEtagsRef.current ? res.headers.get('etag') : null;
+        const rendered = await renderMarkdown(text, path);
         if (stale) return;
+        shownRef.current = etag === null ? null : { path, etag, text };
         setHtml(rendered);
         setStatus('ready');
       } catch (err) {
@@ -87,6 +131,33 @@ export const MarkdownPane = ({ tab, onChangePath, onMenu }: MarkdownPaneProps) =
       stale = true;
     };
   }, [path, browsing, nonce]);
+
+  // Follow the file on disk. A check is a conditional fetch and a 304 changes nothing; a new version
+  // is re-rendered into the document that is already on screen, with no loading state, so the
+  // reader keeps their place. The text is compared as well: a touched file is a new version of the
+  // same document and redraws nothing. An answer to a check from before a hide is dropped. Only the
+  // document the tab shows NOW is asked about: in the render where the tab moves to another path the
+  // record is still the old one's, until the new path loads.
+  useFileWatch(
+    fileEtags && visible && !browsing && path !== undefined && status === 'ready',
+    async (signal) => {
+      const from = shownRef.current;
+      if (!from || from.path !== path) return;
+      const res = await fetch(`/md-file?path=${encodeURIComponent(from.path)}`, {
+        headers: { 'if-none-match': from.etag },
+        signal,
+      });
+      if (signal.aborted || !res.ok) return; // 304 is not ok: unchanged. Anything else changes nothing.
+      const etag = res.headers.get('etag');
+      const text = await res.text();
+      if (signal.aborted || etag === null || etag === from.etag) return;
+      const rendered = text === from.text ? null : await renderMarkdown(text, from.path);
+      if (signal.aborted || shownRef.current !== from) return;
+      shownRef.current = { path: from.path, etag, text };
+      if (rendered !== null) setHtml(rendered);
+    },
+    path,
+  );
 
   // Browser view: list the roots (dir null) or a confined directory.
   useEffect(() => {
@@ -169,55 +240,75 @@ export const MarkdownPane = ({ tab, onChangePath, onMenu }: MarkdownPaneProps) =
 
   return (
     <div className="pane-frame" data-testid="markdown-pane">
-      <div className="pane-header">
-        {onMenu && (
+      {!embedded && (
+        <div className="pane-header">
+          {onMenu && (
+            <button
+              className="pane-btn"
+              aria-label="Menu"
+              onPointerDown={(e) => (e.preventDefault(), onMenu())}
+            >
+              <Icon name="menu" />
+            </button>
+          )}
+          {path !== undefined && !browsing ? (
+            <>
+              <span className="pane-title">
+                <Icon name="book" />
+              </span>
+              <Breadcrumbs
+                path={path}
+                onOpenFile={onOpenFile}
+                onOpen={onFocusPane}
+                visible={visible}
+                data-testid="md-breadcrumbs"
+              />
+            </>
+          ) : (
+            <>
+              <span className="pane-title">
+                <Icon name="book" /> {path ? baseName(path) : 'markdown'}
+              </span>
+              <span className="md-path" title={path ?? ''}>
+                {browsing ? (browseDir ?? 'roots') : (path ?? '')}
+              </span>
+            </>
+          )}
+          <span className="spacer" />
+          {path !== undefined && !browsing && <MarkdownFontStepper />}
           <button
             className="pane-btn"
-            aria-label="Menu"
-            onPointerDown={(e) => (e.preventDefault(), onMenu())}
+            title="Browse configured folders"
+            data-testid="md-browse"
+            onClick={() => {
+              setBrowseDir(null);
+              setBrowsing(true);
+            }}
           >
-            <Icon name="menu" />
+            <Icon name="folder-open" />
           </button>
-        )}
-        <span className="pane-title">
-          <Icon name="book" /> {path ? baseName(path) : 'markdown'}
-        </span>
-        <span className="md-path" title={path ?? ''}>
-          {browsing ? (browseDir ?? 'roots') : (path ?? '')}
-        </span>
-        <span className="spacer" />
-        <button
-          className="pane-btn"
-          title="Browse configured folders"
-          data-testid="md-browse"
-          onClick={() => {
-            setBrowseDir(null);
-            setBrowsing(true);
-          }}
-        >
-          <Icon name="folder-open" />
-        </button>
-        {path !== undefined && !browsing && (
-          <button
-            className="pane-btn"
-            title="Re-read the file"
-            data-testid="md-refresh"
-            onClick={() => setNonce((n) => n + 1)}
-          >
-            <Icon name="reload" />
-          </button>
-        )}
-        {path !== undefined && browsing && (
-          <button
-            className="pane-btn"
-            title="Back to the document"
-            data-testid="md-back"
-            onClick={() => setBrowsing(false)}
-          >
-            <Icon name="back" />
-          </button>
-        )}
-      </div>
+          {path !== undefined && !browsing && (
+            <button
+              className="pane-btn"
+              title="Re-read the file"
+              data-testid="md-refresh"
+              onClick={() => setNonce((n) => n + 1)}
+            >
+              <Icon name="reload" />
+            </button>
+          )}
+          {path !== undefined && browsing && (
+            <button
+              className="pane-btn"
+              title="Back to the document"
+              data-testid="md-back"
+              onClick={() => setBrowsing(false)}
+            >
+              <Icon name="back" />
+            </button>
+          )}
+        </div>
+      )}
 
       {browsing ? (
         <div className="md-browser" data-testid="md-browser">
@@ -273,16 +364,20 @@ export const MarkdownPane = ({ tab, onChangePath, onMenu }: MarkdownPaneProps) =
       ) : status === 'loading' ? (
         <p className="pane-loading">Loading…</p>
       ) : (
-        <div
-          ref={bodyRef}
-          className="md-body"
-          data-testid="md-body"
-          style={{ fontSize: mdFontSize }}
-          onClick={onBodyClick}
-          // Rendered through marked → DOMPurify → link rewriting (markdown-render.ts),
-          // then coloured in place by Monaco's tokenizer (markdown-code.ts).
-          dangerouslySetInnerHTML={{ __html: html }}
-        />
+        // The scroller spans the pane, so its scrollbar sits on the pane's edge; the reading
+        // column (.md-body) keeps its max-width inside it.
+        <div className="md-scroll" data-testid="md-scroll">
+          <div
+            ref={bodyRef}
+            className="md-body"
+            data-testid="md-body"
+            style={{ fontSize: mdFontSize }}
+            onClick={onBodyClick}
+            // Rendered through marked → DOMPurify → link rewriting (markdown-render.ts),
+            // then coloured in place by Monaco's tokenizer (markdown-code.ts).
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+        </div>
       )}
     </div>
   );

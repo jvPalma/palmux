@@ -9,6 +9,7 @@ import type {
 } from '@palmux/shared';
 import {
   DEFAULT_MAX_UPLOAD_BYTES,
+  fileIdentity,
   forgivingOrder,
   normalizeOrder,
   fileReviewUrl,
@@ -50,7 +51,7 @@ import { buildDiagnosticsReport } from './diagnostics/diagnostics-report';
 import { copyText } from './mobile/clipboard';
 import { hasNativeSelection } from './mobile/native-selection';
 import { TipsPanel } from './tips/TipsPanel';
-import { registerFonts } from './settings/fonts';
+import { loadFontStack, registerFonts, withSymbolFallback } from './settings/fonts';
 import {
   allProfiles,
   applyThemeTokens,
@@ -112,6 +113,7 @@ import {
   type WindowSelection,
 } from './session/window-selection';
 import { createSplitRegistry } from './session/SplitFocusContext';
+import { requestTabFocus } from './session/tab-focus';
 import { useDictation } from './dictation/useDictation';
 import { DictationHistory } from './dictation/DictationHistory';
 import { layoutKey, useEditorGroups, type Placement } from './session/useEditorGroups';
@@ -164,8 +166,20 @@ const PENDING_REVIEW_MS = 5000;
 
 /** What an open did: `held` when another window holds the file, `failed` when nothing was sent. */
 type OpenResult = 'opened' | 'held' | 'failed';
+/**
+ * What a tab of `kind` is open on. An editor file is named by its `fileIdentity`, so
+ * `/work/./notes.md` and `/work/notes.md` are one file and one tab: two tabs over one file would be
+ * two editors, and the last save would silently win. A `..` segment is kept, because after a symlink
+ * it names another folder, and merging two files would show one's editor for the other. A review url,
+ * or a path that is not absolute, is its own name. Only for comparing: what is sent and stored stays
+ * as it was given.
+ */
+const targetOf = (kind: string, url: string): string =>
+  (kind === 'editor' && fileIdentity(url)) || url;
+const sameTarget = (kind: string, a: string | undefined, b: string): boolean =>
+  a !== undefined && targetOf(kind, a) === targetOf(kind, b);
 /** The key of `pendingCreatesRef`: one create per kind and target. */
-const createKey = (kind: string, url: string): string => `${kind}\0${url}`;
+const createKey = (kind: string, url: string): string => `${kind}\0${targetOf(kind, url)}`;
 
 /** How long a single-file review's move to another file waits for a broadcast to show it. */
 const SHOW_FILE_MS = 2000;
@@ -189,6 +203,9 @@ interface PendingPreview {
 
 /** What `createTab` takes: the chooser's spec, or a preview open's. */
 type AppCreateSpec = CreateSpec & { preview?: true };
+
+/** How long a create this window asked to focus waits for its `tabCreated` before it is forgotten. */
+const FOCUS_CREATE_MS = 5_000;
 
 /**
  * How long a move to another window is held against the server's broadcasts. A frame already in
@@ -445,6 +462,10 @@ export function App() {
   // The server announced batch writes in its last `ready`: until then the Source Control list
   // offers no row actions, because an older server has none of the routes they call.
   const [capScmBatch, setCapScmBatch] = useState(false);
+  // Whether the server has /file-raw and the literal /file-download (the PDF, audio and video viewers).
+  const [capFileViewers, setCapFileViewers] = useState(false);
+  // Whether the server answers file ETags: open files follow the disk, and saves are held to the version read.
+  const [capFileEtags, setCapFileEtags] = useState(false);
   // The server's last `ready` said it has no detached windows. A ref beside the state: the first
   // `sessions` handler reads it in the same tick, before any render could show the state.
   const detachedUnsupportedRef = useRef(false);
@@ -596,6 +617,9 @@ export function App() {
     if (drawerHoldRef.current?.picker) releaseDrawerHold();
   }, [releaseDrawerHold]);
   const [fontFamilies, setFontFamilies] = useState<string[]>([]);
+  // Set by the first `fonts` frame. The picker list can stay empty (a host whose only
+  // server face is the symbols fallback), so it cannot say whether the frame arrived.
+  const [fontsRegistered, setFontsRegistered] = useState(false);
   // The LATEST selection, ahead of React, for the reason `tabsRef` gives below: a
   // close-navigation only queues `setSessionId`, and the next broadcast must
   // decide from the tab it chose, not from the dead one against a list that no
@@ -876,6 +900,20 @@ export function App() {
     document.documentElement.style.setProperty('--font-mono', settings.fontFamily);
   }, [settings.fontFamily]);
 
+  // Registered faces are fetched on demand (settings/fonts.ts), so fetch the ones the
+  // terminal draws with once the server's faces are registered or the family changes,
+  // then re-rasterize EVERY pane (not just the focused one).
+  useEffect(() => {
+    if (!fontsRegistered) return;
+    let cancelled = false;
+    void loadFontStack(withSymbolFallback(settings.fontFamily)).then(() => {
+      if (!cancelled) registry.forEachApi((api) => api.refreshFont());
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fontsRegistered, fontFamilies, settings.fontFamily, registry]);
+
   // Editor groups are a desktop feature: the content area is a grid of panes, each with its own
   // tab strip, in the main window and in a detached one (which is never on the mobile layer). With
   // the mobile layer on, the hook draws ONE virtual pane holding the window's tab and neither reads
@@ -999,6 +1037,9 @@ export function App() {
   // server makes a second editor for a second create of the same file, and the list that would
   // show the first has not arrived yet. See `openPreview`.
   const pendingCreatesRef = useRef(new Map<string, { at: number; silent: boolean }>());
+  // When this window last created a tab the user chose (a chord, a chooser), so its `tabCreated`
+  // asks the new tab to take the keyboard. A server kind has no id until that answer.
+  const focusCreateRef = useRef<number | null>(null);
   useEffect(() => {
     if (bootSpent.current) return;
     bootSpent.current = true;
@@ -1127,10 +1168,10 @@ export function App() {
       const tab = tabsRef.current.find((t) => t.id === id);
       if (!tab) return 'unlisted';
       for (const [leafId, entry] of pendingPreviewRef.current) {
-        if (tab.kind !== entry.sentKind || tab.url !== entry.sentUrl) continue;
+        if (tab.kind !== entry.sentKind || !sameTarget(tab.kind, tab.url, entry.sentUrl)) continue;
         dropPendingPreview(leafId);
         const { latestKind, latestUrl } = entry;
-        if (latestKind !== entry.sentKind || latestUrl !== entry.sentUrl) {
+        if (latestKind !== entry.sentKind || !sameTarget(latestKind, latestUrl, entry.sentUrl)) {
           if (wsControlRef.current?.sendReplaceTab(id, latestKind, latestUrl)) {
             recordPendingPreview(leafId, {
               sentKind: latestKind,
@@ -1584,6 +1625,15 @@ export function App() {
   // Select a tab: show it where it already is (its pane activates it and takes focus), else in the
   // focused pane. Every selection is an ordinary navigation.
   const selectTab = useCallback((id: string) => dispatch({ type: 'selectTab', id }), [dispatch]);
+  // A pill on a strip, which only the desktop draws: the tab takes the keyboard, so a terminal needs
+  // no second click (see `session/tab-focus.ts`). Asked first, so a tab already on show takes it now.
+  const chooseTab = useCallback(
+    (id: string) => {
+      requestTabFocus(id);
+      selectTab(id);
+    },
+    [selectTab],
+  );
 
   // Collapsing a group is guarded per pane: every pane showing one of its tabs needs a way out
   // inside its own strip. With groups off (the mobile layer) there is one tab on show,
@@ -2058,6 +2108,8 @@ export function App() {
         setWebApps(msg.webApps);
         setCapDetached(msg.detachedWindows === true);
         setCapScmBatch(msg.scmBatchWrites === true);
+        setCapFileViewers(msg.fileViewers === true);
+        setCapFileEtags(msg.fileEtags === true);
         previewSupportedRef.current = msg.previewTabs === true;
         // A pin sent just before the socket went down may never have arrived.
         if (previewSupportedRef.current) {
@@ -2109,6 +2161,10 @@ export function App() {
         pendingCreatesRef.current.delete(key);
         // A silent create is one of `palmux open`'s paths before the last: it joins the focused pane
         // without being shown. The New-tab page cannot be up, since a terminal ran the command.
+        const focusAsked = focusCreateRef.current;
+        focusCreateRef.current = null;
+        if (focusAsked !== null && Date.now() - focusAsked < FOCUS_CREATE_MS)
+          requestTabFocus(msg.id);
         if (!create?.silent && preview !== 'silent') dispatch({ type: 'tabCreated', id: msg.id });
       } else if (msg.type === 'sessions') {
         // The tab that replaced `id` in place (design D3a), counted only on the broadcast that
@@ -2281,10 +2337,8 @@ export function App() {
       } else if (msg.type === 'settings') applySettings(msg.settings);
       else if (msg.type === 'extraKeys') applyExtraKeys(msg.extraKeys);
       else if (msg.type === 'fonts') {
-        const { families, loaded } = registerFonts(msg.fonts);
-        setFontFamilies(families);
-        // Re-rasterize EVERY pane (not just the focused one).
-        void loaded.then(() => registry.forEachApi((api) => api.refreshFont()));
+        setFontFamilies(registerFonts(msg.fonts));
+        setFontsRegistered(true);
       } else if (msg.type === 'themes') {
         registerDynamicThemes(msg.themes);
         // The active theme may be a user theme that just arrived / changed.
@@ -2427,6 +2481,8 @@ export function App() {
     commandPalette: () => setPanel('commandPalette'),
     search: () => registry.focusedApi()?.openSearch(),
     newTab: openNewTab,
+    newEditorTab: () => createTab({ kind: 'editor' }, true),
+    newTerminalTab: () => createTab({ kind: 'terminal' }, true),
     tips: () => setPanel('tips'),
     diagnostics: copyDiagnostics,
     exportScrollback: () => {
@@ -2476,8 +2532,11 @@ export function App() {
   };
   useKeybindings(actionHandlers);
 
+  // `focus`: the user chose this tab, so it takes the keyboard once shown (see `session/tab-focus.ts`).
+  // Not on the phone, where the keyboard is `#mobile-kbd`.
   const createTab = useCallback(
-    (spec: AppCreateSpec): boolean => {
+    (spec: AppCreateSpec, focus = false): boolean => {
+      const takeFocus = focus && !mobileActiveRef.current;
       setNewTabOpen(false);
       setNewTabDialog(false);
       if (spec.kind === 'terminal') {
@@ -2489,6 +2548,7 @@ export function App() {
         // cannot be sent with a create message; it waits here for the pane that
         // is about to mount on this id to collect it.
         if (spec.tmux !== undefined) pendingTmuxRef.current.set(id, spec.tmux);
+        if (takeFocus) requestTabFocus(id);
         selectTab(id);
         return true;
       }
@@ -2498,11 +2558,15 @@ export function App() {
         wsControlRef.current?.sendCreateTab(myWindow ? { ...spec, window: myWindow } : spec) ??
         false;
       if (!sent) showToast('Not connected — try again');
+      else if (takeFocus) focusCreateRef.current = Date.now();
       return sent;
     },
     [selectTab, showToast, freshTerminalId, myWindow],
   );
   createTabRef.current = createTab;
+  // A chooser or a chord: the new tab takes the keyboard. An Explorer, Source Control or CLI open
+  // goes through `createTab` itself and leaves focus where it was.
+  const createChosenTab = useCallback((spec: AppCreateSpec) => createTab(spec, true), [createTab]);
 
   // Close = kill, with kind-appropriate confirmation owned here.
   const closeTab = useCallback((id: string) => {
@@ -2774,8 +2838,11 @@ export function App() {
           if (key !== own) create.silent = true;
       }
 
-      // 1. The target has a tab already.
-      const existing = tabsRef.current.find((t) => t.kind === kind && t.url === url);
+      // 1. The target has a tab already. One this window shows comes first: older state can hold the
+      // same file under two spellings, here and in another window, and the remote one listed first
+      // would answer "open in another window" over the tab already in this strip.
+      const isTarget = (t: TabMeta): boolean => t.kind === kind && sameTarget(kind, t.url, url);
+      const existing = visibleTabsRef.current.find(isTarget) ?? tabsRef.current.find(isTarget);
       if (existing) {
         if (visibleTabsRef.current.some((t) => t.id === existing.id)) {
           if (select) selectTab(existing.id);
@@ -2791,12 +2858,15 @@ export function App() {
         // The pane's pending answer lands only its own tab now, pinned if that tab was asked to be,
         // and not shown when this open selected another.
         if (pending) {
-          if (pending.latestKind !== pending.sentKind || pending.latestUrl !== pending.sentUrl) {
+          if (
+            pending.latestKind !== pending.sentKind ||
+            !sameTarget(pending.sentKind, pending.latestUrl, pending.sentUrl)
+          ) {
             pending.pinLatest = false;
           }
           pending.latestKind = pending.sentKind;
           pending.latestUrl = pending.sentUrl;
-          if (select && (kind !== pending.sentKind || url !== pending.sentUrl))
+          if (select && (kind !== pending.sentKind || !sameTarget(kind, url, pending.sentUrl)))
             pending.silent = true;
         }
         if (pin && existing.preview) pinTab(existing.id);
@@ -2805,7 +2875,7 @@ export function App() {
 
       // An open in a pane whose last one is unanswered waits for that answer.
       if (pending) {
-        if (kind === pending.latestKind && url === pending.latestUrl) {
+        if (kind === pending.latestKind && sameTarget(kind, url, pending.latestUrl)) {
           if (pin) pending.pinLatest = true;
           // Asked for again, so a later open's silence no longer applies.
           if (select) delete pending.silent;
@@ -2835,7 +2905,8 @@ export function App() {
       // its place.
       if (select) {
         for (const other of pendingPreviewRef.current.values()) {
-          if (other.latestKind !== kind || other.latestUrl !== url) other.silent = true;
+          if (other.latestKind !== kind || !sameTarget(kind, other.latestUrl, url))
+            other.silent = true;
         }
       }
 
@@ -2900,6 +2971,12 @@ export function App() {
     (path: string, opts?: { preview?: boolean }): OpenResult =>
       openPreview({ kind: 'editor', url: path, pin: !(opts?.preview ?? false) }),
     [openPreview],
+  );
+  // A file picked in a path menu (a file or markdown tab's header): the Explorer's click, a preview
+  // open in the focused pane and no keyboard request. The pane focuses itself as its menu opens.
+  const openPreviewFile = useCallback(
+    (path: string): void => void openFileTab(path, { preview: true }),
+    [openFileTab],
   );
 
   // `palmux open`: the paths open in the order typed and only the last one is selected. A create is
@@ -3576,7 +3653,7 @@ export function App() {
         allTabs={visibleTabs}
         current={onChooserPage ? '' : (leaf.active ?? '')}
         dirty={dirtyTabs}
-        onSwitch={selectTab}
+        onSwitch={chooseTab}
         onNewTab={handlers.onNewTab}
         onClose={closeTab}
         onCloseMany={closeMany}
@@ -3647,13 +3724,17 @@ export function App() {
               tabs={visibleTabs}
               webApps={webApps}
               quickLinks={settings.quickLinks}
-              onCreate={createTab}
+              onCreate={createChosenTab}
               onUpdateQuickLinks={updateQuickLinks}
               onChangeUrl={changeTabUrl}
               onPaneDirty={onPaneDirty}
               onPinTab={pinTab}
               onPaneFocus={focusPaneOf}
               paneMenu={mobileActive ? openDrawer : undefined}
+              fileViewers={capFileViewers}
+              fileEtags={capFileEtags}
+              onToast={showToast}
+              onOpenFile={openPreviewFile}
             />
           </ReviewHostContext.Provider>
 
@@ -3663,9 +3744,9 @@ export function App() {
               <NewTabChooser
                 webApps={webApps}
                 quickLinks={settings.quickLinks}
-                onCreate={createTab}
+                onCreate={createChosenTab}
                 onUpdateQuickLinks={updateQuickLinks}
-                onPin={() => createTab({ kind: 'dashboard' })}
+                onPin={() => createChosenTab({ kind: 'dashboard' })}
                 onMenu={mobileActive ? openDrawer : undefined}
               />
             </div>
@@ -3740,7 +3821,7 @@ export function App() {
                 webApps={webApps}
                 quickLinks={settings.quickLinks}
                 onCreate={(spec) => {
-                  createTab(spec);
+                  createChosenTab(spec);
                   // Creating navigates away; leaving the panel on New tab would
                   // greet the next open with a chooser nobody asked for.
                   openDockView(null);
@@ -4003,7 +4084,7 @@ export function App() {
           <DashboardBody
             webApps={webApps}
             quickLinks={settings.quickLinks}
-            onCreate={createTab}
+            onCreate={createChosenTab}
             onUpdateQuickLinks={updateQuickLinks}
           />
         </Dialog>

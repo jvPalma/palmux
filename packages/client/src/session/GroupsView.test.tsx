@@ -72,10 +72,41 @@ vi.mock('../terminal/TerminalPane', () => ({
 // The iframe stand-in. PaneHost is real, so what the test holds is the node PaneHost keeps mounted.
 vi.mock('../panes/WebPane', () => ({ WebPane: () => <div data-testid="web-node" /> }));
 
-// File tab stand-in: exposes the onSaved PaneHost wires so a test can fire it.
+// File tab stand-in: exposes the onSaved and onToast PaneHost wires so a test can fire them, and
+// the capability and visibility it is handed.
 vi.mock('../panes/FileTabPane', () => ({
-  FileTabPane: ({ onSaved }: { onSaved?: () => void }) => (
-    <button data-testid="file-node" onClick={onSaved} />
+  FileTabPane: ({
+    onSaved,
+    onToast,
+    fileViewers,
+    fileEtags,
+    shown,
+    onOpenFile,
+    onFocusPane,
+  }: {
+    onSaved?: () => void;
+    onToast?: (message: string) => void;
+    fileViewers?: boolean;
+    fileEtags?: boolean;
+    shown?: boolean;
+    onOpenFile?: (path: string) => void;
+    onFocusPane?: () => void;
+  }) => (
+    <button
+      data-testid="file-node"
+      data-file-viewers={String(fileViewers)}
+      data-file-etags={String(fileEtags)}
+      data-shown={String(shown)}
+      onClick={(e) => {
+        // Shift: the toast. Alt: a file picked in a path menu, which opens its menu (and so
+        // focuses the pane) first, as the real header does.
+        if (e.shiftKey) onToast?.('Download failed');
+        else if (e.altKey) {
+          onFocusPane?.();
+          onOpenFile?.('/a/picked.md');
+        } else onSaved?.();
+      }}
+    />
   ),
 }));
 
@@ -168,6 +199,60 @@ describe('GroupsView onPinTab', () => {
     render(<GroupsView {...props(layout, tabs, { onPinTab })} />);
     screen.getByTestId('file-node').click();
     expect(onPinTab).toHaveBeenCalledWith('1');
+  });
+});
+
+describe('GroupsView file viewers', () => {
+  const fileLayout = () => {
+    const tabs: TabMeta[] = [meta('0'), { id: '1', kind: 'editor', url: '/a/b.pdf' }];
+    return {
+      tabs,
+      layout: singleLeaf(
+        tabs.map((t) => ref(t.id, t.kind)),
+        '1',
+      ),
+    };
+  };
+
+  it('hands a file tab the server capability, whether it is shown, and the window toast', () => {
+    const { tabs, layout } = fileLayout();
+    const onToast = vi.fn();
+    render(<GroupsView {...props(layout, tabs, { fileViewers: true, onToast })} />);
+    const node = screen.getByTestId('file-node');
+    expect(node.dataset['fileViewers']).toBe('true');
+    expect(node.dataset['shown']).toBe('true');
+    fireEvent.click(node, { shiftKey: true });
+    expect(onToast).toHaveBeenCalledWith('Download failed');
+  });
+
+  it('hands a file tab whether the server follows files by version', () => {
+    const { tabs, layout } = fileLayout();
+    const view = render(<GroupsView {...props(layout, tabs)} />);
+    expect(screen.getByTestId('file-node').dataset['fileEtags']).not.toBe('true');
+    view.rerender(<GroupsView {...props(layout, tabs, { fileEtags: true })} />);
+    expect(screen.getByTestId('file-node').dataset['fileEtags']).toBe('true');
+  });
+
+  it('tells a file tab that is not the active one it is not shown', () => {
+    const { tabs, layout } = fileLayout();
+    render(<GroupsView {...props(activate(layout, 'p0', '0'), tabs, { fileViewers: true })} />);
+    expect(screen.getByTestId('file-node').dataset['shown']).toBe('false');
+  });
+
+  it('hands a file tab the open of the window, and focuses its own pane when a path menu opens', () => {
+    const { tabs, layout } = fileLayout();
+    const onOpenFile = vi.fn();
+    const onPaneFocus = vi.fn();
+    render(<GroupsView {...props(layout, tabs, { onOpenFile, onPaneFocus })} />);
+    fireEvent.click(screen.getByTestId('file-node'), { altKey: true });
+    expect(onPaneFocus).toHaveBeenCalledWith('1');
+    expect(onOpenFile).toHaveBeenCalledWith('/a/picked.md');
+  });
+
+  it('leaves the capability off for a server that did not announce it', () => {
+    const { tabs, layout } = fileLayout();
+    render(<GroupsView {...props(layout, tabs)} />);
+    expect(screen.getByTestId('file-node').dataset['fileViewers']).not.toBe('true');
   });
 });
 

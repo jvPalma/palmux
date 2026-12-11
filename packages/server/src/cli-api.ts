@@ -27,11 +27,13 @@ import type { WebSocket } from 'ws';
 import {
   commentsMarkdown,
   encodeServerMessage,
+  fileIdentity,
   type CliGoto,
   type CliResultMessage,
   type ReadSnapshot,
   type ScmStatus,
   type ServerMessage,
+  viewableKind,
 } from '@palmux/shared';
 import { expandHome, resolveDownload } from './download';
 import { regularFile } from './file-rw';
@@ -281,10 +283,12 @@ export function registerCliRoutes(
     };
   }
 
-  /** The reason a file cannot be opened in the editor, or null. */
+  /** The reason a file cannot be opened in its tab, or null. */
   async function openRefusal(path: string): Promise<string | null> {
     const gate = await regularFile(path);
     if (!gate.ok) return gate.message;
+    // A viewable file opens in its viewer, which streams it with ranges: the editor's cap is not its limit.
+    if (viewableKind(path) !== null) return null;
     let size: number;
     try {
       size = (await stat(path)).size;
@@ -430,15 +434,20 @@ export function registerCliRoutes(
     const appearUntil = appear ? started + Math.min(CLI_APPEAR_MS, waitMs) : started;
     const seen = new Set<string>();
     const stillOpen = (): string[] => {
+      // By `fileIdentity`, the one a window matches tabs by: it shows a file's existing tab when it
+      // is opened under another spelling (`…/./x` for `…/x`), so that tab is the one this file waits
+      // on. A `..` is kept: after a symlink, `link/../x` is another file than `x`.
       const shown = new Set(
         deps.registry
           .tabs()
           .filter((t) => t.kind === 'editor' && t.url !== undefined)
-          .map((t) => t.url),
+          .map((t) => fileIdentity(t.url as string))
+          .filter((id) => id !== ''),
       );
-      for (const p of paths) if (shown.has(p)) seen.add(p);
+      const isShown = (p: string): boolean => shown.has(fileIdentity(p));
+      for (const p of paths) if (isShown(p)) seen.add(p);
       const waiting = Date.now() < appearUntil;
-      return paths.filter((p) => shown.has(p) || (waiting && !seen.has(p)));
+      return paths.filter((p) => isShown(p) || (waiting && !seen.has(p)));
     };
     let open = stillOpen();
     while (open.length > 0 && Date.now() - started < waitMs) {

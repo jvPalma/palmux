@@ -30,6 +30,7 @@ import { WsClient } from '../lib/ws';
 import { downloadFromServer } from './download';
 import { wsUrlFor } from '../session/session-url';
 import type { PaneApi, SplitRegistry } from '../session/SplitFocusContext';
+import { onTabFocusRequest, takeTabFocus } from '../session/tab-focus';
 
 /** How long a pane evicted by a move waits for the broadcast that moves its tab away before it
  *  offers Take back: App's hold on an unconfirmed move (`OPTIMISTIC_MOVE_MS`) has the same bound. */
@@ -109,6 +110,9 @@ export const TerminalPane = ({
   const takeSpawnTmuxRef = useRef(takeSpawnTmux);
   takeSpawnTmuxRef.current = takeSpawnTmux;
   const replayPendingRef = useRef(false);
+  // Replay chunks xterm is parsing right now, counted by write-queue position (see the OSC 52 guard
+  // below), so it is deliberately not tied to a socket generation.
+  const replayDepthRef = useRef(0);
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
   const isBlockedRef = useRef(isBlocked);
@@ -225,6 +229,7 @@ export const TerminalPane = ({
     linkAt,
     outputZone,
     clearLinks,
+    clearOutputZone,
   } = useTerminal({
     settings,
     onData,
@@ -244,6 +249,36 @@ export const TerminalPane = ({
   const instanceRef = useRef(instance);
   instanceRef.current = instance;
   const wrapRef = useRef<HTMLDivElement>(null);
+
+  // A replay must never copy. The server's ring holds every OSC 52 the program printed, so each
+  // snapshot (a tab switch, a socket reconnect, a cold-start restore) would hand the addon the same
+  // text again, and on a phone the keyboard animates for each copy. The decision is made INSIDE the
+  // parser so it is ordered with the writes: a byte filter cannot agree with xterm about where an
+  // OSC starts or ends (`052`, U+009D, C1 ST, CAN, a frame that stops mid-sequence), and a plain flag
+  // is cleared before xterm parses a replay that was queued ahead of a session switch.
+  // xterm tries OSC handlers newest first and stops at the first that returns true, so this one has
+  // to be registered AFTER ClipboardAddon: useTerminal loads the addon in an effect declared before
+  // this one, in the same commit that hands the pane its instance. A live OSC 52 is not a replay and
+  // reaches the addon untouched.
+  useEffect(() => {
+    if (!instance) return;
+    // A new instance has an empty write queue, so no pending callback can undo this.
+    replayDepthRef.current = 0;
+    const handler = instance.parser.registerOscHandler(52, () => replayDepthRef.current > 0);
+    return () => handler.dispose();
+  }, [instance]);
+
+  // The tab was just chosen (a pill, a chord): take the keyboard. A switch between two terminals of
+  // this pane keeps the same xterm, so nothing else would move focus off the pill that was clicked.
+  // The exit overlay's button keeps focus while it is up: it is the only way out of that state.
+  useEffect(() => {
+    if (!instance || exited || detached) return;
+    const take = () => {
+      if (takeTabFocus(sessionId)) instance.focus();
+    };
+    take();
+    return onTabFocusRequest(take);
+  }, [instance, sessionId, exited, detached]);
 
   const onUploaded = useCallback(() => {
     if (!resolveMobileMode(settingsRef.current.mobileMode)) instanceRef.current?.focus();
@@ -317,11 +352,25 @@ export const TerminalPane = ({
     mouseGateRef.current?.dispose();
     setExited(false);
     setDetached(false);
-    instance.reset();
-    // A reset restarts absolute buffer coordinates, and the OSC 8 ranges are
-    // keyed by them — without this a link from the previous tab survives and
-    // attaches to whatever the new session draws in the same cells.
-    clearLinks();
+    // `reset()` keeps xterm's parser state, and a replay can stop inside an unfinished escape
+    // sequence. Without this the new session's first BEL would complete the old session's OSC 52 and
+    // copy its text. CAN aborts any control string and does nothing in the ground state; it goes
+    // through the write queue so it lands after whatever the old session still has queued.
+    //
+    // The reset waits for it too. Run at once, it cleared the screen BEFORE the old session's queued
+    // bytes were parsed, and they were then drawn on the new session's screen (and their OSC 8 links
+    // registered under its cells). The callback runs after the CAN is parsed and before the next
+    // write, which is the new session's first; a later swap makes its own, so this one stands down.
+    instance.write('\x18', () => {
+      if (wsGenRef.current !== gen) return;
+      instance.reset();
+      // A reset restarts absolute buffer coordinates, and the OSC 8 ranges and the
+      // OSC 133 output range are keyed by them — without this a link from the
+      // previous tab survives and attaches to whatever the new session draws in the
+      // same cells, and its last command's output is read from the new rows.
+      clearLinks();
+      clearOutputZone();
+    });
 
     // Consumed HERE, not at mount: the pane is keyed by slot, so one instance
     // serves many tabs. Baking it into the socket URL (rather than sending it
@@ -358,7 +407,16 @@ export const TerminalPane = ({
           // so the latin1Decode that used to run before the `if` was building a
           // string of up to 512 KB, character by character, purely to discard
           // it — once per tab switch, on the path the user is waiting on.
+          //
+          // The empty write marks where the replay starts in xterm's queue: its callback runs once
+          // everything queued before it is parsed, and the replay's own callback runs once the replay
+          // is, so the OSC 52 guard is up for exactly the replay's bytes whatever a reset, a session
+          // switch or a live frame has queued around them.
+          instance.write('', () => {
+            replayDepthRef.current += 1;
+          });
           instance.write(new Uint8Array(buf), () => {
+            replayDepthRef.current -= 1;
             if (wsGenRef.current === gen) suppressInputRef.current = false;
           });
         } else {
@@ -440,7 +498,7 @@ export const TerminalPane = ({
       if (trzszRef.current === bridge) trzszRef.current = null;
       ws.destroy();
     };
-  }, [instance, sessionId, reconnectNonce, clearLinks, windowId]);
+  }, [instance, sessionId, reconnectNonce, clearLinks, clearOutputZone, windowId]);
 
   // Neutralize xterm's own textarea on mobile so all input flows through App's
   // #mobile-kbd (incremental IME). Intact on desktop.

@@ -4,6 +4,167 @@ All notable changes to palmux are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] — 2026-12-11
+
+Two new shortcuts, a chosen tab that takes the keyboard at once, app shortcuts inside a proxied web
+page, a tmux picker that tells a failure from an empty server, PDF, audio and video viewers, a
+clickable path above every file, open files that follow the disk, a calmer markdown viewer, and a much
+lighter app load.
+
+### Highlights
+
+- **Open files follow the disk.** When an agent or a shell changes a file you have open, its tab shows
+  the new text within about two seconds, with the cursor where it was. Unsaved edits are never
+  replaced, and a save no longer overwrites a file that changed under it: the header offers Reload or
+  Overwrite.
+- **PDF, audio and video viewers.** A PDF draws page by page and fetches only the bytes a page needs;
+  audio and video play and seek. A file palmux cannot show says why and offers a Download.
+- **A clickable path above every file.** Each crumb opens a menu of its folder, so you can walk the
+  tree and open a sibling without the Explorer.
+- **A calmer markdown viewer.** The scrollbar sits at the pane's edge, colours follow the theme, lists
+  show their markers, and the text has a size of its own.
+- **No repeated copies.** A tab switch or a reconnect no longer copies the terminal's last OSC 52
+  text again.
+
+### Added
+
+- **Ctrl+Alt+N opens a new editor tab** (a note) and **Ctrl+Alt+Shift+N a new terminal tab**, with
+  no chooser. In a review the same chords are still next and previous file. Both are in the command
+  palette, the keybindings panel and Tips, and either can be rebound.
+- **App shortcuts work inside a proxied web page.** With focus in a `localhost` page shown through
+  palmux's proxy, Ctrl+Alt+D (dictation) and every other app chord now run. A cross-origin site and
+  an `/artifacts/` page keep their keys: the browser lets no page listen to another origin's keyboard.
+- **Retry in the tmux picker.** When tmux cannot list its sessions, the picker says why ("Could not
+  list tmux sessions: <reason>.") and offers Retry.
+- **PDF, audio and video files open in a viewer.** A PDF is drawn page by page, fitted to the pane,
+  with a page count, a reload button and a password prompt; audio and video play with the browser's
+  own controls and seek. A 78 MB PDF draws its first page after about 5 MB, because only the
+  bytes a page needs are fetched. `palmux open` opens these files whatever their size (other files
+  keep the editor limit). The PDF viewer shows no text layer, annotations, forms or search. It uses
+  pdf.js's compatibility build, so a browser a release or two behind draws PDFs too; on a phone a very
+  tall page is drawn at a lower resolution instead of blank. A viewer that failed to load for a
+  passing reason (a dropped connection) is tried again for the next PDF you open; one that failed
+  because the client was rebuilt since the window loaded needs the window reloaded (Settings › Reload
+  app). The kind comes from the file's own name: a dotfile such as `.pdf` opens in the editor.
+- **A file palmux cannot show says so.** A binary file, a file that is not UTF-8, one over the
+  editor limit, or a viewer that fails now shows "palmux cannot show this file" with the reason and
+  a **Download** button, instead of an empty editor. Download takes the file exactly as named:
+  `report[1].zip` no longer fetches `report1.zip`.
+- **Click the path above a file to move around.** The path in a file's header is now a row of
+  crumbs. Each crumb opens a menu of its folder (the file's own crumb lists the files beside it),
+  with the folders first and the Explorer's file icons. Pick a folder to look inside it and use the
+  `‹` item at the top to go back up; pick a file to open it in the pane's preview tab, as an Explorer
+  click does. It works with the keyboard (Tab to a crumb, Enter, arrow keys, Escape), on a phone, in
+  a markdown tab's header and for every kind of file, and it opens the file in the pane whose menu
+  you used. On a phone a tap on a crumb opens its menu and a swipe scrolls the path. A menu closes
+  when you switch to another tab. A path holding `..` is shown as plain text,
+  since after a symbolic link it is not the folder its name suggests.
+- **An open file follows the disk.** When an agent or a shell changes a file you have open, its tab
+  shows the new text within about two seconds, with the cursor, selection and scroll where they were, and
+  without marking the file edited or saving it. A markdown tab and a `.md` file's Read view redraw in place
+  (no "Loading…", no jump); an image reloads; a PDF opens again; audio and video reload once they are
+  paused, at the same position. An image, a PDF or a clip loads the version just checked, so one that
+  changed while its tab was hidden shows as it is now, and one that could not be shown (caught half
+  written) is shown once the file changes again. A tab you cannot see, or a hidden window, asks nothing,
+  and it checks at once when you come back. If you have unsaved edits when the file changes, they are
+  never replaced: the header says "Changed on disk" with **Reload** (discard my edits) and **Overwrite**
+  (save mine), in Read as well as Edit, and one runs at a time. Notes are not followed.
+- **A text size for the markdown viewer.** A `−` and `+` pair in a markdown tab's header (and in a
+  `.md` file's header while it is shown as Read) changes the size, and Settings has a **Markdown font
+  size** row under Code font size. It is saved on this device only, shared by its windows, and once
+  set it no longer follows the terminal's size; clearing the row goes back to following it.
+
+### Changed
+
+- **A chosen tab takes the keyboard.** Clicking a tab pill, creating a tab from the New-tab chooser
+  or with Ctrl+Alt+N / Ctrl+Alt+Shift+N puts the cursor in it: a terminal's prompt or the editor.
+  Switching between two terminals no longer needs a second click. Opens from the Explorer, Source
+  Control and the CLI leave focus in the list, as before, and so does the phone.
+- **The markdown viewer scrolls at the edge of the pane.** The scrollbar used to sit beside the
+  reading column, hundreds of pixels in from the right on a wide window. The text keeps its centred
+  column.
+- **Markdown colours follow the theme.** Headings, links, inline code, quotes, table headers and task
+  checkboxes use the theme's colours. Level 1 and 2 headings take the accent; level 3 to 6 take the
+  text colour (3 and 4 were accent, 5 and 6 secondary text); inline code is a chip with a code colour
+  that stays readable on light themes; a link darkens a step when hovered.
+- **Fonts load on demand.** The app registers your `~/.fonts` faces without downloading them and
+  fetches only the faces the terminal draws with (regular, bold, italic, bold italic). Measured on
+  the owner's host: every load used to fetch 112 faces, 273 MB.
+
+### Fixed
+
+- **A save no longer overwrites a file that changed on disk.** A save used to replace whatever the file
+  held, so an autosave could silently undo what an agent had just written. The editor now sends the
+  version it read, the server answers 412 when the file moved on, and the header offers Reload or
+  Overwrite instead. The version includes the file's change time, so a rewrite of the same length that
+  put the old modification time back is caught too, and a save through a link that was repointed while
+  it was written is refused instead of replacing the file the link used to name.
+- **A save's temporary file is yours alone while it is written.** It was created with the default mode,
+  so the text of a private file was readable by others until the file's own mode was put on it.
+- **A binary file no longer opens as garbage in the editor.** A file with NUL bytes or invalid UTF-8
+  used to open in the editor, and one save rewrote every invalid byte. The server now refuses it
+  (415) and the pane shows the panel above.
+- **"No tmux sessions running" over live sessions.** Any tmux failure (a timeout, `server exited
+  unexpectedly`, a socket palmux may not open) read as an empty server; the picker showed that over
+  23 live sessions. Only tmux's own "no server" messages mean empty now. A failed request is an
+  error too, never "tmux is not installed".
+- **Markdown lists show their bullets and numbers.** Lists in the markdown viewer drew no markers at
+  all; bulleted lists now show discs and circles and numbered lists show their numbers.
+- **A copy from the terminal no longer repeats.** After a copy with OSC 52 (Claude Code `/copy`,
+  `dr copy`, `cat file | dr copy`), switching tabs and back, or a reconnect, copied the same text again,
+  and on a phone the keyboard animated each time. A replay of the terminal's history never writes the
+  clipboard now; a copy you make afterwards still does.
+- **A file opened under another spelling of its path finds its tab.** Opening `/work/notes.md`
+  while `/work/./notes.md` was open made a second editor over the same file, and the last save won.
+  A path with `..` keeps its own tab: through a symbolic link, `/work/link/../notes.md` can be
+  another file than `/work/notes.md`.
+- **A link in a `.md` file's Read view no longer turns that tab into the linked file.** With A.md
+  and B.md both open, following A's link to B put a second editor over B. The link now opens like an
+  Explorer click: B's own tab if it has one, else the pane's preview tab.
+- **A `.md` file's Read view shows the file its editor edits.** For a path through a symbolic link
+  and `..`, Read showed the file the name collapses to and Edit the one the link leads to.
+- **Saving a file that starts with a byte-order mark keeps it.** The editor dropped the BOM on the
+  first save, rewriting the file's first bytes.
+- **Keys reaching a hidden web page.** A shortcut typed inside a web page that switched tabs left
+  focus in the hidden page, and the next keys went to it. A web pane now gives up focus when it is
+  hidden.
+- **Two files saved at once in one folder keep their own text.** Two edited files of the same length
+  in one folder, saved together (as happens when the window is hidden), could each end up with the
+  other's text, or one save failed. Each save now writes through a temporary file of its own.
+- **Copy last command output after a tab switch.** After switching from a terminal that had marked
+  its commands to one that had not, Copy last command output copied the new terminal's lines at the
+  old terminal's positions. A switch now forgets the old terminal's command output.
+
+### Upgrade notes
+
+- **One server restart covers every server-side part of this release.** A restart costs every live
+  terminal, so choose the moment. Until it happens, these behave as in 1.3.0:
+  - the tmux picker's error and Retry;
+  - the PDF, audio and video viewers, which read `/file-raw` (a new client shows these files with
+    "this needs a newer palmux server (restart it)"; images keep working);
+  - the literal Download, `/file-download` (no Download button is offered);
+  - the editor's refusal of a binary or non-UTF-8 file (415), and `/file` reading at most the size
+    limit from the file it checked;
+  - `palmux open` of a PDF, audio or video file larger than the editor limit;
+  - a file whose reported size is wrong (`/proc/self/cmdline` reports 0, some sysfs files 4096)
+    downloading whole;
+  - `palmux open --wait` on a file whose tab is stored under another spelling of its path;
+  - a `.md` file's Read view reading a path through a symbolic link and `..` as its editor does
+    (`/md-file`);
+  - two files saved at once in one folder keeping their own text;
+  - `/md-file` and `/file-image` reading the very file they checked (the size limit on what is read,
+    and a name replaced in between);
+  - open files following the disk, and the conflict header on a save, which need the server's ETags
+    and its 412 on a stale save (a new client polls nothing and sends no `If-Match` until it runs).
+- **Everything else is client-only.** Rebuild the client and reload each window: the two new
+  shortcuts, a chosen tab taking the keyboard, app shortcuts in a proxied page, the breadcrumbs, the
+  markdown viewer's size, colours, scrolling and lists, fonts on demand, the copy that no longer
+  repeats, the hidden web page's focus, links in a Read view opening as files, and the PDF viewer's
+  compatibility build, phone limit and retry. The markdown size lives in its own key
+  (`palmux-markdown-font-size`) in this device's `localStorage`, never in `settings.json`.
+- **Serve the whole client directory, not only `index.html` and `assets/`.** The build now copies
+  pdf.js's data files to `pdfjs/` next to the app.
+
 ## [1.3.0] — 2026-11-12
 
 Preview tabs like VS Code's, Source Control actions on every row (stage, unstage and discard, each

@@ -12,8 +12,52 @@ import { PaneHost } from './PaneHost';
 vi.mock('./WebPane', () => ({ WebPane: () => <div data-testid="mock-web" /> }));
 vi.mock('./DashboardTab', () => ({ DashboardTab: () => <div data-testid="mock-dashboard" /> }));
 vi.mock('./EditorPane', () => ({ EditorPane: () => <div data-testid="mock-editor" /> }));
-vi.mock('./MarkdownPane', () => ({ MarkdownPane: () => <div data-testid="mock-markdown" /> }));
-vi.mock('./FileTabPane', () => ({ FileTabPane: () => <div data-testid="mock-file" /> }));
+// What a file or markdown pane is handed for its path menus: the host's open, and a focus of ITS pane.
+// Also what each follows a relative link with, and whether it is told it is on screen.
+interface PathMenuProps {
+  onOpenFile?: unknown;
+  onFocusPane?: () => void;
+  onChangePath: (path: string) => void;
+  visible?: boolean;
+  shown?: boolean;
+  fileEtags?: boolean;
+}
+const pathMenu = vi.hoisted(() => ({
+  seen: [] as {
+    kind: string;
+    onOpenFile: unknown;
+    onFocusPane: (() => void) | undefined;
+    onChangePath: (path: string) => void;
+    visible: boolean | undefined;
+    fileEtags: boolean | undefined;
+  }[],
+}));
+vi.mock('./MarkdownPane', () => ({
+  MarkdownPane: (p: PathMenuProps) => {
+    pathMenu.seen.push({
+      kind: 'markdown',
+      onOpenFile: p.onOpenFile,
+      onFocusPane: p.onFocusPane,
+      onChangePath: p.onChangePath,
+      visible: p.visible,
+      fileEtags: p.fileEtags,
+    });
+    return <div data-testid="mock-markdown" />;
+  },
+}));
+vi.mock('./FileTabPane', () => ({
+  FileTabPane: (p: PathMenuProps) => {
+    pathMenu.seen.push({
+      kind: 'file',
+      onOpenFile: p.onOpenFile,
+      onFocusPane: p.onFocusPane,
+      onChangePath: p.onChangePath,
+      visible: p.shown,
+      fileEtags: p.fileEtags,
+    });
+    return <div data-testid="mock-file" />;
+  },
+}));
 
 const reviewProps = vi.hoisted(() => ({
   seen: [] as { id: string; url: string | undefined; visible: boolean; focused: boolean }[],
@@ -69,6 +113,7 @@ const full = { left: 0, top: 0, width: 100, height: 100 };
 const lastSeen = (id: string) => reviewProps.seen.filter((s) => s.id === id).at(-1);
 
 beforeEach(() => {
+  pathMenu.seen.length = 0;
   reviewProps.seen.length = 0;
   rectCssSpy.mockClear();
 });
@@ -170,5 +215,132 @@ describe('body offset', () => {
     const pane = screen.getByTestId('mock-review-3').parentElement!;
     expect(pane.style.top).toBe('0%');
     expect(pane.style.height).toBe('100%');
+  });
+});
+
+describe('path menus', () => {
+  const fileTab: TabMeta = { id: '6', kind: 'editor', url: '/work/a.md' };
+  const mdTab: TabMeta = { id: '7', kind: 'markdown', url: '/work/b.md' };
+
+  it('hands a file tab and a markdown tab the open of the host, and a focus of their own pane', () => {
+    const onOpenFile = vi.fn();
+    const onFocus = vi.fn();
+    render(
+      <PaneHost
+        tabs={[fileTab, mdTab]}
+        rects={{ '6': full, '7': full }}
+        bodyOffset={false}
+        focusedId={null}
+        inSplit={false}
+        webApps={none}
+        quickLinks={none}
+        onCreate={noop}
+        onUpdateQuickLinks={noop}
+        onChangeUrl={noop}
+        onDirtyChange={noop}
+        onFocus={onFocus}
+        onOpenFile={onOpenFile}
+      />,
+    );
+    const file = pathMenu.seen.find((s) => s.kind === 'file');
+    const markdown = pathMenu.seen.find((s) => s.kind === 'markdown');
+    expect(file?.onOpenFile).toBe(onOpenFile);
+    expect(markdown?.onOpenFile).toBe(onOpenFile);
+    // A menu that opens focuses the pane it is in, whichever pane that is.
+    markdown?.onFocusPane?.();
+    expect(onFocus).toHaveBeenLastCalledWith('7');
+    file?.onFocusPane?.();
+    expect(onFocus).toHaveBeenLastCalledWith('6');
+  });
+
+  it('tells a file tab and a markdown tab whether the server follows files by version', () => {
+    const last = (kind: string) => pathMenu.seen.filter((s) => s.kind === kind).at(-1);
+    const host = (fileEtags: boolean | undefined) => (
+      <PaneHost
+        tabs={[fileTab, mdTab]}
+        rects={{ '6': full, '7': full }}
+        bodyOffset={false}
+        focusedId={null}
+        inSplit={false}
+        webApps={none}
+        quickLinks={none}
+        onCreate={noop}
+        onUpdateQuickLinks={noop}
+        onChangeUrl={noop}
+        onDirtyChange={noop}
+        onFocus={noop}
+        fileEtags={fileEtags}
+      />
+    );
+    const { rerender } = render(host(undefined));
+    expect(last('file')?.fileEtags).not.toBe(true);
+    expect(last('markdown')?.fileEtags).not.toBe(true);
+    rerender(host(true));
+    expect(last('file')?.fileEtags).toBe(true);
+    expect(last('markdown')?.fileEtags).toBe(true);
+  });
+
+  // A file tab is an editor: retargeting it with updateTab put a second editor over a file another
+  // tab already held, and whichever saved last won. So a link is an open like an Explorer click,
+  // made from the pane the link is in. A markdown tab is a viewer with no buffer and navigates in place.
+  it("opens a link followed in a file tab's Read view through the host's open, from that tab's pane", () => {
+    const onOpenFile = vi.fn();
+    const onFocus = vi.fn();
+    const onChangeUrl = vi.fn();
+    render(
+      <PaneHost
+        tabs={[fileTab, mdTab]}
+        rects={{ '6': full, '7': full }}
+        bodyOffset={false}
+        focusedId="7"
+        inSplit
+        webApps={none}
+        quickLinks={none}
+        onCreate={noop}
+        onUpdateQuickLinks={noop}
+        onChangeUrl={onChangeUrl}
+        onDirtyChange={noop}
+        onFocus={onFocus}
+        onOpenFile={onOpenFile}
+      />,
+    );
+    const file = pathMenu.seen.filter((s) => s.kind === 'file').at(-1);
+    const markdown = pathMenu.seen.filter((s) => s.kind === 'markdown').at(-1);
+    file?.onChangePath('/work/b.md');
+    expect(onOpenFile).toHaveBeenCalledWith('/work/b.md');
+    expect(onFocus).toHaveBeenCalledWith('6');
+    expect(onFocus.mock.invocationCallOrder[0]).toBeLessThan(
+      onOpenFile.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(onChangeUrl).not.toHaveBeenCalled();
+    markdown?.onChangePath('/work/c.md');
+    expect(onChangeUrl).toHaveBeenCalledWith('7', '/work/c.md');
+    expect(onOpenFile).toHaveBeenCalledTimes(1);
+  });
+
+  // Their path menus live in a portal outside the pane, so each is told when its tab is hidden.
+  it('tells a file tab and a markdown tab whether they are on screen', () => {
+    const { rerender } = renderHost([fileTab, mdTab], { '6': full, '7': full });
+    const last = (kind: string) => pathMenu.seen.filter((s) => s.kind === kind).at(-1);
+    expect(last('file')?.visible).toBe(true);
+    expect(last('markdown')?.visible).toBe(true);
+    rerender(
+      <PaneHost
+        tabs={[fileTab, mdTab]}
+        rects={{ '6': full }}
+        bodyOffset={false}
+        focusedId={null}
+        inSplit={false}
+        webApps={none}
+        quickLinks={none}
+        onCreate={noop}
+        onUpdateQuickLinks={noop}
+        onChangeUrl={noop}
+        onDirtyChange={noop}
+        onFocus={noop}
+      />,
+    );
+    expect(last('file')?.visible).toBe(true);
+    expect(last('markdown')?.visible).toBe(false);
   });
 });

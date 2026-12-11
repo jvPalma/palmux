@@ -103,6 +103,13 @@ interface GroupsViewProps {
   onPinTab?: ((id: string) => void) | undefined;
   onPaneFocus: (id: string) => void;
   paneMenu?: (() => void) | undefined;
+  /** The server has the file viewers' routes (`ready.fileViewers`). */
+  fileViewers?: boolean | undefined;
+  /** The server answers ETags (`ready.fileEtags`): open files follow the disk. */
+  fileEtags?: boolean | undefined;
+  onToast?: ((message: string) => void) | undefined;
+  /** Open a file picked in a file or markdown tab's path menus (an Explorer click). */
+  onOpenFile?: ((path: string) => void) | undefined;
 }
 
 /** A pane's active tab, with the kind the LAYOUT holds for it. */
@@ -150,6 +157,10 @@ export const GroupsView = (props: GroupsViewProps) => {
     onPinTab,
     onPaneFocus,
     paneMenu,
+    fileViewers,
+    fileEtags,
+    onToast,
+    onOpenFile,
   } = props;
   // A sash is being dragged: every terminal fits visually but holds its PTY resize until release.
   const [sashDragging, setSashDragging] = useState(false);
@@ -295,6 +306,10 @@ export const GroupsView = (props: GroupsViewProps) => {
             onPinTab={onPinTab}
             onFocus={onPaneFocus}
             onMenu={paneMenu}
+            fileViewers={fileViewers}
+            fileEtags={fileEtags}
+            onToast={onToast}
+            onOpenFile={onOpenFile}
           />
         </ErrorBoundary>
       )}

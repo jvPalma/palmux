@@ -8,8 +8,10 @@
 //     user scopes EXPLICITLY via config.json `markdownRoots`; requests outside
 //     the (realpath-resolved) roots are refused, symlink escapes included.
 
-import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { readdir, realpath, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import { etagMatches, openRegular } from './file-raw';
+import { readCapped, type FileError } from './file-rw';
 
 /** Inline-view read cap — markdown beyond this is pathological. */
 export const MAX_MD_FILE_BYTES = 2 * 1024 * 1024;
@@ -32,35 +34,87 @@ const FILE_TYPES: { [ext: string]: string } = {
   '.svg': 'image/svg+xml',
 };
 
-export type MdFileResult =
-  | { ok: true; data: Buffer; type: string }
-  | { ok: false; status: 400 | 404 | 413; message: string };
+/** `If-None-Match` named the version on disk: nothing was read. */
+export interface MdNotModified {
+  ok: true;
+  notModified: true;
+  etag: string;
+}
 
-/** Read a file for the viewer: absolute path, size-capped, typed by extension. */
-export async function readMdFile(path: string): Promise<MdFileResult> {
+export type MdFileResult =
+  | { ok: true; data: Buffer; type: string; etag: string }
+  | { ok: false; status: 400 | 403 | 404 | 413; message: string };
+
+const TOO_LARGE = {
+  ok: false,
+  status: 413,
+  message: `file exceeds ${MAX_MD_FILE_BYTES / (1024 * 1024)} MB`,
+} as const;
+
+/**
+ * The viewer's answers from before the single open, which words them its own way: anything that is
+ * not a regular file, a directory included, is "not a regular file", and anything else the open
+ * cannot reach is "not found". A permission refusal keeps the open's 403; it used to escape the
+ * read as a 500.
+ */
+function viewerRefusal(e: FileError): MdFileResult {
+  if (e.status === 403) return { ok: false, status: 403, message: e.message };
+  if (e.message === 'path is a directory' || e.message === 'not a regular file') {
+    return { ok: false, status: 400, message: 'not a regular file' };
+  }
+  return { ok: false, status: 404, message: 'not found' };
+}
+
+/**
+ * Read a file for the viewer: absolute path, size-capped, typed by extension.
+ *
+ * Opened ONCE (`openRegular`, nonblocking) and read from that handle, as /file reads for the same
+ * tab's editor. Checked by name and read by name again, a file that grew in between was read whole
+ * past the cap, and one replaced by a FIFO held the request waiting for a writer. So the cap holds on
+ * the bytes read (`readCapped`), not on a size looked up first.
+ *
+ * `ifNoneMatch` is the version the viewer already shows: when it names the file's, nothing is read.
+ */
+export async function readMdFile(path: string): Promise<MdFileResult>;
+export async function readMdFile(
+  path: string,
+  ifNoneMatch: string | undefined,
+): Promise<MdFileResult | MdNotModified>;
+export async function readMdFile(
+  path: string,
+  ifNoneMatch?: string,
+): Promise<MdFileResult | MdNotModified> {
   // Used exactly as given: `notes.md` and `notes.md ` are two files, and trimming
   // answered the second with the first. `trim()` only DETECTS a blank value, and a
-  // leading space is not absolute, so it is refused rather than repaired.
+  // leading space is not absolute, so it is refused rather than repaired. Not normalised
+  // either: the kernel follows `link` before the `..` in `link/../notes.md`, as /file does
+  // for the same tab's editor, and a lexical normalise showed Read another file than Edit.
   if (!path.trim() || !isAbsolute(path)) {
     return { ok: false, status: 400, message: 'path must be absolute' };
   }
-  const target = normalize(path);
-  let s;
-  try {
-    s = await stat(target);
-  } catch {
-    return { ok: false, status: 404, message: 'not found' };
+  const opened = await openRegular(path);
+  if (!opened.ok) return viewerRefusal(opened);
+  const { handle, size, etag } = opened;
+  if (etagMatches(ifNoneMatch, etag, 'weak')) {
+    await handle.close().catch(() => {});
+    return { ok: true, notModified: true, etag };
   }
-  if (!s.isFile()) return { ok: false, status: 400, message: 'not a regular file' };
-  if (s.size > MAX_MD_FILE_BYTES) {
+  let data: Buffer | null;
+  try {
+    if (size > MAX_MD_FILE_BYTES) return TOO_LARGE;
+    data = await readCapped(handle, MAX_MD_FILE_BYTES);
+  } catch (e) {
     return {
       ok: false,
-      status: 413,
-      message: `file exceeds ${MAX_MD_FILE_BYTES / (1024 * 1024)} MB`,
+      status: 400,
+      message: `cannot read: ${String((e as { code?: string }).code ?? e)}`,
     };
+  } finally {
+    await handle.close().catch(() => {});
   }
-  const type = FILE_TYPES[extname(target).toLowerCase()] ?? 'application/octet-stream';
-  return { ok: true, data: await readFile(target), type };
+  if (data === null) return TOO_LARGE;
+  const type = FILE_TYPES[extname(path).toLowerCase()] ?? 'application/octet-stream';
+  return { ok: true, data, type, etag };
 }
 
 /** True when realpath(candidate) sits inside realpath(root) (or IS it). */

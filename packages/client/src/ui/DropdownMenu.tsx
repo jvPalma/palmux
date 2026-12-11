@@ -26,6 +26,12 @@
 // The group is named by the label and the value is a polite live region, so each step
 // is announced. The row is built from the item classes the other rows use, so it needs
 // no sheet of its own.
+//
+// An action can also keep the menu open (`keepOpen`), and the caller can hold the open state
+// (`open` / `onOpenChange`). Both exist for a menu that is a LIST the user walks: choosing a
+// folder swaps what the menu shows and leaves it up, and the caller starts its listing when the
+// menu opens. Both are opt-in; a menu that passes neither closes on every action and owns its
+// state, as before.
 
 import * as Radix from '@radix-ui/react-dropdown-menu';
 import type { ReactNode } from 'react';
@@ -36,6 +42,8 @@ import { Icon } from './icons';
 export interface DropdownMenuActionSpec extends ContextMenuItemSpec {
   checked?: undefined;
   radioGroup?: undefined;
+  /** Selecting it runs `onSelect` and leaves the menu open (the caller changes what it shows). */
+  keepOpen?: boolean | undefined;
 }
 
 /** A choice. Its icon slot holds the check, so it takes no icon of its own. */
@@ -88,6 +96,10 @@ export interface DropdownMenuProps {
   align?: 'start' | 'center' | 'end' | undefined;
   /** Which side of the trigger the menu opens on. A trigger on the window's right edge opens `left`. */
   side?: 'top' | 'right' | 'bottom' | 'left' | undefined;
+  /** Hold the open state. With it the menu is controlled: it opens and closes only as this says. */
+  open?: boolean | undefined;
+  /** Told when the trigger, Escape, an outside press or an action asks the menu to open or close. */
+  onOpenChange?: ((open: boolean) => void) | undefined;
 }
 
 /** One item, or the adjacent items of one radio set. */
@@ -159,7 +171,11 @@ function MenuItem({
     className: `ui-menu-item${item.danger ? ' danger' : ''}`,
     disabled: item.disabled ?? false,
     'data-testid': testidPrefix ? `${testidPrefix}-${item.id}` : undefined,
-    onSelect: item.onSelect,
+    onSelect: (event: Event) => {
+      // An action that keeps the menu open must stop Radix's own close; a choice never does.
+      if (item.checked === undefined && item.keepOpen) event.preventDefault();
+      item.onSelect();
+    },
   };
   const label = <span className="ui-menu-label">{item.label}</span>;
   if (item.checked === undefined) {
@@ -201,10 +217,18 @@ export function DropdownMenu({
   testidPrefix,
   align = 'start',
   side = 'bottom',
+  open,
+  onOpenChange,
 }: DropdownMenuProps) {
   if (items.length === 0) return <>{children}</>;
+  // `exactOptionalPropertyTypes` refuses an explicit `undefined` for Radix's optional props, so
+  // they are spread only when the caller holds them.
+  const controlled = {
+    ...(open === undefined ? {} : { open }),
+    ...(onOpenChange === undefined ? {} : { onOpenChange }),
+  };
   return (
-    <Radix.Root>
+    <Radix.Root {...controlled}>
       {/* asChild: the trigger must BE the caller's button, not a wrapper around
           it — a wrapper would add a box the topbar's flex row does not account for. */}
       <Radix.Trigger asChild className="ui-menu-trigger">

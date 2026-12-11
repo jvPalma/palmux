@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { TabMeta } from '@palmux/shared';
 import { WebPane } from './WebPane';
 import { Icon } from '../ui/icons';
+import { useKeybindings } from '../keybindings/useKeybindings';
 
 const TAB: TabMeta = { id: '4', kind: 'web', url: 'https://sb.local' };
 
@@ -195,5 +196,71 @@ describe('WebPane', () => {
     const before = screen.getByTestId('pane-iframe-4');
     fireEvent.click(screen.getByTestId('pane-reload'));
     expect(screen.getByTestId('pane-iframe-4')).not.toBe(before);
+  });
+});
+
+// A key typed inside a frame fires in the frame's window, so Ctrl+Alt+D never reached the app
+// while a proxied localhost page had focus. happy-dom loads no proxied page, so the frame's
+// window is stood in for: an EventTarget where the browser would allow a listener, a throwing
+// one where it would refuse (a cross-origin site, an opaque artifact).
+describe('shortcuts typed inside the frame', () => {
+  const LOOPBACK: TabMeta = { id: '5', kind: 'web', url: 'http://localhost:5173/' };
+
+  const mount = (contentWindow: () => unknown) => {
+    const dictate = vi.fn();
+    const Host = () => {
+      useKeybindings({ dictate });
+      return <WebPane tab={LOOPBACK} onChangeUrl={vi.fn()} />;
+    };
+    render(<Host />);
+    const iframe = screen.getByTestId('pane-iframe-5');
+    Object.defineProperty(iframe, 'contentWindow', { get: contentWindow });
+    return { dictate, iframe };
+  };
+
+  const key = (init: KeyboardEventInit) =>
+    new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+
+  it('run the app action once the frame has loaded, and are taken from the page', () => {
+    const frameWindow = new EventTarget();
+    const { dictate, iframe } = mount(() => frameWindow);
+    fireEvent.load(iframe);
+    fireEvent.load(iframe); // a second load of the same window adds nothing
+    const chord = key({ key: 'd', code: 'KeyD', ctrlKey: true, altKey: true });
+    frameWindow.dispatchEvent(chord);
+    expect(dictate).toHaveBeenCalledTimes(1);
+    expect(chord.defaultPrevented).toBe(true);
+  });
+
+  it('leave every other key to the page', () => {
+    const frameWindow = new EventTarget();
+    const { dictate, iframe } = mount(() => frameWindow);
+    fireEvent.load(iframe);
+    const typed = key({ key: 'd', code: 'KeyD' });
+    frameWindow.dispatchEvent(typed);
+    expect(dictate).not.toHaveBeenCalled();
+    expect(typed.defaultPrevented).toBe(false);
+  });
+
+  it('leave the hidden page once the pane is hidden, so the next keys cannot reach it', () => {
+    const { rerender } = render(<WebPane tab={LOOPBACK} onChangeUrl={vi.fn()} />);
+    const iframe = screen.getByTestId('pane-iframe-5');
+    iframe.focus();
+    expect(document.activeElement).toBe(iframe);
+    rerender(<WebPane tab={LOOPBACK} onChangeUrl={vi.fn()} visible={false} />);
+    expect(document.activeElement).not.toBe(iframe);
+  });
+
+  it('do not break a frame the browser will not let us listen to', () => {
+    const refusing = {
+      addEventListener: () => {
+        throw new DOMException(
+          'Blocked a frame from accessing a cross-origin frame.',
+          'SecurityError',
+        );
+      },
+    };
+    const { iframe } = mount(() => refusing);
+    expect(() => fireEvent.load(iframe)).not.toThrow();
   });
 });

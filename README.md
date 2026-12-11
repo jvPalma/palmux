@@ -567,7 +567,8 @@ the checkout: `ln -s "$PWD/scripts/palmux" ~/.local/bin/palmux`.
   Code can run it as a subprocess and read the comments. It never changes what is staged.
 - **`palmux open` refuses** a missing file, a folder, a file that is not a regular file and one over
   the editor's size limit, before the window sees anything. A file open in another palmux window
-  is reported and left there.
+  is reported and left there. A PDF, image, audio or video file opens in a viewer instead of the
+  editor, so the size limit does not apply to it.
 - **Exit statuses:** 0 when everything worked, 1 when anything failed (a refused path, no palmux
   terminal, no window answered within 3 seconds, the server unreachable), 2 for a usage error.
   `palmux`, `palmux help`, `-h` and `--help` print the usage, and so does `-h` or `--help` after a

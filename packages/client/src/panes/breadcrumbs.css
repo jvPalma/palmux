@@ -1,0 +1,87 @@
+/* ── Breadcrumbs: the path of an open file ─────────────────────────────────── */
+
+/* One line that scrolls sideways when the path is longer than the header. The scrollbar is hidden
+   because it would add a row to a header of one: touch pans it, and a focused crumb scrolls
+   into view by itself. */
+.bc {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  font-size: var(--fs-1);
+  color: var(--t-subtext);
+  white-space: nowrap;
+}
+.bc::-webkit-scrollbar {
+  display: none;
+}
+
+/* A path with no crumbs (not absolute): drawn as text, cut with an ellipsis like any other. */
+.bc-plain {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bc-list {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  width: max-content;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bc-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: none;
+}
+
+.bc-sep {
+  display: inline-flex;
+  color: var(--t-subtext);
+  opacity: 0.6;
+}
+
+.bc-crumb {
+  display: inline-flex;
+  align-items: center;
+  min-height: calc(var(--ctl-h) - var(--sp-1));
+  padding: 0 var(--sp-1);
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+}
+button.bc-crumb {
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+button.bc-crumb:hover,
+button.bc-crumb[aria-expanded='true'] {
+  background: var(--t-surface);
+  color: var(--t-text);
+}
+/* The bar clips what it scrolls, so the ring sits inside the button's own box. */
+button.bc-crumb:focus-visible {
+  outline: 2px solid var(--t-accent);
+  outline-offset: -2px;
+}
+
+.bc-file {
+  color: var(--t-text);
+}
+.bc-file b {
+  font-weight: 600;
+}
+
+/* A menu icon slot is 14px; the Explorer's glyph is 16px. */
+.bc-glyph {
+  display: block;
+  width: 14px;
+  height: auto;
+}

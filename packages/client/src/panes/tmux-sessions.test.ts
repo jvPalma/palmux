@@ -31,17 +31,38 @@ describe('fetchTmuxSessions', () => {
   });
 
   // A picker that throws takes the whole new-tab chooser down with it, and the
-  // chooser is how you open a plain terminal. Every failure degrades to "no tmux".
-  it('reads a rejected fetch as "no tmux", not an error', async () => {
+  // chooser is how you open a plain terminal. A failed request never rejects: it
+  // comes back as an error the picker shows with a Retry, not as "no tmux".
+  it('reads a rejected fetch as an error, without rejecting', async () => {
     mockFetch(async () => {
       throw new Error('offline');
     });
-    expect(await fetchTmuxSessions()).toEqual({ available: false, sessions: [] });
+    expect(await fetchTmuxSessions()).toEqual({
+      available: false,
+      sessions: [],
+      error: 'the server could not be reached',
+    });
   });
 
-  it('reads a non-OK response as "no tmux"', async () => {
-    mockFetch(async () => ({ ok: false, json: async () => ({}) }));
-    expect(await fetchTmuxSessions()).toEqual({ available: false, sessions: [] });
+  it('reads a non-OK response as an error naming the status', async () => {
+    mockFetch(async () => ({ ok: false, status: 502, json: async () => ({}) }));
+    expect(await fetchTmuxSessions()).toEqual({
+      available: false,
+      sessions: [],
+      error: 'the server answered 502',
+    });
+  });
+
+  it('passes on the error tmux itself reported', async () => {
+    mockFetch(async () => ({
+      ok: true,
+      json: async () => ({ available: true, sessions: [], error: 'server exited unexpectedly' }),
+    }));
+    expect(await fetchTmuxSessions()).toEqual({
+      available: true,
+      sessions: [],
+      error: 'server exited unexpectedly',
+    });
   });
 
   it('drops malformed rows rather than rendering undefined', async () => {

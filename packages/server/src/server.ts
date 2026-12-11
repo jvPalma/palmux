@@ -6,7 +6,7 @@
 
 import { createReadStream, existsSync, mkdirSync, watch } from 'node:fs';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
@@ -111,6 +111,7 @@ import { bundleZip, contentDisposition, resolveDownload } from './download';
 import { listMdDir, readMdFile } from './markdown';
 import { deletePaths, listDir } from './files';
 import { readTextFile, writeTextFile } from './file-rw';
+import { openRegular, openViewable, sendOpened } from './file-raw';
 import {
   ScmCommentError,
   createComment,
@@ -133,7 +134,7 @@ import {
 } from './scm-index';
 import { readSnapshot } from './scm-snapshot';
 import { getStatus } from './scm-status';
-import { resolveImageFile } from './image-file';
+import { openImage } from './image-file';
 import { themedManifest } from './manifest';
 import { registerConfigFileRoutes } from './config-file';
 import { registerCliRoutes } from './cli-api';
@@ -1377,8 +1378,13 @@ export async function createServer(
   // Markdown viewer backend (see markdown.ts for the two trust levels).
   app.get('/md-file', async (req, reply) => {
     const q = req.query as Record<string, unknown>;
-    const res = await readMdFile(typeof q['path'] === 'string' ? q['path'] : '');
+    const res = await readMdFile(
+      typeof q['path'] === 'string' ? q['path'] : '',
+      req.headers['if-none-match'],
+    );
     if (!res.ok) return reply.code(res.status).send(res.message);
+    reply.header('etag', res.etag);
+    if ('notModified' in res) return reply.code(304).send();
     // Defence-in-depth: a served file must never SCRIPT the app. `sandbox`
     // makes a top-level open (an <a target=_blank> to an .svg) a sandboxed,
     // script-disabled document — while <img src> embedding is unaffected;
@@ -1436,21 +1442,104 @@ export async function createServer(
   // is the only place a raw text body is parsed. See file-rw.ts for the refusals.
   app.get('/file', async (req, reply) => {
     const q = req.query as Record<string, unknown>;
-    const res = await readTextFile(typeof q['path'] === 'string' ? q['path'] : '', maxUploadBytes);
+    const res = await readTextFile(
+      typeof q['path'] === 'string' ? q['path'] : '',
+      maxUploadBytes,
+      req.headers['if-none-match'],
+    );
     if (!res.ok) return reply.code(res.status).send({ error: res.message });
-    return reply.send({ text: res.text, path: res.path, size: res.size });
+    // The version rides in the body too: a client keeps the one it read the TEXT at, and a proxy
+    // between here and it can weaken a header.
+    reply.header('etag', res.etag);
+    if ('notModified' in res) return reply.code(304).send();
+    return reply.send({ text: res.text, path: res.path, size: res.size, etag: res.etag });
   });
 
   // GET /file-image?path=<absolute> — stream an image so a file tab can show it
   // in an <img>. Same trust model and refusals as /file, plus the image
-  // extension gate from shared (see image-file.ts).
-  app.get('/file-image', async (req, reply) => {
-    const q = req.query as Record<string, unknown>;
-    const res = await resolveImageFile(typeof q['path'] === 'string' ? q['path'] : '');
-    if (!res.ok) return reply.code(res.status).send({ error: res.message });
-    reply.header('content-type', res.contentType);
-    reply.header('cache-control', 'private, max-age=0');
-    return reply.send(createReadStream(res.path));
+  // extension gate from shared (see image-file.ts). HEAD is declared, as /file-raw's is, so a viewer
+  // can ask for the ETag alone.
+  app.route({
+    method: ['GET', 'HEAD'],
+    url: '/file-image',
+    exposeHeadRoute: false,
+    handler: async (req, reply) => {
+      const q = req.query as Record<string, unknown>;
+      const res = await openImage(typeof q['path'] === 'string' ? q['path'] : '');
+      if (!res.ok) return reply.code(res.status).send({ error: res.message });
+      return sendOpened(
+        req,
+        reply,
+        res,
+        {
+          'content-type': res.contentType,
+          'cache-control': 'private, max-age=0',
+          // A file opened as its own page must not script the app: an SVG runs inline script.
+          'content-security-policy': 'sandbox',
+        },
+        false,
+      );
+    },
+  });
+
+  // GET /file-raw?path=<absolute> — the bytes of a file a browser can show (pdf, image, audio,
+  // video; shared/image-file.ts) with Range support, which is what lets pdf.js start on the
+  // pages it needs and lets a media element seek. See file-raw.ts for the single open.
+  //
+  // HEAD is declared, not left to Fastify's derived one: that one answers `content-length: 0` to
+  // a handler that sends no body, and drains a stream payload it then discards.
+  app.route({
+    method: ['GET', 'HEAD'],
+    url: '/file-raw',
+    exposeHeadRoute: false,
+    handler: async (req, reply) => {
+      const q = req.query as Record<string, unknown>;
+      const res = await openViewable(typeof q['path'] === 'string' ? q['path'] : '');
+      if (!res.ok) return reply.code(res.status).send({ error: res.message });
+      return sendOpened(
+        req,
+        reply,
+        res,
+        {
+          'content-type': res.contentType,
+          'content-disposition': 'inline',
+          // A cookie-gated file must not sit in a shared cache, and a revised one must not be served stale.
+          'cache-control': 'private, no-store',
+          'x-content-type-options': 'nosniff',
+          // Opened as a top-level page, a pdf or an svg must not run in palmux's origin.
+          'content-security-policy': 'sandbox',
+        },
+        true,
+      );
+    },
+  });
+
+  // GET /file-download?path=<absolute> — ONE file, literally. /download reads its path as a
+  // glob, so `report[1].zip` fetched `report1.zip`; this route never globs, bundles or expands.
+  // `x-palmux-literal` marks the answer: a server without this route answers the path with the
+  // app shell (200, text/html), and the client saves only a response that carries the marker.
+  app.route({
+    method: ['GET', 'HEAD'],
+    url: '/file-download',
+    exposeHeadRoute: false,
+    handler: async (req, reply) => {
+      const q = req.query as Record<string, unknown>;
+      const path = typeof q['path'] === 'string' ? q['path'] : '';
+      const res = await openRegular(path);
+      if (!res.ok) return reply.code(res.status).send({ error: res.message });
+      return sendOpened(
+        req,
+        reply,
+        res,
+        {
+          'content-type': 'application/octet-stream',
+          'content-disposition': contentDisposition(basename(path)),
+          'cache-control': 'private, no-store',
+          'x-palmux-literal': '1',
+        },
+        false,
+      );
+    },
   });
 
   // ── Source Control (scm-*.ts; the source-control-review design) ────────────
@@ -1978,9 +2067,15 @@ export async function createServer(
         typeof q['path'] === 'string' ? q['path'] : '',
         text,
         maxUploadBytes,
+        req.headers['if-match'],
       );
-      if (!res.ok) return reply.code(res.status).send({ error: res.message });
-      return reply.send({ ok: true, path: res.path, size: res.size });
+      if (!res.ok) {
+        return reply
+          .code(res.status)
+          .send({ error: res.message, ...(res.etag ? { etag: res.etag } : {}) });
+      }
+      reply.header('etag', res.etag);
+      return reply.send({ ok: true, path: res.path, size: res.size, etag: res.etag });
     });
   });
 
@@ -2386,6 +2481,8 @@ function handleConnection(
       detachedWindows: true,
       previewTabs: true,
       scmBatchWrites: true,
+      fileViewers: true,
+      fileEtags: true,
     }),
   );
   ws.send(encodeServerMessage({ type: 'settings', settings: loadSettings() }));

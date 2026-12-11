@@ -12,14 +12,42 @@
 // Read is only offered for a file with a rendered form — .md/.markdown — so the
 // option is DISABLED, not hidden, for anything else; a control that vanishes
 // per-file reads as a bug.
+//
+// A file a browser can show (image, PDF, audio, video: shared/image-file.ts) has no editor
+// at all: the pane IS the viewer and the Read/Edit control would switch nothing. A file the
+// editor cannot take (binary, not UTF-8, over the limit) and a viewer that fails get one honest
+// panel with a Download that is literal, in place of an empty editor box.
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { isImageFile, type TabMeta } from '@palmux/shared';
-import { IconButton, Segmented } from '../ui';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { viewableKind, type TabMeta } from '@palmux/shared';
+import { Button, IconButton, Segmented } from '../ui';
+import { ErrorBoundary } from '../ui/ErrorBoundary';
 import { Icon } from '../ui/icons';
-import { EditorPane } from './EditorPane';
+import { downloadLiteral } from '../terminal/download';
+import { EditorPane, type EditorConflict } from './EditorPane';
 import { MarkdownPane } from './MarkdownPane';
+import { MarkdownFontStepper } from './MarkdownFontStepper';
+import { Breadcrumbs } from './Breadcrumbs';
+import { onGoto, takeGoto } from './editor-goto';
+import { useFileVersion, useMediaReload, versionedUrl } from './file-watch';
+import type { PdfFailure } from './PdfView';
 import './files.css';
+
+// pdf.js is a chunk of its own, fetched the first time a PDF tab is shown. React.lazy keeps a
+// rejected import for the life of the page, so one failed fetch (a dropped connection, a deploy that
+// replaced the hashed file) failed every PDF opened after it until a reload. A failure therefore
+// makes a new lazy, which the next PDF rendered imports afresh. A loaded viewer is never replaced:
+// a new component identity would remount every open PDF and reload its document.
+const loadPdfView = () =>
+  lazy(() =>
+    import('./PdfView')
+      .then((m) => ({ default: m.PdfView }))
+      .catch((error: unknown) => {
+        PdfView = loadPdfView();
+        throw error;
+      }),
+  );
+let PdfView = loadPdfView();
 
 export type FileMode = 'read' | 'edit';
 
@@ -50,7 +78,39 @@ export interface FilePaneProps {
    * previews the tab would pin it.
    */
   focused?: boolean | undefined;
+  /** The tab this file is shown in, which a focus request names. */
+  tabId?: string | undefined;
+  /**
+   * The server has `/file-raw` and the literal `/file-download` (`ready.fileViewers`). Without it a
+   * PDF, audio or video file says the server needs a restart, and nothing offers a Download.
+   */
+  fileViewers?: boolean | undefined;
+  /**
+   * The pane's tab is on screen. A viewer loads nothing before its first time shown: PaneHost
+   * mounts every restored tab, and a PDF behind the terminal must cost no request.
+   */
+  shown?: boolean | undefined;
+  /**
+   * The server answers ETags (`ready.fileEtags`). The open file is then followed on disk while this
+   * pane is shown: a clean editor, the Read view and every viewer reload when it changes, and a save
+   * is held to the version read. Without it nothing is watched and nothing is conditional.
+   */
+  fileEtags?: boolean | undefined;
+  /** Say something short to the user (the Download failing). */
+  onToast?: ((message: string) => void) | undefined;
+  /** Open a file picked in the header's path menus, as an Explorer click does. */
+  onOpenFile?: ((path: string) => void) | undefined;
+  /** A path menu is opening: focus this pane first, so the pick lands in it. */
+  onFocusPane?: (() => void) | undefined;
 }
+
+const NEEDS_NEWER_SERVER = 'this needs a newer palmux server (restart it)';
+const COULD_NOT_SHOW = 'could not show this file here';
+const PDF_FAILURE_TEXT: Record<PdfFailure, string> = {
+  'not-found': 'File not found',
+  password: 'this PDF is password protected',
+  failed: COULD_NOT_SHOW,
+};
 
 const READABLE_EXT = new Set(['md', 'markdown']);
 
@@ -59,12 +119,7 @@ const isReadable = (path: string): boolean => {
   return dot > 0 && READABLE_EXT.has(path.slice(dot + 1).toLowerCase());
 };
 
-const splitPath = (path: string): { dir: string; name: string } => {
-  const cut = path.lastIndexOf('/');
-  return cut < 0
-    ? { dir: '', name: path }
-    : { dir: path.slice(0, cut + 1), name: path.slice(cut + 1) };
-};
+const baseName = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
 
 const NOOP_PATH = (): void => {};
 
@@ -77,19 +132,110 @@ export const FilePane = ({
   onDirtyChange,
   onSaved,
   focused = true,
+  tabId,
+  fileViewers = false,
+  fileEtags = false,
+  shown = true,
+  onToast,
+  onOpenFile,
+  onFocusPane,
 }: FilePaneProps) => {
   const [dirty, setDirty] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [imageError, setImageError] = useState(false);
-  useEffect(() => setImageError(false), [path]); // a new path is a new load
+  // Why this PATH cannot be shown, kept with the path it was reported for so a new path starts clean.
+  // A viewer's failure also keeps the version it was given (`useFileVersion`'s), because a file caught
+  // half written is shown once a new version is on disk.
+  const [failure, setFailure] = useState<{
+    path: string;
+    reason: string;
+    version?: string | null;
+  } | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  // The editor's buffer and the file on disk both changed, or a save found the file changed: the
+  // two ways out, which the header offers.
+  const [conflict, setConflict] = useState<EditorConflict | null>(null);
+  // The path the tab was first shown with: nothing loads for a viewer before that, and a path that
+  // replaces this one while the tab is hidden waits for its own first showing.
+  const [shownFor, setShownFor] = useState<string | null>(shown ? path : null);
+  if (shown && shownFor !== path) setShownFor(path);
+  // A failure belongs to its path. Kept past a change, a preview tab that went A → B → A showed A's
+  // old panel and never asked again (the file may be fixed, the password known by now).
+  if (failure !== null && failure.path !== path) setFailure(null);
+  const loads = shownFor === path;
   const readable = isReadable(path);
-  // An image has no editor and no rendered text form: the pane IS the viewer,
+  // A file with a viewer has no editor and no rendered text form: the pane IS the viewer,
   // and the Read/Edit control would be a switch that switches nothing.
-  const image = isImageFile(path);
+  const kind = viewableKind(path);
+  const viewer = kind !== null;
+  // An image keeps /file-image, which every server has; the rest need /file-raw.
+  const needsNewerServer = viewer && kind !== 'image' && !fileViewers;
+  const name = baseName(path);
+  const rawUrl = `/file-raw?path=${encodeURIComponent(path)}`;
+  const imageUrl = `/file-image?path=${encodeURIComponent(path)}`;
+  // A viewer cannot read the version its own load saw, so it loads the version a HEAD named, with that
+  // version in its url: what is drawn is what the later checks compare against, and a new version
+  // loads again. Without the capability there is nothing to wait for. The checks go on behind the
+  // panel, so a viewer that failed on a file caught half written shows the finished file.
+  const version = useFileVersion(
+    kind === 'image' ? imageUrl : rawUrl,
+    fileEtags && viewer && !needsNewerServer && loads && shown,
+  );
+  const viewVersion = fileEtags ? version : null;
+  const viewReady = viewVersion !== undefined;
+  const media = useMediaReload(rawUrl, viewVersion);
+  // The version the viewer holds, which is the one a failure belongs to: a clip keeps an older one
+  // while it plays, the others are given each version as it is known.
+  const heldVersionRef = useRef<string | null | undefined>(viewVersion);
+  heldVersionRef.current = kind === 'audio' || kind === 'video' ? media.version : viewVersion;
+  // The version that failed keeps its panel; another one is a new file to show.
+  if (
+    failure?.path === path &&
+    failure.version !== undefined &&
+    viewVersion !== undefined &&
+    viewVersion !== failure.version
+  ) {
+    setFailure(null);
+  }
+  const reason = needsNewerServer ? NEEDS_NEWER_SERVER : failure?.path === path ? failure.reason : null;
+  const editing = !viewer && reason === null;
   // A non-markdown file has no rendered form, so Read cannot be honoured even
   // if the host asks for it.
-  const active: FileMode = readable && !image ? mode : 'edit';
-  const { dir, name } = splitPath(path);
+  const active: FileMode = readable && !viewer ? mode : 'edit';
+
+  // `palmux open file:line` parks a position for an editor. A viewer or the panel has none, so the
+  // request is dropped here, for a tab opened just now and for one already open, or a stale
+  // position would jump the next editor that takes this path.
+  const dropsGoto = viewer || reason !== null;
+  useEffect(() => {
+    if (!dropsGoto) return;
+    takeGoto(path);
+    return onGoto(path, () => takeGoto(path));
+  }, [path, dropsGoto]);
+
+  const onUnreadable = useCallback((why: string) => setFailure({ path, reason: why }), [path]);
+  const onPdfError = useCallback(
+    (why: PdfFailure) =>
+      setFailure({ path, reason: PDF_FAILURE_TEXT[why], version: heldVersionRef.current ?? null }),
+    [path],
+  );
+  const onMediaError = useCallback(
+    () => setFailure({ path, reason: COULD_NOT_SHOW, version: heldVersionRef.current ?? null }),
+    [path],
+  );
+  const onPdfChunkError = useCallback(() => onPdfError('failed'), [onPdfError]);
+  const download = useCallback(async () => {
+    setDownloading(true);
+    try {
+      const error = await downloadLiteral(path);
+      if (error) onToast?.(error);
+    } catch {
+      onToast?.('Download failed');
+    } finally {
+      // A Download left disabled is a dead end: the panel offers nothing else.
+      setDownloading(false);
+    }
+  }, [path, onToast]);
+  const downloadNow = useCallback(() => void download(), [download]);
 
   const tab = useMemo<TabMeta>(() => ({ id: path, kind: 'markdown', url: path }), [path]);
 
@@ -104,11 +250,45 @@ export const FilePane = ({
   return (
     <div className="pane-frame fp-frame" data-testid="file-pane">
       <div className="pane-header fp-head">
-        <span className="fp-path" data-testid="file-pane-path" title={path}>
-          {dir}
-          <b className="fp-path-name">{name}</b>
-        </span>
-        {active === 'edit' && !image && (
+        <Breadcrumbs
+          path={path}
+          onOpenFile={onOpenFile}
+          onOpen={onFocusPane}
+          visible={shown}
+          data-testid="file-pane-path"
+        />
+        {/* Read shows the disk while the buffer behind it is unsaved, and autosave stops in a
+            conflict: the way out is offered in both views. */}
+        {editing && conflict && (
+          <>
+            <span
+              className="fp-state"
+              data-tone="error"
+              data-testid="file-pane-conflict"
+              role="alert"
+              title={saveError ?? undefined}
+            >
+              <Icon name="warning" size={12} /> {saveError ?? 'Changed on disk'}
+            </span>
+            <Button
+              size="sm"
+              disabled={conflict.pending}
+              onClick={conflict.reload}
+              data-testid="file-pane-conflict-reload"
+            >
+              Reload
+            </Button>
+            <Button
+              size="sm"
+              disabled={conflict.pending}
+              onClick={conflict.overwrite}
+              data-testid="file-pane-conflict-overwrite"
+            >
+              Overwrite
+            </Button>
+          </>
+        )}
+        {active === 'edit' && editing && !conflict && (
           <span
             className="fp-state"
             data-tone={saveError ? 'error' : undefined}
@@ -130,7 +310,9 @@ export const FilePane = ({
             )}
           </span>
         )}
-        {!image && (
+        {/* The embedded Read view draws no header of its own, so its size control is here. */}
+        {active === 'read' && editing && <MarkdownFontStepper />}
+        {editing && (
           <Segmented
             label="File view"
             value={active}
@@ -156,39 +338,110 @@ export const FilePane = ({
       </div>
 
       <div className="fp-body">
-        {image ? (
-          <div className="fp-view" data-testid="file-pane-image">
-            {imageError ? (
-              // An <img> reports a failed load with no reason — and a new client
-              // against an old server is a REAL deployment state (the route 404s
-              // while the pane renders). Name it instead of an empty box.
-              <div className="fp-image-error" data-testid="file-pane-image-error" role="alert">
-                <Icon name="warning" /> Could not load this image — the server may need a restart.
-              </div>
+        {reason !== null ? (
+          <div className="fp-panel" data-testid="file-pane-panel" role="alert">
+            <Icon name="warning" size={20} />
+            <p className="fp-panel-title">palmux cannot show this file</p>
+            <p className="fp-panel-reason" data-testid="file-pane-panel-reason">
+              {reason}
+            </p>
+            {fileViewers ? (
+              <Button
+                variant="primary"
+                disabled={downloading}
+                onClick={downloadNow}
+                data-testid="file-pane-download"
+              >
+                Download
+              </Button>
             ) : (
-              <img
-                className="fp-image"
-                src={`/file-image?path=${encodeURIComponent(path)}`}
-                alt={name}
-                onError={() => setImageError(true)}
-              />
+              // The literal route does not exist on this server, and /download would read the
+              // path as a glob (report[1].zip fetches report1.zip): offering it would lie.
+              <p className="fp-panel-hint" data-testid="file-pane-download-hint">
+                Restart the palmux server to download files from here.
+              </p>
             )}
+          </div>
+        ) : kind === 'image' ? (
+          <div className="fp-view" data-testid="file-pane-image">
+            <img
+              className="fp-image"
+              src={viewReady ? versionedUrl(imageUrl, viewVersion) : undefined}
+              alt={name}
+              onError={onMediaError}
+            />
+          </div>
+        ) : kind === 'pdf' ? (
+          <div className="fp-view" data-testid="file-pane-pdf">
+            {/* A chunk that fails to load (a deploy replaced it, the network dropped) is thrown
+                during render. Caught here it is this file's panel; caught by the boundary around
+                every pane, it took the editors beside it, unsaved text and all. */}
+            {loads && viewReady && (
+              <ErrorBoundary key={path} label="PDF viewer" onError={onPdfChunkError}>
+                <Suspense fallback={<div className="pane-loading">loading viewer…</div>}>
+                  <PdfView
+                    path={path}
+                    version={viewVersion}
+                    onError={onPdfError}
+                    onDownload={downloadNow}
+                  />
+                </Suspense>
+              </ErrorBoundary>
+            )}
+          </div>
+        ) : kind === 'audio' ? (
+          <div className="fp-view" data-testid="file-pane-audio">
+            <audio
+              key={path}
+              ref={media.ref}
+              className="fp-audio"
+              controls
+              preload="metadata"
+              src={loads ? media.src : undefined}
+              onLoadedMetadata={media.onLoadedMetadata}
+              onError={onMediaError}
+            />
+          </div>
+        ) : kind === 'video' ? (
+          <div className="fp-view" data-testid="file-pane-video">
+            <video
+              key={path}
+              ref={media.ref}
+              className="fp-video"
+              controls
+              playsInline
+              preload="metadata"
+              src={loads ? media.src : undefined}
+              onLoadedMetadata={media.onLoadedMetadata}
+              onError={onMediaError}
+            />
           </div>
         ) : (
           <>
             {readable && (
               <div className="fp-view" data-active={active === 'read'} data-testid="file-pane-read">
-                <MarkdownPane tab={tab} onChangePath={onChangePath ?? NOOP_PATH} />
+                <MarkdownPane
+                  tab={tab}
+                  onChangePath={onChangePath ?? NOOP_PATH}
+                  embedded
+                  visible={shown && active === 'read'}
+                  fileEtags={fileEtags}
+                />
               </div>
             )}
             <div className="fp-view" data-active={active === 'edit'} data-testid="file-pane-edit">
               <EditorPane
                 tabId={path}
+                focusKey={tabId}
                 filePath={path}
                 active={focused && active === 'edit'}
                 onDirtyChange={onDirty}
                 onSaveError={setSaveError}
                 onSaved={onSaved}
+                onUnreadable={onUnreadable}
+                shown={shown && active === 'edit'}
+                fileEtags={fileEtags}
+                onConflict={setConflict}
               />
             </div>
           </>

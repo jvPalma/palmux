@@ -3,7 +3,10 @@
 // The server streams the user's ~/.fonts faces (see server/fonts.ts). We
 // register each as a FontFace with its real weight/style so xterm's bold/italic
 // rendering maps to the right file, and return the unique family names for the
-// settings picker.
+// settings picker. Registering fetches nothing: a face is downloaded only when
+// something draws with it, and loadFontStack fetches the faces the terminal
+// uses. Loading every face at boot cost 112 requests and 273 MB per app load
+// on the owner's host (measured 2026-12-04, ficha 2834).
 
 import type { FontInfo } from '@palmux/shared';
 
@@ -59,41 +62,43 @@ export function ensureColorEmojiFont(): Promise<void> {
   return emojiPromise;
 }
 
-export interface RegisteredFonts {
-  families: string[];
-  /** Resolves once every face has finished loading (failures ignored). */
-  loaded: Promise<void>;
-}
-
-export function registerFonts(fonts: FontInfo[]): RegisteredFonts {
-  const loading: Promise<unknown>[] = [];
-  if (typeof FontFace !== 'undefined' && typeof document !== 'undefined') {
+/** Adds every face to document.fonts without fetching it; returns the picker's family names. */
+export function registerFonts(fonts: FontInfo[]): string[] {
+  if (typeof FontFace !== 'undefined' && typeof document !== 'undefined' && document.fonts) {
     for (const f of fonts) {
       const key = `${f.family}|${f.weight}|${f.style}|${f.url}`;
       if (registered.has(key)) continue;
       registered.add(key);
       try {
-        const face = new FontFace(f.family, `url("${f.url}")`, {
-          weight: String(f.weight),
-          style: f.style,
-        });
-        loading.push(
-          face
-            .load()
-            .then((loadedFace) => document.fonts.add(loadedFace))
-            .catch(() => {
-              /* unreachable/blocked font — ignore */
-            }),
+        document.fonts.add(
+          new FontFace(f.family, `url("${f.url}")`, {
+            weight: String(f.weight),
+            style: f.style,
+          }),
         );
       } catch {
         /* invalid descriptor — ignore */
       }
     }
   }
-  return {
-    families: [...new Set(fonts.map((f) => f.family))]
-      .filter((f) => f !== SYMBOL_FALLBACK_FAMILY)
-      .sort((a, b) => a.localeCompare(b)),
-    loaded: Promise.all(loading).then(() => undefined),
-  };
+  return [...new Set(fonts.map((f) => f.family))]
+    .filter((f) => f !== SYMBOL_FALLBACK_FAMILY)
+    .sort((a, b) => a.localeCompare(b));
+}
+
+// What the terminal draws with: regular and bold (useTerminal's fontWeightBold
+// is '700'), upright and italic. The size only completes the CSS font shorthand.
+const TERMINAL_FACES = ['400', '700', 'italic 400', 'italic 700'];
+
+/**
+ * Fetch the faces a font stack needs for the terminal and resolve once they are
+ * in (a failed or unknown face is skipped). The canvas rasterizes with whatever
+ * is loaded when it draws, so the caller re-rasterizes after this resolves.
+ */
+export function loadFontStack(stack: string): Promise<void> {
+  const set = typeof document === 'undefined' ? undefined : document.fonts;
+  if (!set) return Promise.resolve();
+  return Promise.all(
+    TERMINAL_FACES.map((face) => set.load(`${face} 16px ${stack}`).catch(() => [])),
+  ).then(() => undefined);
 }

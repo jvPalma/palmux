@@ -27,6 +27,7 @@ import { Icon } from '../ui/icons';
 import { useLeavingItems } from '../ui/useLeavingItems';
 import { downloadFromServer } from '../terminal/download';
 import { entryIconUrl, iconIndex, loadIconIndex, type IconIndex } from './file-icons';
+import { fetchDirListing, type FileEntry } from './files-api';
 import {
   addPin,
   explorerRoots,
@@ -52,21 +53,6 @@ import {
   type DeleteTarget,
 } from './explorer-actions';
 import './files.css';
-
-/** One entry of a listing — the client-side shape of the route's contract. */
-interface FileEntry {
-  name: string;
-  dir: boolean;
-  size: number;
-  mtime: number;
-  symlink: boolean;
-}
-
-interface DirListing {
-  path: string;
-  parent: string | null;
-  entries: FileEntry[];
-}
 
 type DirState =
   | { status: 'loading' }
@@ -309,16 +295,9 @@ export const FileTree = ({ onOpenFile, pins, onPinsChange, onNotice }: FileTreeP
       prev[key]?.status === 'ready' ? prev : { ...prev, [key]: { status: 'loading' } },
     );
     try {
-      // An ABSENT dir asks the server for home. Passing '' would be an error —
-      // the route distinguishes "no dir given" from "a broken dir given".
-      const res = await fetch(
-        dir === null ? '/files/list' : `/files/list?dir=${encodeURIComponent(dir)}`,
-      );
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
-      const listing = (await res.json()) as DirListing;
+      // An ABSENT dir asks the server for home; the shared fetch keeps that apart from a
+      // broken dir, which it rejects rather than sending as home.
+      const listing = await fetchDirListing(dir);
       // Key the state by the path the SERVER reports, so the root's listing is
       // filed under its real path and every child lookup finds it.
       const at = listing.path;

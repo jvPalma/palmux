@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
@@ -148,6 +148,20 @@ const postJson = async (body: unknown) => {
   const res = await post(body);
   return { status: res.statusCode, body: res.json() as Record<string, unknown> };
 };
+
+describe('the ready frame', () => {
+  it('announces the file viewers, so a client knows /file-raw and /file-download exist', async () => {
+    const { ws, messages } = await attach('0');
+    try {
+      expect(messages.find((m) => m.type === 'ready')).toMatchObject({
+        fileViewers: true,
+        fileEtags: true,
+      });
+    } finally {
+      ws.close();
+    }
+  });
+});
 
 describe('POST /cli requests', () => {
   it('answers 400 for a request that names no command, an unknown one, or lacks a field', async () => {
@@ -376,6 +390,29 @@ describe('POST /cli open', () => {
     await new Promise((r) => setTimeout(r, 100));
     expect(messages.some((m) => m.type === 'cliOpen')).toBe(false);
     ws.close();
+  });
+
+  it('opens a viewable file past the editor limit, and still refuses any other file past it', async () => {
+    const { ws, messages } = await attach('0');
+    try {
+      const pdf = join(files, 'open-big.pdf');
+      writeFileSync(pdf, Buffer.alloc(EDIT_LIMIT + 1, 0x25));
+      const text = textFile('open-big-too.txt', EDIT_LIMIT + 1);
+      const pending = post({ cmd: 'open', tty: shellTty, paths: [pdf, text] });
+      const sent = await frame(messages, 'cliOpen');
+      // Only the PDF reached the window: its viewer streams it, the editor would refuse the text.
+      expect(sent.paths).toEqual([pdf]);
+      answer(ws, sent.requestId, [{ path: pdf, ok: true }]);
+      const res = await pending;
+      expect(res.json()).toMatchObject({
+        opened: [pdf],
+        failed: [
+          { path: text, error: `file is ${EDIT_LIMIT + 1} bytes; the editor limit is ${EDIT_LIMIT}` },
+        ],
+      });
+    } finally {
+      ws.close();
+    }
   });
 
   it('keeps argument order across opened and failed, and reports window refusals and silences', async () => {
@@ -678,6 +715,32 @@ describe('POST /cli wait', () => {
       appear: true,
     });
     expect(never.body['open']).toEqual([]);
+  });
+
+  // A window shows a file's existing tab when it is opened under another spelling, so a tab stored
+  // as `…/./x` is the tab `palmux open --wait …/x` waits on.
+  it('counts a tab stored under another spelling of the same path', async () => {
+    const d = editorOn('wait-d.txt');
+    const id = registry.createTab({ kind: 'editor', url: `${files}/./wait-d.txt` })!;
+    expect((await postJson({ cmd: 'wait', paths: [d] })).body['open']).toEqual([d]);
+    registry.kill(id);
+  });
+
+  // Through a symlink, `link/..` is the folder above the link's TARGET: a tab on `files/link/../x` is
+  // another file than `files/x` (the server opens both as given), so it holds nothing up.
+  it('does not count a tab whose path differs by a .. after a symlink', async () => {
+    const e = editorOn('wait-e.txt');
+    const elsewhere = mkdtempSync(join(tmpdir(), 'palmux-cli-elsewhere-'));
+    mkdirSync(join(elsewhere, 'sub'));
+    writeFileSync(join(elsewhere, 'wait-e.txt'), 'another file');
+    symlinkSync(join(elsewhere, 'sub'), join(files, 'link-e'));
+    const id = registry.createTab({ kind: 'editor', url: `${files}/link-e/../wait-e.txt` })!;
+    try {
+      expect((await postJson({ cmd: 'wait', paths: [e] })).body['open']).toEqual([]);
+    } finally {
+      registry.kill(id);
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
   });
 
   it('refuses a request with no absolute paths', async () => {

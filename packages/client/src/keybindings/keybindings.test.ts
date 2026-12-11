@@ -9,6 +9,7 @@ import {
   formatChord,
   loadBindings,
   matchAction,
+  REVIEW_ACTIONS,
   resetBindings,
   saveBindings,
   type Action,
@@ -140,37 +141,35 @@ describe('upload and download are reachable without the rail', () => {
   });
 
   it('do not collide with an existing default chord', () => {
-    const seen = new Map<string, string>();
-    for (const a of ACTIONS) {
-      const c = DEFAULT_BINDINGS[a];
-      const key = `${c.ctrl ? 'C' : ''}${c.alt ? 'A' : ''}${c.shift ? 'S' : ''}${c.meta ? 'M' : ''}-${c.key.toLowerCase()}`;
-      expect(seen.has(key), `${a} collides with ${seen.get(key)} on ${key}`).toBe(false);
-      seen.set(key, a);
+    for (const a of ['uploadFile', 'downloadFile'] as const) {
+      expect(findConflict(DEFAULT_BINDINGS, a, DEFAULT_BINDINGS[a]), a).toBeNull();
     }
   });
 });
 
 // ── The review keys ──────────────────────────────────────────────────────────
 //
-// `matchAction` answers the FIRST action whose chord matches, so two actions on one
-// chord make the later one unreachable with no error anywhere. VS Code's own chord
+// `matchAction` answers the first WIRED action whose chord matches, so two actions of one scope
+// on one chord make the later one unreachable with no error anywhere. A review action and an
+// action of the rest may share one: App wires the review actions only while a review is the
+// active tab, and the other acts everywhere else. VS Code's own chord
 // for Source Control (Ctrl+Shift+G) is `copyLastOutput` here, which is why the
 // review keys are Ctrl+Alt+letters.
 
 const chordKey = (c: Chord): string =>
   `${c.ctrl ? 'C' : ''}${c.alt ? 'A' : ''}${c.shift ? 'S' : ''}${c.meta ? 'M' : ''}-${c.key.toLowerCase()}`;
 
-describe('every default chord is unique', () => {
-  it('gives no two actions the same chord', () => {
+describe('every default chord is unique within its scope', () => {
+  it('gives no two actions of one scope the same chord', () => {
     const seen = new Map<string, Action>();
     for (const a of ACTIONS) {
-      const key = chordKey(DEFAULT_BINDINGS[a]);
+      const key = `${REVIEW_ACTIONS.has(a) ? 'review' : 'global'}:${chordKey(DEFAULT_BINDINGS[a])}`;
       expect(seen.has(key), `${a} collides with ${seen.get(key)} on ${key}`).toBe(false);
       seen.set(key, a);
     }
   });
 
-  it('can reach every action: matchAction answers each one from its own chord', () => {
+  it('can reach every action: matchAction answers each one from its own chord while it is wired', () => {
     for (const a of ACTIONS) {
       const c = DEFAULT_BINDINGS[a];
       const event = kd(c.shift ? c.key.toUpperCase() : c.key, {
@@ -179,8 +178,48 @@ describe('every default chord is unique', () => {
         shiftKey: !!c.shift,
         metaKey: !!c.meta,
       });
-      expect(matchAction(DEFAULT_BINDINGS, event), a).toBe(a);
+      expect(
+        matchAction(DEFAULT_BINDINGS, event, (x) => x === a),
+        a,
+      ).toBe(a);
     }
+  });
+});
+
+// Ctrl+Alt+N is next file in a review and a new editor everywhere else; Shift is previous file
+// and a new terminal (owner, 2026-12-02).
+describe('a chord a review action shares with a global one', () => {
+  const press = (key: string, shiftKey: boolean, reviewActive: boolean) =>
+    matchAction(
+      DEFAULT_BINDINGS,
+      kd(key, { ctrlKey: true, altKey: true, shiftKey }),
+      (a) => reviewActive || !REVIEW_ACTIONS.has(a),
+    );
+
+  it('is the review action while a review is the active tab', () => {
+    expect(press('n', false, true)).toBe('scmNextFile');
+    expect(press('N', true, true)).toBe('scmPrevFile');
+  });
+
+  it('opens a new editor or a new terminal on any other tab', () => {
+    expect(press('n', false, false)).toBe('newEditorTab');
+    expect(press('N', true, false)).toBe('newTerminalTab');
+  });
+
+  it('is the review action whatever order the actions are listed in', () => {
+    // A user may rebind a global action that comes BEFORE the review ones onto a review chord.
+    const rebound = { ...DEFAULT_BINDINGS, newTab: DEFAULT_BINDINGS.scmNextChange };
+    const e = kd('j', { ctrlKey: true, altKey: true });
+    expect(matchAction(rebound, e)).toBe('scmNextChange');
+    expect(matchAction(rebound, e, (a) => !REVIEW_ACTIONS.has(a))).toBe('newTab');
+  });
+
+  it('is not a conflict when rebinding, but two global actions on one chord still are', () => {
+    expect(findConflict(DEFAULT_BINDINGS, 'newEditorTab', DEFAULT_BINDINGS.scmNextFile)).toBeNull();
+    expect(findConflict(DEFAULT_BINDINGS, 'scmNextFile', DEFAULT_BINDINGS.newEditorTab)).toBeNull();
+    expect(findConflict(DEFAULT_BINDINGS, 'newTab', DEFAULT_BINDINGS.newTerminalTab)).toBe(
+      'newTerminalTab',
+    );
   });
 });
 
