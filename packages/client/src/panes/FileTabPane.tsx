@@ -35,6 +35,8 @@ export interface FileTabPaneProps {
   tabId?: string | undefined;
   /** The server has the file viewers' routes (`ready.fileViewers`). */
   fileViewers?: boolean | undefined;
+  /** The server answers ETags (`ready.fileEtags`): the file follows the disk while shown. */
+  fileEtags?: boolean | undefined;
   /** The tab is on screen: a viewer loads nothing before then. */
   shown?: boolean | undefined;
   onToast?: ((message: string) => void) | undefined;
@@ -52,6 +54,7 @@ export function FileTabPane({
   focused,
   tabId,
   fileViewers,
+  fileEtags,
   shown,
   onToast,
   onOpenFile,
@@ -74,6 +77,7 @@ export function FileTabPane({
       focused={focused}
       tabId={tabId}
       fileViewers={fileViewers}
+      fileEtags={fileEtags}
       shown={shown}
       onToast={onToast}
       onOpenFile={onOpenFile}

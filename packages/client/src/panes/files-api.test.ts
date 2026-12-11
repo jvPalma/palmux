@@ -45,13 +45,19 @@ describe('fetchDirListing', () => {
 
   it('rejects a dir that is not absolute without asking, and never as the HOME request', async () => {
     for (const dir of ['', 'work', './work', ' /work', '  ']) {
-      await expect(fetchDirListing(dir), JSON.stringify(dir)).rejects.toThrow('dir must be absolute');
+      await expect(fetchDirListing(dir), JSON.stringify(dir)).rejects.toThrow(
+        'dir must be absolute',
+      );
     }
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('rejects with the message the server sent', async () => {
-    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: async () => ({ error: 'no such folder' }) });
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+      json: async () => ({ error: 'no such folder' }),
+    });
     await expect(fetchDirListing('/gone')).rejects.toThrow('no such folder');
   });
 

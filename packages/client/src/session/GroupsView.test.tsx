@@ -79,6 +79,7 @@ vi.mock('../panes/FileTabPane', () => ({
     onSaved,
     onToast,
     fileViewers,
+    fileEtags,
     shown,
     onOpenFile,
     onFocusPane,
@@ -86,6 +87,7 @@ vi.mock('../panes/FileTabPane', () => ({
     onSaved?: () => void;
     onToast?: (message: string) => void;
     fileViewers?: boolean;
+    fileEtags?: boolean;
     shown?: boolean;
     onOpenFile?: (path: string) => void;
     onFocusPane?: () => void;
@@ -93,6 +95,7 @@ vi.mock('../panes/FileTabPane', () => ({
     <button
       data-testid="file-node"
       data-file-viewers={String(fileViewers)}
+      data-file-etags={String(fileEtags)}
       data-shown={String(shown)}
       onClick={(e) => {
         // Shift: the toast. Alt: a file picked in a path menu, which opens its menu (and so
@@ -220,6 +223,14 @@ describe('GroupsView file viewers', () => {
     expect(node.dataset['shown']).toBe('true');
     fireEvent.click(node, { shiftKey: true });
     expect(onToast).toHaveBeenCalledWith('Download failed');
+  });
+
+  it('hands a file tab whether the server follows files by version', () => {
+    const { tabs, layout } = fileLayout();
+    const view = render(<GroupsView {...props(layout, tabs)} />);
+    expect(screen.getByTestId('file-node').dataset['fileEtags']).not.toBe('true');
+    view.rerender(<GroupsView {...props(layout, tabs, { fileEtags: true })} />);
+    expect(screen.getByTestId('file-node').dataset['fileEtags']).toBe('true');
   });
 
   it('tells a file tab that is not the active one it is not shown', () => {

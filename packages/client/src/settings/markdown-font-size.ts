@@ -21,8 +21,17 @@ const FOLLOW_OFFSET = 1;
 
 const listeners = new Set<() => void>();
 
+/**
+ * A choice storage refused (quota, a denied private mode), held for this session so the step just
+ * pressed still changes the viewer. `undefined` is "nothing held", which differs from a held `null`
+ * (a clear that could not be stored). It is consulted before storage, because storage that refuses
+ * a write often refuses the read as well; a write that lands, or another window's, drops it.
+ */
+let unsaved: { size: number | null } | undefined;
+
 /** The chosen size, or null when none is stored or what is stored is not a number. */
 export function readMarkdownFontSize(): number | null {
+  if (unsaved) return unsaved.size;
   try {
     const raw = localStorage.getItem(MARKDOWN_FONT_SIZE_KEY);
     if (raw === null || raw.trim() === '') return null;
@@ -35,11 +44,13 @@ export function readMarkdownFontSize(): number | null {
 
 /** Choose a size, or `null` to follow the terminal again. */
 export function writeMarkdownFontSize(size: number | null): void {
+  const next = size === null ? null : clampFontSize(Math.round(size));
   try {
-    if (size === null) localStorage.removeItem(MARKDOWN_FONT_SIZE_KEY);
-    else localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, String(clampFontSize(Math.round(size))));
+    if (next === null) localStorage.removeItem(MARKDOWN_FONT_SIZE_KEY);
+    else localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, String(next));
+    unsaved = undefined;
   } catch {
-    /* storage unavailable: the choice lasts until reload, nothing else is lost */
+    unsaved = { size: next };
   }
   // A same-window write fires no `storage` event, so the listeners are told here.
   for (const cb of listeners) cb();
@@ -51,7 +62,9 @@ export function writeMarkdownFontSize(size: number | null): void {
  */
 export function onMarkdownFontSizeChange(cb: () => void): () => void {
   const onStorage = (e: StorageEvent): void => {
-    if (e.key === MARKDOWN_FONT_SIZE_KEY || e.key === null) cb();
+    if (e.key !== MARKDOWN_FONT_SIZE_KEY && e.key !== null) return;
+    unsaved = undefined;
+    cb();
   };
   listeners.add(cb);
   window.addEventListener('storage', onStorage);

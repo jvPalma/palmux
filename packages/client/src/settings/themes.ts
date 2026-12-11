@@ -13,6 +13,7 @@ import {
   hex,
   isLightBg,
   luminance,
+  mix,
   type ColorProfile,
 } from '@palmux/shared';
 import { setEditorProfile } from '../panes/monaco-theme';
@@ -76,6 +77,42 @@ const INK_LIGHT = '#f2f2f8';
 /** Ink (text) color for a background of the given luminance — WCAG-ish. */
 const inkFor = (n: number): string => (luminance(n) > 0.5 ? INK_DARK : INK_LIGHT);
 
+/** WCAG 2 relative luminance, sRGB-linearised; the shared `luminance` is a plain weighted sum. */
+const wcagLuminance = (n: number): number => {
+  const lin = (c: number): number => {
+    const s = c / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+};
+const contrastRatio = (a: number, b: number): number => {
+  const [la, lb] = [wcagLuminance(a), wcagLuminance(b)];
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+};
+
+/** WCAG AA for body text. */
+const CODE_MIN_CONTRAST = 4.5;
+
+/**
+ * Inline code in the markdown viewer: the theme's red, mixed 40% toward its text (the look the
+ * chip had), then stepped toward black or white, whichever the chip contrasts with more, until it
+ * reads at 4.5:1 on the chip (`--t-surface`). The mix alone measured as low as 2.8:1 over the
+ * built-in themes, and no token pair passes everywhere: the text itself is 3.3:1 on Solarized
+ * Light's surface. A theme where the mix already passes keeps it unchanged. Black or white reaches
+ * at least 4.58:1 against any colour, so the loop always ends on a passing step.
+ */
+function inlineCodeColor(profile: ColorProfile): number {
+  const t = deriveUiTokens(profile);
+  const start = mix(profile.ansi16[1] ?? t.text, t.text, 0.4);
+  const extreme =
+    contrastRatio(0x000000, t.surface) > contrastRatio(0xffffff, t.surface) ? 0x000000 : 0xffffff;
+  for (let step = 0; step <= 20; step += 1) {
+    const c = mix(start, extreme, step / 20);
+    if (contrastRatio(c, t.surface) >= CODE_MIN_CONTRAST) return c;
+  }
+  return extreme;
+}
+
 /**
  * Skin the WHOLE app to a theme: all seven `--t-*` UI tokens plus the sixteen
  * `--tab-c-ansi*` slot vars and the fifteen named tab colours `--tab-c-<name>`
@@ -124,6 +161,8 @@ export function applyThemeTokens(profile: ColorProfile): void {
     root.style.setProperty(`--tab-c-${name}`, hex(c));
     root.style.setProperty(`--tab-c-${name}-ink`, inkFor(c));
   }
+  // Not a ninth `--t-*` token: one colour for one element, derived for contrast (see the function).
+  root.style.setProperty('--md-code-fg', hex(inlineCodeColor(profile)));
   // Sync the browser/PWA chrome color to the active theme (was hardcoded Mocha
   // in index.html). Runs pre-paint in main.tsx and on every live theme change.
   setMetaContent('theme-color', hex(profile.bg));

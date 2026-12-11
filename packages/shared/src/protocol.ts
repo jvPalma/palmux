@@ -142,6 +142,12 @@ export interface ReadyMessage {
    * `/file-download`. Decides presentation only; the download's own marker header decides saving.
    */
   fileViewers?: true;
+  /**
+   * Present (`true`) when `/file`, `/md-file`, `/file-raw` and `/file-image` answer an `etag` and take
+   * `If-None-Match`, and `PUT /file` takes `If-Match`: what an open file's live reload and its stale-save
+   * guard stand on.
+   */
+  fileEtags?: true;
 }
 
 /** Current server-persisted settings. Sent on connect and after any change. */
@@ -656,6 +662,7 @@ export function parseServerMessage(data: string): ServerMessage | null {
           ...(raw['previewTabs'] === true ? { previewTabs: true as const } : {}),
           ...(raw['scmBatchWrites'] === true ? { scmBatchWrites: true as const } : {}),
           ...(raw['fileViewers'] === true ? { fileViewers: true as const } : {}),
+          ...(raw['fileEtags'] === true ? { fileEtags: true as const } : {}),
         };
       }
       return null;

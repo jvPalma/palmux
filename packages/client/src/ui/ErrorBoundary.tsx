@@ -34,6 +34,11 @@ export interface ErrorBoundaryProps {
    * (an iframe or an editor reloads when its DOM parent changes).
    */
   style?: CSSProperties | undefined;
+  /**
+   * Told what was caught, for a host that shows its own account of the failure in place of this
+   * fallback (a file pane's "cannot show this file" panel, which still offers the Download).
+   */
+  onError?: ((error: unknown) => void) | undefined;
 }
 
 interface ErrorBoundaryState {
@@ -51,6 +56,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     // The console is the only place a stack survives; the panel shows the
     // message alone, because a component stack is not the user's problem.
     console.error(`[${this.props.label}]`, error, info.componentStack);
+    this.props.onError?.(error);
   }
 
   override render(): ReactNode {

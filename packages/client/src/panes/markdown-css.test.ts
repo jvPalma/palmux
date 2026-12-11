@@ -7,7 +7,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, Rule, type Declaration } from 'postcss';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { COLOR_PROFILES, applyThemeTokens } from '../settings/themes';
 
 const sheet = parse(readFileSync(join(__dirname, '../index.css'), 'utf8'));
 
@@ -96,9 +97,10 @@ describe('colours come from the theme tokens', () => {
     expect(hover).toMatch(/^color-mix\(in srgb, var\(--t-accent\) \d+%, var\(--t-text\)\)$/);
   });
 
-  it('sets inline code on the surface in an ANSI slot colour, with no frame of its own', () => {
+  it('sets inline code on the surface in its own derived colour, with no frame of its own', () => {
     expect(valueOf('.md-body code', 'background')).toBe('var(--t-surface)');
-    expect(valueOf('.md-body code', 'color')).toMatch(/var\(--tab-c-ansi\d+\)/);
+    // Exactly the published colour, with no mix on top: the contrast test below measures that colour.
+    expect(valueOf('.md-body code', 'color')).toBe('var(--md-code-fg)');
     expect(valueOf('.md-body code', 'border')).toBeUndefined();
     // A fenced block keeps its own ground and the text colour.
     expect(valueOf('.md-body pre code', 'background')).toBe('transparent');
@@ -129,5 +131,55 @@ describe('colours come from the theme tokens', () => {
 
   it('keeps the mobile override of the scrollbar in the same sheet', () => {
     expect(mobileValueOf('.md-scroll', 'scrollbar-width')).toBeDefined();
+  });
+});
+
+// WCAG 2 contrast, written out here rather than imported, so the check does not share a mistake with
+// the derivation it checks.
+const channel = (c: number): number => {
+  const s = c / 255;
+  return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+};
+const relativeLuminance = (hex: string): number => {
+  const n = Number.parseInt(hex.slice(1), 16);
+  return (
+    0.2126 * channel((n >> 16) & 255) + 0.7152 * channel((n >> 8) & 255) + 0.0722 * channel(n & 255)
+  );
+};
+const contrast = (a: string, b: string): number => {
+  const [hi, lo] = [relativeLuminance(a), relativeLuminance(b)].sort((x, y) => y - x) as [
+    number,
+    number,
+  ];
+  return (hi + 0.05) / (lo + 0.05);
+};
+
+describe('inline code contrast', () => {
+  afterEach(() => document.documentElement.removeAttribute('style'));
+
+  // The ANSI red mixed 60% toward the text read as low as 2.8:1 on a light theme's chip. Plain text on
+  // the surface is under 4.5:1 in both Solarized themes too, so the colour is derived per theme.
+  it.each(COLOR_PROFILES.map((p) => [p.id, p] as const))(
+    'reads at 4.5:1 or more on its chip in %s',
+    (_id, profile) => {
+      applyThemeTokens(profile);
+      const style = document.documentElement.style;
+      const fg = style.getPropertyValue('--md-code-fg');
+      const chip = style.getPropertyValue('--t-surface');
+      expect(fg).toMatch(/^#[0-9a-f]{6}$/);
+      expect(contrast(fg, chip)).toBeGreaterThanOrEqual(4.5);
+    },
+  );
+
+  it("ships the default theme's colour before any theme is applied", () => {
+    const root = parse(readFileSync(join(__dirname, '../index.css'), 'utf8'));
+    let shipped: string | undefined;
+    root.walkRules(':root', (rule) =>
+      rule.walkDecls('--md-code-fg', (d) => {
+        shipped = d.value;
+      }),
+    );
+    applyThemeTokens(COLOR_PROFILES[0]!);
+    expect(shipped).toBe(document.documentElement.style.getPropertyValue('--md-code-fg'));
   });
 });

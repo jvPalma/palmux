@@ -2,7 +2,8 @@
 // replays its ring (a tab switch, a reconnect, a restore). The pane is real, `useTerminal` is real, so
 // the real xterm parser, the real ClipboardAddon (its browser provider ends in `navigator.clipboard`,
 // which is the one thing stubbed and counted) and the real order in which the two register are what is
-// under test; only the socket is a fake that this test speaks for.
+// under test; only the socket is a fake that this test speaks for. The same harness holds what a
+// session switch must forget with the reset: the old session's OSC 8 links and OSC 133 output range.
 import { act, cleanup, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerMessage } from '@palmux/shared';
@@ -70,6 +71,9 @@ vi.mock('../mobile/useMobileGestures', () => ({ useMobileGestures: () => {} }));
 
 // The pane takes its xterm from `useTerminal`, so the instance is read off the DOM it renders into.
 let term: Terminal | null = null;
+let linkAt: ((col: number, absRow: number) => string | null) | null = null;
+let outputZone: (() => { start: number; end: number } | null) | null = null;
+let copyLastOutput: (() => string | null) | null = null;
 vi.mock('./useTerminal', async (orig) => {
   const real = await orig<typeof import('./useTerminal')>();
   return {
@@ -77,6 +81,9 @@ vi.mock('./useTerminal', async (orig) => {
     useTerminal: (...args: Parameters<typeof real.useTerminal>) => {
       const result = real.useTerminal(...args);
       term = result.instance;
+      linkAt = result.linkAt;
+      outputZone = result.outputZone;
+      copyLastOutput = result.copyLastOutput;
       return result;
     },
   };
@@ -126,6 +133,9 @@ const copies = () => writeText.mock.calls.map(([text]) => text);
 beforeEach(() => {
   sockets.length = 0;
   term = null;
+  linkAt = null;
+  outputZone = null;
+  copyLastOutput = null;
   writeText.mockReset();
   writeText.mockResolvedValue(undefined);
   Object.defineProperty(navigator, 'clipboard', {
@@ -182,12 +192,21 @@ describe('an OSC 52 copy and the replay of the ring', () => {
 
   it('keeps a replay queued before a session switch suppressed, and the live copy after it works', async () => {
     const mounted = render(view('a'));
-    replay(socketFor('a'), osc52('from a'));
+    replay(
+      socketFor('a'),
+      `text from a \x1b]8;;https://a.example/x${BEL}LINK\x1b]8;;${BEL}${osc52('from a')}`,
+    );
+    live(socketFor('a'), ' more from a');
     // Nothing is parsed yet: xterm takes the writes on its next tick, after the switch below.
     mounted.rerender(view('b'));
     live(socketFor('b'), osc52('live in b'));
+    live(socketFor('b'), 'b');
     await parsed();
     expect(copies()).toEqual(['live in b']);
+    // The reset runs once A's queued bytes are parsed, so none of A's text or links reach B's screen:
+    // a reset made before them left A's line drawn and its link live under B's cells.
+    expect(row()).toBe('b');
+    for (let col = 0; col < 30; col += 1) expect(linkAt!(col, 0), `col ${col}`).toBeNull();
   });
 
   it('keeps the replay of the next session suppressed too', async () => {
@@ -242,5 +261,47 @@ describe('an OSC 52 copy and the replay of the ring', () => {
   it('stops listening when the pane goes away', () => {
     const mounted = render(view('0'));
     expect(() => mounted.unmount()).not.toThrow();
+  });
+});
+
+// The OSC 133 command-output bounds are absolute rows, like the OSC 8 ranges: a reset restarts those
+// rows at zero, so bounds left from session A pointed into B's buffer, and Copy last command output
+// (and the phone's tap resolver) read B's rows as A's output.
+describe('a session switch and the OSC 133 command-output bounds', () => {
+  const C = '\x1b]133;C\x07';
+  const D = '\x1b]133;D;0\x07';
+  const command = `$ ls\r\n${C}one\r\ntwo\r\n${D}$ `;
+
+  it('forgets the old session’s output range, and the new one reports its own', async () => {
+    const mounted = render(view('a'));
+    live(socketFor('a'), command);
+    await parsed();
+    expect(copyLastOutput!()).toBe('one\ntwo');
+    expect(outputZone!()).not.toBeNull();
+
+    mounted.rerender(view('b'));
+    live(socketFor('b'), 'plain\r\nlines\r\nfrom b\r\n');
+    await parsed();
+    expect(outputZone!()).toBeNull();
+    expect(copyLastOutput!()).toBeNull();
+
+    live(socketFor('b'), `$ pwd\r\n${C}/home/b\r\n${D}$ `);
+    await parsed();
+    expect(copyLastOutput!()).toBe('/home/b');
+    // B's own rows: three lines of plain output, the prompt, then the command's one line.
+    expect(outputZone!()).toEqual({ start: 4, end: 5 });
+  });
+
+  // The clear has to wait in xterm's queue with the reset: markers of A still queued at the switch are
+  // parsed after it, and a clear made at once would be undone by them.
+  it('forgets a range whose markers were still queued at the switch', async () => {
+    const mounted = render(view('a'));
+    replay(socketFor('a'), command);
+    mounted.rerender(view('b'));
+    live(socketFor('b'), 'b');
+    await parsed();
+    expect(row()).toBe('b');
+    expect(outputZone!()).toBeNull();
+    expect(copyLastOutput!()).toBeNull();
   });
 });

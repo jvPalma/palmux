@@ -229,6 +229,7 @@ export const TerminalPane = ({
     linkAt,
     outputZone,
     clearLinks,
+    clearOutputZone,
   } = useTerminal({
     settings,
     onData,
@@ -355,12 +356,21 @@ export const TerminalPane = ({
     // sequence. Without this the new session's first BEL would complete the old session's OSC 52 and
     // copy its text. CAN aborts any control string and does nothing in the ground state; it goes
     // through the write queue so it lands after whatever the old session still has queued.
-    instance.write('\x18');
-    instance.reset();
-    // A reset restarts absolute buffer coordinates, and the OSC 8 ranges are
-    // keyed by them — without this a link from the previous tab survives and
-    // attaches to whatever the new session draws in the same cells.
-    clearLinks();
+    //
+    // The reset waits for it too. Run at once, it cleared the screen BEFORE the old session's queued
+    // bytes were parsed, and they were then drawn on the new session's screen (and their OSC 8 links
+    // registered under its cells). The callback runs after the CAN is parsed and before the next
+    // write, which is the new session's first; a later swap makes its own, so this one stands down.
+    instance.write('\x18', () => {
+      if (wsGenRef.current !== gen) return;
+      instance.reset();
+      // A reset restarts absolute buffer coordinates, and the OSC 8 ranges and the
+      // OSC 133 output range are keyed by them — without this a link from the
+      // previous tab survives and attaches to whatever the new session draws in the
+      // same cells, and its last command's output is read from the new rows.
+      clearLinks();
+      clearOutputZone();
+    });
 
     // Consumed HERE, not at mount: the pane is keyed by slot, so one instance
     // serves many tabs. Baking it into the socket URL (rather than sending it
@@ -488,7 +498,7 @@ export const TerminalPane = ({
       if (trzszRef.current === bridge) trzszRef.current = null;
       ws.destroy();
     };
-  }, [instance, sessionId, reconnectNonce, clearLinks, windowId]);
+  }, [instance, sessionId, reconnectNonce, clearLinks, clearOutputZone, windowId]);
 
   // Neutralize xterm's own textarea on mobile so all input flows through App's
   // #mobile-kbd (incremental IME). Intact on desktop.

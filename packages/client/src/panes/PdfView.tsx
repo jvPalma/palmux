@@ -11,18 +11,26 @@
 //
 // Pages are placeholders at the right height; only the ones near the viewport hold a canvas, and
 // a page that scrolls far away releases it (and any render in flight), so memory follows what is
-// on screen and not the length of the document. The canvas is drawn at min(devicePixelRatio, 2).
+// on screen and not the length of the document. The canvas is drawn at min(devicePixelRatio, 2),
+// and held to the backing-store limits below (lower on a phone), so a very tall page is drawn
+// coarser, not blank.
 //
-// A PDF regenerated while it is open can show pages of both versions until it is reopened (the
-// reload button): pdf.js reads ranges as they are needed and nothing binds them to one version.
-// Accepted by the owner; the file is not locked and there is no version check on the wire.
+// A PDF regenerated while it is open can show pages of both versions until it is opened again,
+// which the FilePane's check of the file's version does within seconds (or the reload button):
+// pdf.js reads ranges as they are needed and nothing binds them to one version. Accepted by the
+// owner; the file is not locked and a range request carries no version.
 
-import { useEffect, useRef, useState, type RefObject } from 'react';
-import * as pdfjs from 'pdfjs-dist';
-import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
+// The LEGACY build, library and worker alike: the modern library calls `Map.prototype.getOrInsertComputed`
+// to draw a page and its worker `Promise.try`, unpolyfilled, so a browser that lacks either (one a
+// release or two behind) could not draw an ordinary PDF. The legacy build carries the polyfills; the
+// API is the same, and it is still a lazy chunk.
+import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
+import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import { Button, IconButton, Input } from '../ui';
 import { Icon } from '../ui/icons';
+import { versionedUrl } from './file-watch';
 
 /** Where pdf.js finds what it loads on demand. The client build copies these (vite-pdfjs-assets.ts). */
 const assetUrl = (dir: string): string => new URL(`/pdfjs/${dir}/`, window.location.origin).href;
@@ -30,6 +38,29 @@ const assetUrl = (dir: string): string => new URL(`/pdfjs/${dir}/`, window.locat
 /** Pages within this many viewport heights of the scroller hold a canvas. */
 const NEAR_ROOT_MARGIN = '150% 0px';
 const MAX_PIXEL_RATIO = 2;
+/**
+ * The canvas backing store's limits, pdf.js's own viewer defaults (`maxCanvasPixels` 2^25,
+ * `maxCanvasDim` 32767). Past them a browser refuses or blanks the canvas, and a tall page fitted to
+ * a wide pane at 2x got there (1200 x 40000). Both sides scale by one factor, so the page keeps its
+ * proportions and its CSS box still fits the column.
+ */
+const MAX_CANVAS_PIXELS = 2 ** 25;
+const MAX_CANVAS_DIM = 32767;
+/**
+ * A phone's browser backs far less canvas, and pdf.js's viewer lowers its pixel limit to 5 MP on
+ * Android and iOS. Fitted to a 390px column at 2x, a tall page under the desktop limit still asked
+ * for 20 MP (about 77 MiB), which a phone can refuse or draw blank. The device test is pdf.js's own, an iPad that reports
+ * a Mac with touch points included, and not the mobile layer's: a touchscreen laptop is a desktop.
+ */
+const MOBILE_MAX_CANVAS_PIXELS = 5_242_880;
+const isMobileBrowser = (): boolean => {
+  const { maxTouchPoints, platform, userAgent } = navigator;
+  return (
+    /Android/.test(userAgent) ||
+    /\b(?:iPad|iPhone|iPod)(?=;)/.test(userAgent) ||
+    (platform === 'MacIntel' && maxTouchPoints > 1)
+  );
+};
 
 /** Why a document could not be shown. FilePane owns the wording: this module is a lazy chunk. */
 export type PdfFailure = 'not-found' | 'password' | 'failed';
@@ -57,14 +88,27 @@ interface PdfPageProps {
   width: number;
   /** height / width of page 1, used until this page's own size is known. */
   fallbackRatio: number;
+  /** A draw of this page ended, drawn or not. */
+  onDrawn: (pageNumber: number, drawn: boolean) => void;
+  onDownload?: (() => void) | undefined;
 }
 
-const PdfPage = ({ doc, pageNumber, rootRef, width, fallbackRatio }: PdfPageProps) => {
+const PdfPage = ({
+  doc,
+  pageNumber,
+  rootRef,
+  width,
+  fallbackRatio,
+  onDrawn,
+  onDownload,
+}: PdfPageProps) => {
   const boxRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [near, setNear] = useState(false);
   const [ratio, setRatio] = useState<number | null>(null);
   const [failed, setFailed] = useState(false);
+  const onDrawnRef = useRef(onDrawn);
+  onDrawnRef.current = onDrawn;
 
   useEffect(() => {
     const box = boxRef.current;
@@ -93,14 +137,27 @@ const PdfPage = ({ doc, pageNumber, rootRef, width, fallbackRatio }: PdfPageProp
         const base = page.getViewport({ scale: 1 });
         setRatio(base.height / base.width);
         const pixelRatio = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
-        const viewport = page.getViewport({ scale: (width / base.width) * pixelRatio });
+        const fit = (width / base.width) * pixelRatio;
+        const [w, h] = [base.width * fit, base.height * fit];
+        const maxPixels = isMobileBrowser() ? MOBILE_MAX_CANVAS_PIXELS : MAX_CANVAS_PIXELS;
+        const cap = Math.min(
+          1,
+          MAX_CANVAS_DIM / w,
+          MAX_CANVAS_DIM / h,
+          Math.sqrt(maxPixels / (w * h)),
+        );
+        const viewport = page.getViewport({ scale: fit * cap });
         canvas.width = Math.floor(viewport.width);
         canvas.height = Math.floor(viewport.height);
         task = page.render({ canvas, viewport });
         await task.promise;
-        if (!cancelled) setFailed(false);
+        if (cancelled) return;
+        setFailed(false);
+        onDrawnRef.current(pageNumber, true);
       } catch (e) {
-        if (!cancelled && !isCancelled(e)) setFailed(true);
+        if (cancelled || isCancelled(e)) return;
+        setFailed(true);
+        onDrawnRef.current(pageNumber, false);
       }
     })();
     return () => {
@@ -126,18 +183,48 @@ const PdfPage = ({ doc, pageNumber, rootRef, width, fallbackRatio }: PdfPageProp
       <canvas ref={canvasRef} className="pdf-canvas" aria-label={`Page ${pageNumber}`} />
       {failed && (
         <div className="pdf-page-error" role="alert">
-          Could not draw this page
+          <span>Could not draw this page</span>
+          {/* The other pages may be fine, so the document stays; the file itself is a click away. */}
+          {onDownload && (
+            <Button size="sm" onClick={onDownload} data-testid={`pdf-page-download-${pageNumber}`}>
+              Download
+            </Button>
+          )}
         </div>
       )}
     </div>
   );
 };
 
-const PdfPages = ({ doc }: { doc: PDFDocumentProxy }) => {
+interface PdfPagesProps {
+  doc: PDFDocumentProxy;
+  onError: (failure: PdfFailure) => void;
+  onDownload?: (() => void) | undefined;
+}
+
+const PdfPages = ({ doc, onError, onDownload }: PdfPagesProps) => {
   const rootRef = useRef<HTMLDivElement>(null);
   const columnRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [fallbackRatio, setFallbackRatio] = useState<number | null>(null);
+  // The pages whose last draw failed. Once that is every page, nothing of the document can be
+  // shown and FilePane's panel says so; a page that draws later leaves the set.
+  const failedRef = useRef(new Set<number>());
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const onDrawn = useCallback(
+    (pageNumber: number, drawn: boolean) => {
+      const failed = failedRef.current;
+      if (drawn) {
+        failed.delete(pageNumber);
+        return;
+      }
+      const before = failed.size;
+      failed.add(pageNumber);
+      if (failed.size !== before && failed.size === doc.numPages) onErrorRef.current('failed');
+    },
+    [doc],
+  );
 
   // The column's content box is exactly the width a page is fitted to. A hidden pane measures 0
   // and draws nothing; it draws again when it is shown.
@@ -181,6 +268,8 @@ const PdfPages = ({ doc }: { doc: PDFDocumentProxy }) => {
               rootRef={rootRef}
               width={width}
               fallbackRatio={fallbackRatio}
+              onDrawn={onDrawn}
+              onDownload={onDownload}
             />
           ))}
         </div>
@@ -194,9 +283,19 @@ export interface PdfViewProps {
   path: string;
   /** The document cannot be shown; FilePane puts its "cannot show this file" panel up. */
   onError: (failure: PdfFailure) => void;
+  /** Save the file as it is (FilePane's literal Download), offered beside a page that cannot be drawn. */
+  onDownload?: (() => void) | undefined;
+  /**
+   * The file's version (see useFileVersion), null when none is known. It is in the url the document is
+   * read from, and a new one loads the document again, as the reload button does.
+   */
+  version?: string | null | undefined;
 }
 
-export const PdfView = ({ path, onError }: PdfViewProps) => {
+export const PdfView = ({ path, onError, onDownload, version = null }: PdfViewProps) => {
+  // Two PDF tabs can ask for a password at once (two panes, or one behind the shown tab): a fixed
+  // id would label one field with the other's prompt.
+  const passwordId = useId();
   const [doc, setDoc] = useState<PDFDocumentProxy | null>(null);
   const [prompt, setPrompt] = useState<PasswordPrompt | null>(null);
   const [password, setPassword] = useState('');
@@ -210,7 +309,10 @@ export const PdfView = ({ path, onError }: PdfViewProps) => {
     setPrompt(null);
     pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
     const task = pdfjs.getDocument({
-      url: new URL(`/file-raw?path=${encodeURIComponent(path)}`, window.location.origin).href,
+      url: new URL(
+        versionedUrl(`/file-raw?path=${encodeURIComponent(path)}`, version),
+        window.location.origin,
+      ).href,
       cMapUrl: assetUrl('cmaps'),
       cMapPacked: true,
       standardFontDataUrl: assetUrl('standard_fonts'),
@@ -251,7 +353,7 @@ export const PdfView = ({ path, onError }: PdfViewProps) => {
       cancelled = true;
       void task.destroy();
     };
-  }, [path, reload]);
+  }, [path, reload, version]);
 
   return (
     <div className="pdf-view" data-testid="pdf-view">
@@ -277,13 +379,14 @@ export const PdfView = ({ path, onError }: PdfViewProps) => {
             if (password) prompt.submit(password);
           }}
         >
-          <label className="pdf-password-label" htmlFor="pdf-password-input">
+          <label className="pdf-password-label" htmlFor={passwordId}>
             {prompt.wrong ? 'Incorrect password' : 'This PDF is password protected'}
           </label>
+          {/* No autofocus: the PDF may have been opened from the Explorer or the CLI, and those
+              opens leave the keyboard where it was (CLAUDE.md, "A chosen tab takes the keyboard"). */}
           <Input
-            id="pdf-password-input"
+            id={passwordId}
             type="password"
-            autoFocus
             autoComplete="off"
             invalid={prompt.wrong}
             value={password}
@@ -300,7 +403,9 @@ export const PdfView = ({ path, onError }: PdfViewProps) => {
           </div>
         </form>
       )}
-      {doc && <PdfPages key={`${path}#${reload}`} doc={doc} />}
+      {doc && (
+        <PdfPages key={`${path}#${reload}`} doc={doc} onError={onError} onDownload={onDownload} />
+      )}
     </div>
   );
 };

@@ -48,6 +48,8 @@ interface PaneHostProps {
   onMenu?: (() => void) | undefined;
   /** The server has `/file-raw` and `/file-download` (`ready.fileViewers`). */
   fileViewers?: boolean | undefined;
+  /** The server answers ETags (`ready.fileEtags`): open files follow the disk. */
+  fileEtags?: boolean | undefined;
   /** A short message for the user (a file tab's Download failing). */
   onToast?: ((message: string) => void) | undefined;
   /** Open a file picked in a file or markdown tab's path menus, as an Explorer click does. */
@@ -76,6 +78,7 @@ export const PaneHost = memo(function PaneHost({
   onFocus,
   onMenu,
   fileViewers,
+  fileEtags,
   onToast,
   onOpenFile,
 }: PaneHostProps) {
@@ -123,11 +126,20 @@ export const PaneHost = memo(function PaneHost({
                 <FileTabPane
                   tabId={tab.id}
                   path={tab.url}
-                  onChangePath={(path) => onChangeUrl(tab.id, path)}
+                  // A file tab is an editor, so a link followed in its Read view is an open like
+                  // an Explorer click, from this tab's pane: an existing tab for the target is
+                  // shown, one another window holds is refused, else the open rules place it.
+                  // Retargeting this tab put a second editor over a file another tab held.
+                  onChangePath={(path) => {
+                    if (!onOpenFile) return onChangeUrl(tab.id, path);
+                    onFocus(tab.id);
+                    onOpenFile(path);
+                  }}
                   onDirtyChange={(dirty) => onDirtyChange(tab.id, dirty)}
                   onSaved={() => onPinTab?.(tab.id)}
                   focused={focused}
                   fileViewers={fileViewers}
+                  fileEtags={fileEtags}
                   shown={shown}
                   onToast={onToast}
                   onOpenFile={onOpenFile}
@@ -148,6 +160,8 @@ export const PaneHost = memo(function PaneHost({
                 onMenu={onMenu}
                 onOpenFile={onOpenFile}
                 onFocusPane={() => onFocus(tab.id)}
+                visible={shown}
+                fileEtags={fileEtags}
               />
             )}
             {/* A review is told whether it is shown and whether its slot has focus, and

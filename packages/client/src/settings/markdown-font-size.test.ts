@@ -6,7 +6,13 @@
 
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FONT_SIZE_MAX, FONT_SIZE_MIN, loadSettings, notifySettingsChange, saveSettings } from './settings';
+import {
+  FONT_SIZE_MAX,
+  FONT_SIZE_MIN,
+  loadSettings,
+  notifySettingsChange,
+  saveSettings,
+} from './settings';
 import {
   MARKDOWN_FONT_SIZE_KEY,
   onMarkdownFontSizeChange,
@@ -16,17 +22,41 @@ import {
   writeMarkdownFontSize,
 } from './markdown-font-size';
 
-beforeEach(() => localStorage.clear());
+beforeEach(() => {
+  localStorage.clear();
+  // A size storage refused is held in memory for the session; a write that lands drops it.
+  writeMarkdownFontSize(null);
+});
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
+
+/**
+ * Storage that refuses the named operations. happy-dom's `localStorage` resolves a method once and
+ * keeps it, so a spy on `Storage.prototype` misses every method a test already called: the refusal is
+ * a stand-in object instead, read by the module through the global at call time.
+ */
+const refuse = (...ops: ('getItem' | 'setItem' | 'removeItem')[]): void => {
+  const real = localStorage;
+  const fail = (): never => {
+    throw new Error('denied');
+  };
+  vi.stubGlobal('localStorage', {
+    getItem: ops.includes('getItem') ? fail : (k: string) => real.getItem(k),
+    setItem: ops.includes('setItem') ? fail : (k: string, v: string) => real.setItem(k, v),
+    removeItem: ops.includes('removeItem') ? fail : (k: string) => real.removeItem(k),
+  });
+};
 
 /** What another window's write looks like here: the key changes, then `storage` fires. */
 const otherWindowWrites = (value: string | null): void => {
   if (value === null) localStorage.removeItem(MARKDOWN_FONT_SIZE_KEY);
   else localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, value);
-  window.dispatchEvent(new StorageEvent('storage', { key: MARKDOWN_FONT_SIZE_KEY, newValue: value }));
+  window.dispatchEvent(
+    new StorageEvent('storage', { key: MARKDOWN_FONT_SIZE_KEY, newValue: value }),
+  );
 };
 
 describe('the stored size', () => {
@@ -62,21 +92,47 @@ describe('the stored size', () => {
   });
 
   it('reads as unset when storage throws', () => {
-    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
-      throw new Error('denied');
-    });
+    refuse('getItem');
     expect(readMarkdownFontSize()).toBeNull();
   });
 
   it('survives a write that storage refuses, and still tells the listeners', () => {
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-      throw new Error('quota');
-    });
+    refuse('setItem');
     const listener = vi.fn();
     const off = onMarkdownFontSizeChange(listener);
     expect(() => writeMarkdownFontSize(18)).not.toThrow();
     expect(listener).toHaveBeenCalledTimes(1);
     off();
+  });
+
+  // Storage can refuse a write (quota, a denied private mode). The step the user just pressed still
+  // has to change the viewer: the size is held in memory until a reload, as the comment promised.
+  it('keeps a size storage refused for this session, and the viewer draws it', () => {
+    localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, '20');
+    refuse('setItem');
+    const { result } = renderHook(() => useMarkdownFontPx());
+    expect(result.current).toBe(20);
+    act(() => writeMarkdownFontSize(18));
+    expect(readMarkdownFontSize()).toBe(18);
+    expect(result.current).toBe(18);
+    vi.unstubAllGlobals();
+    // A write that lands takes over from the one held in memory.
+    act(() => writeMarkdownFontSize(22));
+    expect(localStorage.getItem(MARKDOWN_FONT_SIZE_KEY)).toBe('22');
+    expect(result.current).toBe(22);
+  });
+
+  it('keeps a clear storage refused, so the viewer follows the terminal again', () => {
+    localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, '20');
+    refuse('removeItem');
+    writeMarkdownFontSize(null);
+    expect(readMarkdownFontSize()).toBeNull();
+  });
+
+  it('keeps a refused size when reading storage throws too', () => {
+    refuse('setItem', 'getItem');
+    writeMarkdownFontSize(15);
+    expect(readMarkdownFontSize()).toBe(15);
   });
 });
 

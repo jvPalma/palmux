@@ -2,18 +2,27 @@
 // menu walks into other folders, and what it refuses to show. The listing call is stubbed by
 // folder, so a test names what the SERVER would answer for each `dir` it is asked about.
 
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Breadcrumbs, MAX_MENU_ENTRIES, crumbsOf } from './Breadcrumbs';
+import { Breadcrumbs, crumbsOf } from './Breadcrumbs';
 import { __setIconIndex } from './file-icons';
 import type { FileEntry } from './files-api';
 
 const dirE = (name: string): FileEntry => ({ name, dir: true, size: 0, mtime: 1, symlink: false });
-const fileE = (name: string): FileEntry => ({ name, dir: false, size: 1, mtime: 1, symlink: false });
+const fileE = (name: string): FileEntry => ({
+  name,
+  dir: false,
+  size: 1,
+  mtime: 1,
+  symlink: false,
+});
 
 /** What the server answers for a dir: entries, a different reported path, or a failure. */
-type Answer = FileEntry[] | { reported: string; entries: FileEntry[] } | { status: number; error?: string };
+type Answer =
+  | FileEntry[]
+  | { reported: string; entries: FileEntry[] }
+  | { status: number; error?: string };
 
 let fetchMock: ReturnType<typeof vi.fn>;
 let answers: Record<string, Answer>;
@@ -27,9 +36,14 @@ const respond = (url: string) => {
   if (!url.startsWith('/files/list')) return { ok: false, status: 404, json: async () => ({}) };
   const dir = decodeURIComponent(url.split('dir=')[1] ?? '');
   const answer = answers[dir];
-  if (answer === undefined) return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+  if (answer === undefined)
+    return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
   if ('status' in answer) {
-    return { ok: false, status: answer.status, json: async () => (answer.error ? { error: answer.error } : {}) };
+    return {
+      ok: false,
+      status: answer.status,
+      json: async () => (answer.error ? { error: answer.error } : {}),
+    };
   }
   const [path, entries] = Array.isArray(answer) ? [dir, answer] : [answer.reported, answer.entries];
   const parent = path === '/' ? null : path.slice(0, path.lastIndexOf('/')) || '/';
@@ -48,7 +62,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const labels = (): string[] => screen.getAllByRole('menuitem').map((item) => item.textContent ?? '');
+const labels = (): string[] =>
+  screen.getAllByRole('menuitem').map((item) => item.textContent ?? '');
 const crumb = (i: number) => screen.getByTestId(`bc-crumb-${i}`);
 const open = async (i: number) => {
   await userEvent.click(crumb(i));
@@ -65,16 +80,30 @@ describe('crumbsOf', () => {
     ]);
   });
 
-  it('builds the crumbs from the canonical path', () => {
+  it('builds the crumbs with doubled slashes and dot segments collapsed', () => {
     expect(crumbsOf('/work/./notes.md').map((c) => [c.label, c.dir])).toEqual([
       ['work', '/work'],
       ['notes.md', '/work'],
     ]);
-    expect(crumbsOf('//work//a/../notes.md').map((c) => c.label)).toEqual(['work', 'notes.md']);
+    expect(crumbsOf('//work//notes.md').map((c) => c.label)).toEqual(['work', 'notes.md']);
+  });
+
+  // `link/..` is `/srv/project` when `link` points at `/srv/project/sub`, and the editor opens the
+  // path as given. Collapsed, the bar named `/work/notes.md`, another file, and `/files/list` (which
+  // resolves `..` by name) would list a folder the file is not in.
+  it('has no crumbs for a path with a .. segment, so the bar draws it as it is', () => {
+    expect(crumbsOf('/work/link/../notes.md')).toEqual([]);
+    render(<Breadcrumbs path="/work/link/../notes.md" onOpenFile={vi.fn()} />);
+    expect(screen.getByTestId('breadcrumbs').textContent).toBe('/work/link/../notes.md');
+    expect(screen.queryByTestId('bc-crumb-0')).toBeNull();
   });
 
   it('keeps a trailing space, which names a different folder', () => {
-    expect(crumbsOf('/work/report /x.md').map((c) => c.dir)).toEqual(['/work', '/work/report ', '/work/report ']);
+    expect(crumbsOf('/work/report /x.md').map((c) => c.dir)).toEqual([
+      '/work',
+      '/work/report ',
+      '/work/report ',
+    ]);
   });
 
   it('puts a file in the root under a crumb that lists the root', () => {
@@ -91,7 +120,11 @@ describe('the bar', () => {
     render(<Breadcrumbs path="/p/q/CLAUDE.md" onOpenFile={vi.fn()} />);
     const bar = screen.getByTestId('breadcrumbs');
     expect(bar).toHaveAttribute('title', '/p/q/CLAUDE.md');
-    expect(within(bar).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['p', 'q', 'CLAUDE.md']);
+    expect(
+      within(bar)
+        .getAllByRole('listitem')
+        .map((li) => li.textContent),
+    ).toEqual(['p', 'q', 'CLAUDE.md']);
     expect(crumb(2).querySelector('b')?.textContent).toBe('CLAUDE.md');
     expect(crumb(2)).toHaveAttribute('aria-current', 'page');
     expect(crumb(0).querySelector('b')).toBeNull();
@@ -117,8 +150,12 @@ describe('the bar', () => {
 
   it('shows the end of a long path, and again when a hidden bar first gets a width', () => {
     let scrollWidth = 0;
-    const width = vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockImplementation(() => scrollWidth);
-    const client = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => 0);
+    const width = vi
+      .spyOn(HTMLElement.prototype, 'scrollWidth', 'get')
+      .mockImplementation(() => scrollWidth);
+    const client = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockImplementation(() => 0);
     const observers: Array<() => void> = [];
     vi.stubGlobal(
       'ResizeObserver',
@@ -328,7 +365,9 @@ describe('a crumb menu', () => {
     render(<Breadcrumbs path="/home/user/a.md" onOpenFile={vi.fn()} />);
     await open(1);
     // Testing Library trims attribute values before it matches, so the trailing space is asked for by selector.
-    await waitFor(() => expect(document.querySelector('[data-testid="bc-menu-d:docs "]')).not.toBeNull());
+    await waitFor(() =>
+      expect(document.querySelector('[data-testid="bc-menu-d:docs "]')).not.toBeNull(),
+    );
     await userEvent.click(document.querySelector('[data-testid="bc-menu-d:docs "]') as HTMLElement);
     expect(await screen.findByTestId('bc-menu-status')).toHaveTextContent('different path');
     expect(screen.queryByTestId('bc-menu-f:c.md')).toBeNull();
@@ -337,10 +376,11 @@ describe('a crumb menu', () => {
   it('asks for the canonical folder when the path has a dot segment', async () => {
     answers['/work'] = [fileE('notes.md')];
     render(<Breadcrumbs path="/work/./notes.md" onOpenFile={vi.fn()} />);
-    expect(within(screen.getByTestId('breadcrumbs')).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
-      'work',
-      'notes.md',
-    ]);
+    expect(
+      within(screen.getByTestId('breadcrumbs'))
+        .getAllByRole('listitem')
+        .map((li) => li.textContent),
+    ).toEqual(['work', 'notes.md']);
     await open(1);
     expect(asked()).toEqual(['/work']);
     expect(await screen.findByTestId('bc-menu-f:notes.md')).toBeInTheDocument();
@@ -374,13 +414,42 @@ describe('a crumb menu', () => {
     expect(labels()).toEqual(['user', 'deep', 'c.md']);
   });
 
-  it('draws a very long folder as its first entries and one row for the rest', async () => {
-    answers['/home/user'] = Array.from({ length: MAX_MENU_ENTRIES + 5 }, (_, i) => fileE(`f${i}.txt`));
-    render(<Breadcrumbs path="/home/user/a.md" onOpenFile={vi.fn()} />);
+  // The menu is the way to a sibling file, so no entry may be out of reach: a 1000-entry cap left
+  // the rest behind a row nothing could open. The Explorer lists a folder whole, and so does this.
+  it('lists every entry of a very long folder, and the keyboard reaches the last one', async () => {
+    answers['/home/user'] = Array.from({ length: 1005 }, (_, i) => fileE(`f${i}.txt`));
+    const onOpenFile = vi.fn();
+    render(<Breadcrumbs path="/home/user/a.md" onOpenFile={onOpenFile} />);
     await open(1);
-    expect(await screen.findByTestId('bc-menu-status')).toHaveTextContent('5 more not shown');
-    // Up, the first MAX entries, the status row.
-    expect(screen.getAllByRole('menuitem')).toHaveLength(MAX_MENU_ENTRIES + 2);
+    await waitFor(() => expect(screen.getAllByRole('menuitem')).toHaveLength(1006)); // up + 1005
+    expect(screen.queryByTestId('bc-menu-status')).toBeNull();
+    await userEvent.keyboard('{End}');
+    expect(document.activeElement?.textContent).toContain('f1004.txt');
+    await userEvent.keyboard('{Enter}');
+    expect(onOpenFile).toHaveBeenCalledWith('/home/user/f1004.txt');
+  });
+
+  // Panes stay mounted and the menu is portalled to the body, outside the pane: a tab switch left the
+  // old tab's menu on screen, holding the keyboard, over the tab now shown.
+  it('closes its menu when its pane is hidden, and a listing still in flight does not bring it back', async () => {
+    let answer: () => void = () => {};
+    fetchMock.mockImplementation(
+      (url: string) =>
+        new Promise((resolve) => {
+          answer = () => resolve(respond(url));
+        }),
+    );
+    const { rerender } = render(
+      <Breadcrumbs path="/home/user/a.md" onOpenFile={vi.fn()} visible />,
+    );
+    await userEvent.click(crumb(1));
+    await screen.findByRole('menu');
+    rerender(<Breadcrumbs path="/home/user/a.md" onOpenFile={vi.fn()} visible={false} />);
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    answer();
+    rerender(<Breadcrumbs path="/home/user/a.md" onOpenFile={vi.fn()} visible />);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByRole('menu')).toBeNull();
   });
 
   it('closes its menu when the file changes under it', async () => {
@@ -388,6 +457,68 @@ describe('a crumb menu', () => {
     await open(1);
     rerender(<Breadcrumbs path="/home/user/docs/c.md" onOpenFile={vi.fn()} />);
     await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+  });
+});
+
+// The bar is a sideways scroller, and on a phone it starts scrolled to the file: a swipe on a long
+// filename is how its ancestors come into view. The Radix trigger opens on pointerdown (and cancels
+// it), so the swipe opened the menu, whose modal layer then stopped the bar from panning.
+describe('a crumb on a touch screen', () => {
+  const touch = (clientX: number) => ({
+    pointerId: 5,
+    pointerType: 'touch',
+    button: 0,
+    clientX,
+    clientY: 10,
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  beforeEach(() => {
+    answers = { '/home/user': [dirE('docs'), fileE('a.md')] };
+  });
+
+  it('opens nothing on a drag that starts on it, and leaves the pan to the browser', async () => {
+    const onOpen = vi.fn();
+    render(<Breadcrumbs path="/home/user/a.md" onOpenFile={vi.fn()} onOpen={onOpen} />);
+    // Not cancelled: a cancelled touch pointerdown is a pan the browser never starts.
+    expect(fireEvent.pointerDown(crumb(2), touch(100))).toBe(true);
+    expect(screen.queryByRole('menu')).toBeNull();
+    fireEvent.pointerMove(crumb(2), touch(40));
+    fireEvent.pointerUp(crumb(2), touch(40));
+    await settle();
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(asked()).toEqual([]);
+  });
+
+  it('opens nothing on a press the browser takes for a pan', async () => {
+    render(<Breadcrumbs path="/home/user/a.md" onOpenFile={vi.fn()} />);
+    fireEvent.pointerDown(crumb(1), touch(100));
+    fireEvent.pointerCancel(crumb(1), touch(100));
+    fireEvent.pointerUp(crumb(1), touch(100));
+    await settle();
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('opens its menu on a completed tap, and the menu walks as it does for a mouse', async () => {
+    const onOpen = vi.fn();
+    const onOpenFile = vi.fn();
+    render(<Breadcrumbs path="/home/user/a.md" onOpenFile={onOpenFile} onOpen={onOpen} />);
+    fireEvent.pointerDown(crumb(1), touch(100));
+    // Not yet: a press is a tap only once it ends where it began.
+    expect(screen.queryByRole('menu')).toBeNull();
+    fireEvent.pointerUp(crumb(1), touch(104));
+    await screen.findByRole('menu');
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(asked()).toEqual(['/home/user']);
+    await userEvent.click(await screen.findByTestId('bc-menu-f:a.md'));
+    expect(onOpenFile).toHaveBeenCalledWith('/home/user/a.md');
+  });
+
+  it('still opens on press for a mouse', async () => {
+    render(<Breadcrumbs path="/home/user/a.md" onOpenFile={vi.fn()} />);
+    fireEvent.pointerDown(crumb(1), { pointerId: 1, pointerType: 'mouse', button: 0 });
+    await screen.findByRole('menu');
   });
 });
 
@@ -413,9 +544,13 @@ describe('entry icons', () => {
     render(<Breadcrumbs path="/home/a.md" onOpenFile={vi.fn()} />);
     await open(0);
     const file = await screen.findByTestId('bc-menu-f:a.md');
-    await waitFor(() => expect(file.querySelector('img.bc-glyph')?.getAttribute('src')).toBe('/file-icons/markdown.svg'));
-    expect(screen.getByTestId('bc-menu-d:user').querySelector('img.bc-glyph')?.getAttribute('src')).toBe(
-      '/file-icons/folder.svg',
+    await waitFor(() =>
+      expect(file.querySelector('img.bc-glyph')?.getAttribute('src')).toBe(
+        '/file-icons/markdown.svg',
+      ),
     );
+    expect(
+      screen.getByTestId('bc-menu-d:user').querySelector('img.bc-glyph')?.getAttribute('src'),
+    ).toBe('/file-icons/folder.svg');
   });
 });

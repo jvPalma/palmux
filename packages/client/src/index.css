@@ -132,6 +132,10 @@
   --tab-c-crimson-red-ink: #10101a;
   --tab-c-black: #45475a;
   --tab-c-black-ink: #f2f2f8;
+
+  /* The markdown viewer's inline code colour, derived per theme for 4.5:1 on its chip by
+     applyThemeTokens (`inlineCodeColor`); default = Catppuccin Mocha's. */
+  --md-code-fg: #e4a9c6;
 }
 
 /* Touch target height. Keyed on an attribute App sets from the same resolved
@@ -561,8 +565,8 @@ body {
   margin: 0 0 1.1em;
   padding-left: 1.6em;
 }
-/* The bundle's reset takes the markers off every list, so a prose list has to ask for them
-   (a task item turns its own off below). */
+/* Tailwind's preflight (`@tailwind base`) takes the markers off every list, so a prose list has
+   to ask for them; a task item turns its own off below. */
 .md-body ul {
   list-style: disc;
 }
@@ -579,13 +583,13 @@ body {
 .md-body li > ol {
   margin: 0.3em 0;
 }
-/* Inline code: a raised chip with an ANSI slot colour, so it reads as code against the
-   prose. The slot is mixed toward the text colour because the raw slot is too faint on
-   a light theme's surface (measured over the twelve built-in themes: the raw red is as low
-   as 2.0:1, the mix 2.8:1). No border: the chip is the surface colour itself. */
+/* Inline code: a raised chip in the theme's red, so it reads as code against the prose. The
+   colour is derived per theme in JS (`inlineCodeColor`) for 4.5:1 on the chip: a CSS mix of the
+   slot and the text reached only 2.8:1 on some built-in themes, and no token pair passes on all of
+   them. No border: the chip is the surface colour itself. */
 .md-body code {
   background: var(--t-surface);
-  color: color-mix(in srgb, var(--tab-c-ansi1) 60%, var(--t-text));
+  color: var(--md-code-fg);
   border-radius: 5px;
   padding: 0.12em 0.4em;
   font-family: var(--font-mono, ui-monospace, monospace);

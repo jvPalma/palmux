@@ -331,6 +331,10 @@ const paneHost = vi.hoisted(() => ({
   renders: [] as Array<Array<{ id: string; kind: string }>>,
   /** The latest rects: the tabs the host shows, not merely keeps mounted. */
   rects: {} as Record<string, unknown>,
+  /** The open a file or markdown pane is handed (an Explorer-style preview open). */
+  onOpenFile: undefined as undefined | ((path: string) => void),
+  /** Whether the host was told the server follows files by version (`ready.fileEtags`). */
+  fileEtags: undefined as undefined | boolean,
 }));
 vi.mock('./panes/PaneHost', async () => {
   const { useReviewHost } = await import('./review/review-host');
@@ -340,11 +344,15 @@ vi.mock('./panes/PaneHost', async () => {
       rects: Record<string, unknown>;
       onDirtyChange: (id: string, dirty: boolean) => void;
       onMenu?: () => void;
+      onOpenFile?: (path: string) => void;
+      fileEtags?: boolean;
     }) => {
+      paneHost.fileEtags = p.fileEtags;
       paneHost.renders.push(p.tabs);
       paneHost.rects = p.rects;
       paneHost.onDirtyChange = p.onDirtyChange;
       paneHost.onMenu = p.onMenu;
+      paneHost.onOpenFile = p.onOpenFile;
       paneHost.review = useReviewHost();
       return <div data-testid="pane-host" />;
     },
@@ -7124,6 +7132,25 @@ describe('Source Control in the dock', () => {
     });
   });
 
+  describe('the server follows files by version', () => {
+    it('turns file watching on only once ready announces fileEtags', async () => {
+      boot([{ id: '0', kind: 'terminal' }]);
+      await send({ type: 'ready', maxUploadBytes: 1024, webApps: [], version: '' });
+      expect(paneHost.fileEtags).not.toBe(true);
+      await send({
+        type: 'ready',
+        maxUploadBytes: 1024,
+        webApps: [],
+        version: '',
+        fileEtags: true,
+      });
+      expect(paneHost.fileEtags).toBe(true);
+      // A reconnect to a server that predates it turns it off again.
+      await send({ type: 'ready', maxUploadBytes: 1024, webApps: [], version: '' });
+      expect(paneHost.fileEtags).toBe(false);
+    });
+  });
+
   describe('single-file reviews (preview tabs)', () => {
     const WID = 'wq3k9x2m1ab';
     const fileUrl = (path: string, group: 'changes' | 'staged' = 'changes') =>
@@ -9007,6 +9034,80 @@ describe('detached windows', () => {
       act(() => void paneHost.review!.openFile('/home/u/notes.md'));
       expect(shownIn('p0')).toBe('5');
       expect(server().created).toEqual([]);
+    });
+
+    // A file is one tab whatever spelling of its path a tab was stored under: the breadcrumb, the
+    // Explorer and the server all name it by its canonical path, and two tabs over one file are two
+    // editors whose last save silently wins.
+    const dotted = (window?: string) =>
+      term('5', window, { kind: 'editor', url: '/home/u/./notes.md' });
+
+    it('finds a tab stored under another spelling of the same path', () => {
+      bootMain([term('0'), dotted()]);
+      act(() => void paneHost.review!.openFile('/home/u/notes.md'));
+      expect(shownIn('p0')).toBe('5');
+      expect(server().created).toEqual([]);
+    });
+
+    it('says another window holds the file when its tab is stored under another spelling', () => {
+      bootMain([term('0'), dotted(OTHER)]);
+      act(() => void paneHost.review!.openFile('/home/u//notes.md'));
+      expect(screen.getByText('notes.md is open in another window')).toBeTruthy();
+      expect(server().created).toEqual([]);
+      expect(server().moves).toEqual([]);
+    });
+
+    // Older state can hold the same file twice under two spellings, one tab here and one in another
+    // window. This window's own tab wins whatever the registry order: the remote one listed first used
+    // to answer "open in another window" over the tab already in this strip.
+    it('shows this window’s tab when another window holds the same file under another spelling, listed first', () => {
+      bootMain([
+        term('0'),
+        dotted(OTHER),
+        term('6', undefined, { kind: 'editor', url: '/home/u/notes.md' }),
+      ]);
+      act(() => void paneHost.review!.openFile('/home/u/notes.md'));
+      expect(shownIn('p0')).toBe('6');
+      expect(screen.queryByText('notes.md is open in another window')).toBeNull();
+      expect(server().created).toEqual([]);
+      expect(server().moves).toEqual([]);
+    });
+
+    it('asks once for a file opened twice under two spellings before the answer', () => {
+      bootMain([term('0')]);
+      act(() => void paneHost.review!.openFile('/home/u/./new.md'));
+      act(() => void paneHost.review!.openFile('/home/u/new.md'));
+      expect(server().created).toHaveLength(1);
+    });
+
+    // A `..` after a symlink is not the folder above it: with `link` pointing at `/srv/p/sub`,
+    // `/home/u/link/../notes.md` is `/srv/p/notes.md`, and the server opens it as given. Taken for
+    // `/home/u/notes.md`, its editor would autosave into the other file.
+    // What PaneHost hands a link followed in a file tab's Read view (PaneHost.file-link.test.tsx): with
+    // A.md and B.md both open, the link from A shows B's own tab and changes neither.
+    it("shows a linked file's own tab when the link is followed from another file's Read view", () => {
+      bootMain([
+        term('0'),
+        term('5', undefined, { kind: 'editor', url: '/home/u/A.md' }),
+        term('6', undefined, { kind: 'editor', url: '/home/u/B.md' }),
+      ]);
+      act(() => void paneHost.review!.openFile('/home/u/A.md'));
+      expect(shownIn('p0')).toBe('5');
+      act(() => paneHost.onOpenFile!('/home/u/B.md'));
+      expect(shownIn('p0')).toBe('6');
+      expect(server().created).toEqual([]);
+      expect(server().updates).toEqual([]);
+      expect(server().replaced).toEqual([]);
+    });
+
+    it('keeps a path with .. and the path it would collapse to as two tabs', () => {
+      bootMain([
+        term('0'),
+        term('5', undefined, { kind: 'editor', url: '/home/u/link/../notes.md' }),
+      ]);
+      act(() => void paneHost.review!.openFile('/home/u/notes.md'));
+      expect(server().created).toEqual([{ kind: 'editor', url: '/home/u/notes.md' }]);
+      expect(shownIn('p0')).not.toBe('5');
     });
   });
 

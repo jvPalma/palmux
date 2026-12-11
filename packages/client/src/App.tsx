@@ -9,6 +9,7 @@ import type {
 } from '@palmux/shared';
 import {
   DEFAULT_MAX_UPLOAD_BYTES,
+  fileIdentity,
   forgivingOrder,
   normalizeOrder,
   fileReviewUrl,
@@ -165,8 +166,20 @@ const PENDING_REVIEW_MS = 5000;
 
 /** What an open did: `held` when another window holds the file, `failed` when nothing was sent. */
 type OpenResult = 'opened' | 'held' | 'failed';
+/**
+ * What a tab of `kind` is open on. An editor file is named by its `fileIdentity`, so
+ * `/work/./notes.md` and `/work/notes.md` are one file and one tab: two tabs over one file would be
+ * two editors, and the last save would silently win. A `..` segment is kept, because after a symlink
+ * it names another folder, and merging two files would show one's editor for the other. A review url,
+ * or a path that is not absolute, is its own name. Only for comparing: what is sent and stored stays
+ * as it was given.
+ */
+const targetOf = (kind: string, url: string): string =>
+  (kind === 'editor' && fileIdentity(url)) || url;
+const sameTarget = (kind: string, a: string | undefined, b: string): boolean =>
+  a !== undefined && targetOf(kind, a) === targetOf(kind, b);
 /** The key of `pendingCreatesRef`: one create per kind and target. */
-const createKey = (kind: string, url: string): string => `${kind}\0${url}`;
+const createKey = (kind: string, url: string): string => `${kind}\0${targetOf(kind, url)}`;
 
 /** How long a single-file review's move to another file waits for a broadcast to show it. */
 const SHOW_FILE_MS = 2000;
@@ -451,6 +464,8 @@ export function App() {
   const [capScmBatch, setCapScmBatch] = useState(false);
   // Whether the server has /file-raw and the literal /file-download (the PDF, audio and video viewers).
   const [capFileViewers, setCapFileViewers] = useState(false);
+  // Whether the server answers file ETags: open files follow the disk, and saves are held to the version read.
+  const [capFileEtags, setCapFileEtags] = useState(false);
   // The server's last `ready` said it has no detached windows. A ref beside the state: the first
   // `sessions` handler reads it in the same tick, before any render could show the state.
   const detachedUnsupportedRef = useRef(false);
@@ -1153,10 +1168,10 @@ export function App() {
       const tab = tabsRef.current.find((t) => t.id === id);
       if (!tab) return 'unlisted';
       for (const [leafId, entry] of pendingPreviewRef.current) {
-        if (tab.kind !== entry.sentKind || tab.url !== entry.sentUrl) continue;
+        if (tab.kind !== entry.sentKind || !sameTarget(tab.kind, tab.url, entry.sentUrl)) continue;
         dropPendingPreview(leafId);
         const { latestKind, latestUrl } = entry;
-        if (latestKind !== entry.sentKind || latestUrl !== entry.sentUrl) {
+        if (latestKind !== entry.sentKind || !sameTarget(latestKind, latestUrl, entry.sentUrl)) {
           if (wsControlRef.current?.sendReplaceTab(id, latestKind, latestUrl)) {
             recordPendingPreview(leafId, {
               sentKind: latestKind,
@@ -2094,6 +2109,7 @@ export function App() {
         setCapDetached(msg.detachedWindows === true);
         setCapScmBatch(msg.scmBatchWrites === true);
         setCapFileViewers(msg.fileViewers === true);
+        setCapFileEtags(msg.fileEtags === true);
         previewSupportedRef.current = msg.previewTabs === true;
         // A pin sent just before the socket went down may never have arrived.
         if (previewSupportedRef.current) {
@@ -2822,8 +2838,11 @@ export function App() {
           if (key !== own) create.silent = true;
       }
 
-      // 1. The target has a tab already.
-      const existing = tabsRef.current.find((t) => t.kind === kind && t.url === url);
+      // 1. The target has a tab already. One this window shows comes first: older state can hold the
+      // same file under two spellings, here and in another window, and the remote one listed first
+      // would answer "open in another window" over the tab already in this strip.
+      const isTarget = (t: TabMeta): boolean => t.kind === kind && sameTarget(kind, t.url, url);
+      const existing = visibleTabsRef.current.find(isTarget) ?? tabsRef.current.find(isTarget);
       if (existing) {
         if (visibleTabsRef.current.some((t) => t.id === existing.id)) {
           if (select) selectTab(existing.id);
@@ -2839,12 +2858,15 @@ export function App() {
         // The pane's pending answer lands only its own tab now, pinned if that tab was asked to be,
         // and not shown when this open selected another.
         if (pending) {
-          if (pending.latestKind !== pending.sentKind || pending.latestUrl !== pending.sentUrl) {
+          if (
+            pending.latestKind !== pending.sentKind ||
+            !sameTarget(pending.sentKind, pending.latestUrl, pending.sentUrl)
+          ) {
             pending.pinLatest = false;
           }
           pending.latestKind = pending.sentKind;
           pending.latestUrl = pending.sentUrl;
-          if (select && (kind !== pending.sentKind || url !== pending.sentUrl))
+          if (select && (kind !== pending.sentKind || !sameTarget(kind, url, pending.sentUrl)))
             pending.silent = true;
         }
         if (pin && existing.preview) pinTab(existing.id);
@@ -2853,7 +2875,7 @@ export function App() {
 
       // An open in a pane whose last one is unanswered waits for that answer.
       if (pending) {
-        if (kind === pending.latestKind && url === pending.latestUrl) {
+        if (kind === pending.latestKind && sameTarget(kind, url, pending.latestUrl)) {
           if (pin) pending.pinLatest = true;
           // Asked for again, so a later open's silence no longer applies.
           if (select) delete pending.silent;
@@ -2883,7 +2905,8 @@ export function App() {
       // its place.
       if (select) {
         for (const other of pendingPreviewRef.current.values()) {
-          if (other.latestKind !== kind || other.latestUrl !== url) other.silent = true;
+          if (other.latestKind !== kind || !sameTarget(kind, other.latestUrl, url))
+            other.silent = true;
         }
       }
 
@@ -3709,6 +3732,7 @@ export function App() {
               onPaneFocus={focusPaneOf}
               paneMenu={mobileActive ? openDrawer : undefined}
               fileViewers={capFileViewers}
+              fileEtags={capFileEtags}
               onToast={showToast}
               onOpenFile={openPreviewFile}
             />

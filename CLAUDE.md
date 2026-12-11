@@ -95,13 +95,23 @@ in ", preview". The next preview open in that pane replaces it, so browsing ten 
   `sessionIdRef` P → N inside the `sessions` handler before the controller sees the broadcast. Rejected: kill
   + create + reorder (three broadcasts, and an unconditional kill of a tab pinned meanwhile), create then a
   conditional kill (two), reusing P's id as another kind (it would weaken reconcile's recycled-id guard).
-- **`openPreview` (App)** shows a target that already has a tab, pinned or not; otherwise it replaces the
+- **`openPreview` (App)** shows a target that already has a tab, pinned or not (an editor file is
+  compared by its `fileIdentity`, `shared/file-identity.ts`, in the lookup, the pending entries and
+  `createKey`: `//`, a `.` segment and a trailing slash collapse, so `/work/./a.md` and `/work/a.md` are
+  one tab, and a `..` segment stays, so `/work/link/../a.md` and `/work/a.md` are two: after a symlink
+  `link/..` is another folder, and the server opens the path as given. Not `normalizePin`, the Explorer's,
+  which resolves `..` by name as `/files/list` does. What is sent stays as given; `editor-goto` keys its
+  requests the same way and the server's `wait` compares the same identity, so a `palmux open file:line`
+  or `--wait` that lands on that tab still finds it); otherwise it replaces the
   pane's active tab if that is a preview, else its last preview in strip order, never one dirty in this
   window, and sends `createTab { preview: true }` when there is none. `pendingPreviewRef` (one entry per
   leaf: `sent*`, `latest*`, `pinLatest`) makes two opens before the first answer cost one tab: the answer is
   matched by CONTENT (`tabCreated` names an id, looked up in `tabsRef`), a second open only rewrites
   `latest*`, and a match sends at most one follow-up `replaceTab`. No answer in 5 s toasts "Could not open
-  <name>".
+  <name>". **Known limit, deferred (1.4.0 inspection round 3, TAB-01):** the pending entries are per pane,
+  so two panes of one window that pick the same unopened file within one round trip (or a breadcrumb pick
+  right after a pinned open of that file, before its answer) each send a `createTab`, and the file gets two
+  editors whose last save wins.
 - **What pins** (`App.pinTab`, at most one `updateTab` per tab until a broadcast shows it pinned, re-sent on
   every `ready`, "Not connected — try again" when the send fails): a double-click on the pill (a pinned
   pill's double-click still renames), a POINTER double-click on the source row (`detail === 2`, so two Enter
@@ -1284,8 +1294,8 @@ setting arrived. Once it is set that number is the editor's size outright, and a
 no longer reaches it; clearing it (Settings, an empty field) goes back to following. The live update takes
 the settings the subscription hands it, not a fresh read of `localStorage`, and goes through `updateOptions`,
 so an open editor changes with no reopen. The review reads the same setting but answers `null` differently
-(it keeps its own 12px: see "Source Control"). The markdown viewer is not code and still follows the
-terminal plus one. Measured against a real Monaco at 1440: 15px with the terminal at 14 and nothing set,
+(it keeps its own 12px: see "Source Control"). The markdown viewer is not code and has a size of its own
+(see "The markdown viewer's gaps"), which follows the terminal plus one until a device sets it. Measured against a real Monaco at 1440: 15px with the terminal at 14 and nothing set,
 11px once set to 11 and still 11 with the terminal at 18, and back to 19 when cleared.
 
 **`--font-mono` was read in four places and set in none.** The markdown code blocks
@@ -1363,10 +1373,44 @@ the lazy chunk and the SAME `palmux` theme the editor uses. One source of colour
 both, no new dependency, and a palette change repaints both. A highlighter with its
 own theme would have recreated the editor-theme bug one layer over. The cost is
 bounded: a document with a fenced block pulls the monaco chunk; one without does not.
-**`.md-body` needed `width: 100%`, and `min-width: 0` does nothing here.** Measured
-at 390px: 506.6px before, 506.6px with `min-width: 0`, 390px with `width: 100%`. The
-cause is `margin: 0 auto` — auto margins on the cross axis cancel the flex stretch,
-so the item sizes to its content and a code block drags the pane past the screen.
+**The pane is two boxes, so the scrollbar sits at the pane's edge** (`MarkdownPane.tsx`, `index.css`).
+`.md-scroll` is the scroller: the pane's full width, `overflow-y: auto`, the thin `--ui-scroll-thumb`
+bar and none on a phone (`data-mobile`), as the kit's lists. `.md-body` inside it is the 820px reading
+column, centred by auto margins, and does not scroll. It was one box with the scrollbar on the column,
+290px in from the pane's edge at 1440. **`.md-body` no longer carries `width: 100%`, and its reason is gone
+with the flex item.** It was needed because `margin: 0 auto` on a flex item cancels the cross-axis
+stretch, so a code block dragged the pane past the screen (measured at 390px: 506.6px, still 506.6px
+with `min-width: 0`, 390px with `width: 100%`). The column is a block in the scroller and fills it;
+re-measured at 390 with a wide code block and table: 390px, no sideways scroll, and a code block still
+scrolls in its own box. `markdown-css.test.ts` fails if the scroller becomes a flex container or the
+column gets a `width` back.
+**The size is the device's, in a key of its own, not a `ClientSettings` field** (`settings/markdown-font-size.ts`,
+`localStorage['palmux-markdown-font-size']`). Absent it follows the terminal plus one, as it always did;
+once set it is that number (`clampFontSize`) and a change of the terminal's does not reach it; clearing it
+goes back to following. A write storage refuses (quota, a denied private mode) is held in memory for the
+session and read before storage, so the step still changes the viewer; a write that lands, or another
+window's `storage` event, replaces it. A settings field would have meant the whole blob's machinery (`SYNCED_KEYS`
+exclusion, the sanitiser, App's pub/sub) for one number, and a save from a window holding an older
+copy of the blob would write that copy's size back over a newer one; a key of its own is touched only
+by the stepper and the Settings row. Windows hear each other through the `storage` event (a detached
+window shares the origin's `localStorage`) and one process through a listener set; measured with a main and
+a detached window: a step in one shows in the other, and a synced setting changed in one leaves the size
+alone in both after a reload. The control is `MarkdownFontStepper` (`− value +`), in the markdown tab's
+header and in a `.md` file tab's header while Read is shown, and a "Markdown font size" row sits under Code
+font size in Settings (empty = follow the terminal). `MarkdownPane` takes `embedded` when `FilePane`
+hosts it for Read, so only `FilePane`'s header shows.
+**Colours come from the eight tokens, and a test holds the rule** (`markdown-css.test.ts`: no colour
+literal in any `.md-*` rule): h1 and h2 `--t-accent` (the hairline under them stays), h3 to h6
+`--t-text` (the accent kept for the two top levels so the outline reads, and h5/h6 no longer subtext), a
+link the accent with a hover step toward the text and a 2px underline, inline code a `--t-surface` chip
+in `--md-code-fg`, the theme's red mixed 40% toward the text and then stepped toward black or white until it
+reads at 4.5:1 on the chip (`inlineCodeColor` in `settings/themes.ts`, published by `applyThemeTokens`; the
+mix alone measured 2.8:1 on Solarized Dark and 3.3:1 on Gruvbox Dark, and no token pair passes everywhere: the
+text is 3.3:1 on Solarized Light's surface; `markdown-css.test.ts` measures every built-in theme with its own
+WCAG maths, and the eight themes where the mix already passed keep it), a blockquote with an accent rule and the
+secondary text, a table header on `--t-mantle`, `accent-color` on a task checkbox. **Tailwind's preflight
+(`@tailwind base`) takes the markers off every list**, so `.md-body ul` and `ol` ask for `disc`, `circle`
+and `decimal` themselves; no sheet up to 1.3.0 had a rule that restored them, so a bullet or a number was never drawn (computed `list-style` was `none`; found in a 1.4.0 screenshot).
 
 **The desktop settings-as-JSON modal is gone** (`SettingsEditor` deleted, with its
 `openSettingsJson` keybinding). It edited the CLIENT settings blob while the dock's
@@ -1475,13 +1519,54 @@ after the file, the server gates the url on `isAbsolute` in both `createTab` and
 way a terminal does. Opening a path already open FOCUSES that tab rather than
 making a second one: two tabs over one file would be two editors, and whichever
 saved last would silently win.
+**The path in a file pane's header is a breadcrumb navigator** (`panes/Breadcrumbs.tsx`, `breadcrumbs.css`,
+`panes/files-api.ts`). One crumb per segment of the file's path, the last one bold, on one line that scrolls
+sideways and sits scrolled to the end whenever the path changes or a hidden pane is first shown (a
+`ResizeObserver` sees the 0 to non-zero width; panes stay mounted). Each crumb opens a kit
+`DropdownMenu` of its folder, and the file crumb lists the file's siblings: folders first, in the
+server's order, with the Explorer's file icons. **A folder choice keeps the menu open and lists that folder**
+under a `‹ <parent>` item that goes up (the menu is a walk, not a one-shot pick); a file choice calls
+`onOpenFile(path)`, which App wires to `openFileTab(path, { preview: true })`: the focused pane's preview tab,
+exactly an Explorer click, with no keyboard request (see "A chosen tab takes the keyboard"). `FilePane`
+shows it for every viewer kind and `MarkdownPane` in its document view (the roots browser keeps its own
+crumbs); with a `FilePane` hosting `MarkdownPane` for Read only `FilePane`'s bar shows. It replaced the
+`.fp-path` text, which truncated from the left and named nothing it could open. The crumbs come from the
+file's `fileIdentity` (the one App matches tabs by), and **a path with a `..` segment gets no crumbs** and is
+drawn as text: after a symlink `link/..` is not the folder `link` sits in, so collapsed it named another
+file, and `/files/list` (which resolves `..` by name) would list a folder the file is not in.
+**Opening a menu focuses ITS pane first** (`onOpen` → `PaneHost`'s `onFocus(tab.id)`): the pane focuses on
+`mousedown`, the Radix trigger prevents the default of a mouse `pointerdown` (which can suppress that
+`mousedown`) and a keyboard press makes none, so a pick from the inactive pane's menu would have opened in
+the focused pane's preview. Measured with two panes: a keyboard-only Enter, arrows, Enter from the inactive pane lands the file
+in THAT pane's preview. The listing fetch is `fetchDirListing` in `files-api.ts`, shared with `FileTree`:
+every `dir` goes through `normalizePin` (a path that does not normalise is refused before a request), and the
+menu accepts a listing only when `listing.path` equals the canonical folder it asked for, else an error row
+and no file offered: the same guard as the tree's, because `report ` and `report` are two folders (checked
+against a real server: the `report ` crumb lists `report `'s file). The latest request wins, a menu lists EVERY
+entry of its folder, as the Explorer does (a 1,000-entry cap with a "n more not shown" row left the rest
+unreachable from the menu; a test opens entry 1,005 with End and Enter), and a crumb is a plain label when
+the pane has no `onOpenFile`. `ui/DropdownMenu` gained `keepOpen` on an action item (preventDefault on select, so the menu
+stays) and a controlled `open`/`onOpenChange` (the menu closes on a path change, and when its pane is
+hidden: `visible`, which `FilePane` takes from its `shown` and a markdown tab from `PaneHost`'s, because
+panes stay mounted and the menu is portalled to the body, so it stayed over the tab now shown and kept the
+keyboard; the close also drops a listing still in flight); `.ui-dropdown` now has
+`max-height: var(--radix-dropdown-menu-content-available-height)` and scrolls, which no other dropdown
+reaches (they are short). On a phone it is the same menu at 390px, 177px wide for a four-entry folder.
+**On touch a crumb opens on a completed tap** (`pressMove`'s pointer handlers, touch only): the bar scrolls
+sideways and a phone shows its END, so a swipe that starts on the filename is how the folders come into
+view, and Radix's trigger opened the menu on that pointerdown (and cancelled it), whose modal layer then
+held the bar still. The touch pointerdown is stopped in the capture phase, so React never runs the bubble
+phase where Radix's handler sits and nothing cancels the pan; a bubble-phase window listener misses that
+press too. A mouse and the keyboard keep Radix's own handling.
 
 **Editing an arbitrary file** is `GET`/`PUT /file?path=<abs>` (`server/file-rw.ts`), and it is not a
 jail — the cookie is the boundary, exactly as for `/download` — but a set of refusals that stop a
 MISTAKE being unrecoverable, because a bad write is silent in a way a bad shell command is not: it
 never CREATES a file or a parent directory (you can only save over something the tree showed you),
 refuses anything that is not a regular file (so a typo cannot stream a buffer into `/dev/sda`), and
-writes atomically into the target's OWN directory (a rename across filesystems is EXDEV) after
+writes atomically into the target's OWN directory (a rename across filesystems is EXDEV), through a temp file
+of its own (a random name created `O_EXCL`; one named by the pid and the body's length was shared by two
+equal-length saves in one folder, which an editor's hide flush makes, and one rename carried the other's bytes) after
 resolving symlinks (renaming over a link would replace the link with a regular file and silently
 detach a dotfile from its repo). The PUT lives inside the raw-body scope for the same reason
 `/upload` does. `EditorPane` drives both this and the tab-note route (`/pane-file?tab=`) — same
@@ -1496,41 +1581,181 @@ mounted so a toggle cannot discard unsaved text.
 
 **A file a browser can show opens in a viewer, not in Monaco** (1.4.0, `shared/image-file.ts`
 `viewableKind`, `panes/FilePane.tsx`, `PdfView.tsx`, `server/file-raw.ts`). The kind comes from the
-extension through one Map-based table (a plain object answered `notes.constructor` with a function):
-image, pdf, audio, video. An image keeps `/file-image`; the rest read `GET /file-raw?path=<abs>`, which
+extension of the path's LAST component through one Map-based table (a plain object answered
+`notes.constructor` with a function): image, pdf, audio, video. A dotfile such as `.pdf` or `.mp3` has no
+extension and a dot in a folder's name is none, so both open in the editor; `.report.pdf` is a pdf. An image keeps `/file-image`
+(which opens it once too, `openImage`, and streams that handle with its own `private, max-age=0` and `sandbox`); the rest read `GET /file-raw?path=<abs>`, which
 opens the file ONCE (`O_RDONLY | O_NONBLOCK`, so a FIFO named `x.mp4` cannot hang the request),
 `fstat`s that handle, and streams the extent from it (Range, 206 and 416, HEAD), `private, no-store`,
-`nosniff` and a `sandbox` CSP. Fastify's derived HEAD route sends `content-length: 0` and drains a stream
+`nosniff` and a `sandbox` CSP. A size of 0 is no proof of an empty file (procfs reports 0 for
+`/proc/self/cmdline`), so a full answer for one promises no `content-length` and reads the handle to its end
+(a range on it is still a 416); an ordinary file keeps its length and its ranges. **`/file-download` takes no
+ranges and promises no length for ANY file**: it reads the handle to its end, because a size is only a guess
+on procfs and sysfs (`/sys/devices/system/cpu/online` says 4096 and ends after 5), and a promised one left
+the client waiting for bytes that never came, or would cut a file longer than it said. Fastify's derived HEAD route sends `content-length: 0` and drains a stream
 payload, so both routes are declared `['GET', 'HEAD']` with `exposeHeadRoute: false`. A viewer kind
 hides Read/Edit and the save state, and `palmux open` of one skips the editor size limit (a 78 MB
 manual opens; any other file past it is still refused). **`/file` refuses what is not text** with
 415 (`binary file`: a NUL in the first 8000 bytes; `not valid UTF-8 text`: a FATAL decode, because a
-lossy one would let one autosave rewrite every invalid byte as U+FFFD; a BOM stays in the text), and
-`EditorPane` reports 413 and 415 through `onUnreadable`. That, and any viewer that fails (an
+lossy one would let one autosave rewrite every invalid byte as U+FFFD; a BOM stays in the text, and the
+save sends it back, `getValue(undefined, true)`, because Monaco's model keeps a BOM apart from its text), and
+`EditorPane` reports 413 and 415 through `onUnreadable`, before it waits on the Monaco chunk, so a chunk that
+fails to load (a deploy replaced it) cannot hide the refusal and its Download. `/file` opens the file ONCE as well (`openRegular`)
+and reads that handle in chunks to EOF, one byte past the cap at most (413): read again by name, a file
+replaced after the check (a FIFO) or grown past the cap was read in its place, whole. That, and any viewer that fails (an
 `<img>` error, a media error, a pdf.js rejection; a 404 reads "File not found"), puts up ONE panel,
-"palmux cannot show this file", with a **Download that is literal**: `GET /file-download?path=` is one
+"palmux cannot show this file", with a **Download that is literal** (a body that fails mid-transfer toasts
+"Download failed — the transfer was interrupted" and saves nothing; the button is never left disabled): `GET /file-download?path=` is one
 file with no glob (`/download` would read `report[1].zip` as a pattern and fetch `report1.zip`), with
 `content-disposition: attachment` and a marker header `x-palmux-literal: 1`, and the client saves ONLY a
 response that carries it (a server without the route answers the SPA shell, 200 text/html, which must
-save nothing). A `palmux open file:line` position parked for a viewer or the panel is taken and dropped.
+save nothing), under the asked path's own last segment: the marker vouches for the bytes, not for a name
+in the disposition. An unmarked 200 says "the server's answer could not be verified"; only a missing
+`fileViewers` advises a restart. A failure belongs to its path: a preview tab that goes A → B → A asks for A again. A pdf
+viewer CHUNK that fails to load (a deploy replaced it) is thrown during render, so `FilePane` wraps the
+viewer in a boundary of its own, keyed by the path, that puts up the same panel: the nearest boundary used
+to be the one around every pane, and it took the editors beside it, unsaved text and all. React.lazy keeps a
+rejected import for the life of the page, so a rejection makes a new lazy and the next PDF opened (or a path
+the tab comes back to) imports again: a transient failure can be retried that way, but after a client
+rebuild the import asks for the same hashed chunk, which is gone, so the window must reload (Settings →
+Reload app). A loaded viewer is never replaced, because a new component identity would remount every open
+PDF. A `palmux open
+file:line` position parked for a viewer or the panel is taken and dropped.
 **Mixed versions:** `ready.fileViewers` is presentation only. Without it a pdf, audio or video tab says
 "this needs a newer palmux server (restart it)", makes no `/file-raw` request and offers NO Download
 (the literal route and its marker do not exist there); images still use `/file-image`.
-**pdf.js** (`pdfjs-dist`, pinned exact, Apache-2.0) is a lazy chunk: `FilePane` mounts `PdfView` only once
+**pdf.js** (`pdfjs-dist`, pinned exact, Apache-2.0) is a lazy chunk, and it is the LEGACY build
+(`pdfjs-dist/legacy/build/`, library and worker): the modern library calls `Map.prototype.getOrInsertComputed`
+and its worker `Promise.try`, unpolyfilled, so a browser without either drew no PDF. `FilePane` mounts `PdfView` only once
 its tab has been SHOWN (`PaneHost` mounts every restored tab, and a PDF behind the terminal must cost no
 chunk, worker or request; audio and video get their `src` the same way). Pages are placeholders fitted to
-the pane's width; only those near the viewport hold a canvas (at `min(devicePixelRatio, 2)`), and a page
-that scrolls away cancels its render and zeroes the canvas. `disableStream` AND `disableAutoFetch` are both
+the pane's width; only those near the viewport hold a canvas (at `min(devicePixelRatio, 2)`, held to
+pdf.js's own viewer limits, 2^25 pixels and 32767 a side, by one factor for both sides, so a very tall page
+is drawn coarser instead of blank; 5,242,880 pixels on Android and iOS, by pdf.js's own device test, which
+counts an iPad reporting a Mac with touch points and not a touchscreen laptop: a tall page at 390px and 2x
+asked for 20 MP), and a page that scrolls away cancels its render and zeroes the canvas. A
+page that cannot be drawn says so with a Download beside it; once every page has failed, the panel. `disableStream` AND `disableAutoFetch` are both
 on: with streaming left on pdf.js reads the first request to its end in the background whatever
 `disableAutoFetch` says (measured on a 78 MB, 36-page manual: all 78 MB to draw page 1; now 5.5 MB for page 1
 and about 7 MB more for three jumps further down). The assets pdf.js loads on demand (`cmaps/`, `standard_fonts/`, `wasm/`, `iccs/`) are
 copied to `<dist>/pdfjs/` by `vite-pdfjs-assets.ts` (and served from `node_modules` in dev) because the
 cookie gate must serve them; **a miss there answers the SPA shell with a 200**, so check content type and
 bytes, never the status. A password-protected PDF shows a pane-local field (wrong password: "Incorrect
-password"; dismissed: the panel). **Known limit, accepted by the owner (no version binding, no 412):** a
-PDF regenerated while it is open can show pages of both versions until its ⟳ reloads it. No text layer,
+password"; dismissed: the panel), labelled through `useId` because two PDF tabs can ask at once, and with no
+autofocus, because an Explorer or CLI open leaves the keyboard where it was. **Known limit, accepted by the owner (no version binding on the range reads):** a
+PDF regenerated while it is open can show pages of both versions until the next check sees the new version and
+opens the document again (see "Live reload"), or its ⟳ does. No text layer,
 annotations, forms or search. The Vite dev proxy lists `/file-image`, `/file-raw` and `/file-download`
 anchored, like `/file`.
+
+**Live reload: an open file follows the disk** (`panes/file-watch.ts`, the ETag in `server/file-raw.ts`).
+A file tab shows what an agent or a shell wrote to it within about two seconds, with the cursor, selection
+and scroll where they were. **The version is an ETag, and the server makes one, from the descriptor it already
+holds:** `openRegular` takes a BIGINT `fstat` of the opened handle and `etagOf` writes
+`"<ino>-<size>-<mtimeNs>-<ctimeNs>"` in base 36. The change time is what makes it exact: a tool can rewrite a
+file in place at the same length and put its modification time back with `utimes`, but no program can set the
+change time. The price: a `chmod`, a new hard link or a rename onto the file moves it as well, so each is a new
+version with the same text (a clean buffer and a markdown view compare the text and redraw nothing, a viewer loads
+again, and a DIRTY buffer reads "Changed on disk"). **Known limit, accepted:** the tag is metadata (inode, size and
+the two times at the filesystem's precision), so two writes of the same size inside one timestamp tick on a
+filesystem with coarse timestamps look the same. A rename moves it too, so `writeTextFile` keeps the temp file's handle open across the rename and
+answers the `fstat` taken AFTER it (nothing touches the inode after that), or its own save would read as an
+external change and the next `If-Match` would fail. Weak tags are never made. `If-Match` is compared STRONGLY
+(a `W/` tag never authorises a write) and `If-None-Match` WEAKLY (a proxy that weakened the tag still gets its
+304); `etagMatches` parses the quoted list (a comma inside quotes is part of a tag), takes `*` only as the
+whole value, and a malformed value matches nothing (a tag holding a space, a tab, a quote or a control character
+is malformed, and so is the whole list it is in).
+`GET /file` and `GET /md-file` send `etag` (and `/file` carries it in its JSON body) and answer 304 to a match,
+closing the handle without reading it; `/file-raw` and `/file-image` send it on GET and HEAD and answer a
+matching `If-None-Match` with a 304 BEFORE they look at a range (RFC 9110's order: the bytes of a version the
+client holds are not worth sending), and the `etag` and `cache-control` go out on every answer, the 304 and the
+416 included. `/file-raw` honours a `Range` only while an `If-Range` sent with it names this version (one strong
+tag: a `W/` one, a list or a date never matches, since no Last-Modified is sent), and otherwise answers the whole
+file with a 200. `PUT /file` takes an optional `If-Match`. The temp file is created `0600` in the target's
+directory, reached through a descriptor of that directory (`/proc/self/fd/<dirfd>/<name>`, the path where `/proc`
+is missing or the directory cannot be opened, as one its owner may write into and search but not read, 0300), and
+stays `0600` through every check. Then the path is resolved again: a path that no longer resolves
+(a parent renamed or removed) or names another file now (a link repointed while the temp file was written) is
+refused, conditional or not, with **412**. Then ONE stat of the target decides the rest: a path that names nothing,
+or something that is not a regular file, is refused the same way, so a PUT never creates a file, with or without
+`If-Match`; a version other than the one `If-Match` names is refused too. Each refusal answers **412**
+`{ error: 'file changed on disk', etag }`, naming what the path holds now when it holds a file, so the caller never
+has to guess it, and removes the temp file through the directory descriptor that owns it. Only an accepted save
+gives the temp file the mode from that stat, right before the rename. Every 2xx answers the new `etag`. `ready.fileEtags` advertises all
+of it, and a client that never saw it polls nothing and sends no `If-Match`: a server without ETags behaves
+exactly as before. **Known limit, accepted:** the check and the rename are two syscalls, so a write that lands
+between them is lost to the rename. The window is the time between one `stat` and one `rename`; closing it needs
+a lock every other program would have to honour, and the old behaviour (no check at all) is what it replaced.
+**Known limit, accepted:** of the same class, a write by another program in place, between palmux's rename and the
+`fstat` after it, is answered as palmux's own version.
+**Known limit, accepted:** on a host without `/proc` the final path check and the temp file's cleanup are
+path-based, and the cleanup is path-based in a 0300 folder too; palmux is supported on Linux with `/proc`.
+**Known limit, accepted:** a tab opened before the server gained ETags does not follow changes or send `If-Match`
+until the tab or the window is reloaded (every window reloads onto the new bundle after the restart anyway, and a
+rollback server ignores `If-Match`).
+**The poll is the Source Control one:** `useFileWatch` runs a check at once when it is enabled, again on
+`visibilitychange` and window `focus`, one request in flight, and the next `max(2000, 3 × tookMs)` ms after the
+answer, capped at 10 s. It runs only while enabled and the document is visible, so a hidden pane or a hidden
+window sends nothing, and a pane that becomes shown checks at once. Each run hands its check an `AbortSignal`,
+which its fetch carries, and hiding the pane or the document, a change of the file it watches (`source`) or an
+unmount aborts it (the document shown again starts a fresh check): a check whose signal is
+aborted applies nothing, so an answer held open across a hide and a show never lands over the newer one. A check
+that fails (404, 413, 415, a network error) changes nothing on screen and never puts the pane in its error state;
+the next one tries again.
+**The editor** (`EditorPane`) keeps the version it read, and each 2xx PUT answer replaces it, so its own save is
+never "an external change". Every answer that becomes the version (the load, a check, a Reload, a save's 2xx and
+its 412) is read by one helper, `versionOf`: the body's `etag`, else the `ETag` header, each only as ONE strong
+tag (a weak one would never match an `If-Match`, and a list or `*` names no version). A Reload whose answer names
+none keeps the buffer, the conflict and the version it had, and says it could not reload. A LOAD whose answer names
+none, from a server with `fileEtags`, opens no buffer and says "the server sent no file version; reopen the tab": a
+buffer with no version would save unconditionally. A save whose answer names
+none never sets the version to null, which would stop the checks and make every later save unconditional: the old
+version stays, a check with `If-None-Match` goes out at once while the pane is on screen (a hidden one asks when it
+is shown, or at the next save), and the next save waits for its answer, whatever the answer is. **One check is out
+at a time:** the watch's checks and that question share one owner (`ask`), so a save that needs the answer waits for
+the check already out, and asks once more after it only if it was sent before the save ended. A file that holds what that
+save wrote is the pane's own, and its version is taken quietly, whatever was typed since; any other answer
+(another program's text, a 404, a 200 with no version) keeps the old version, and the save that waited is held
+to it, so the server decides, a 412 at worst. A check that could not be sent keeps the save waiting, and the next
+save of new text (autosave, Ctrl+S, the hide flush) asks again, because a hidden pane or one in Read runs no check on a timer. A clean buffer takes the new text through `model.setValue`, behind an `applying`
+flag that keeps `onDidChangeContent` from treating it as an edit (no dirty mark, no autosave, no `onSaved`, no
+preview pin, no PUT), with the view state saved and restored around it, and it resets the saved version so the
+buffer is clean afterwards. The undo stack goes with `setValue`. A check answer is dropped when an edit began or
+a save started after it was sent (`generation`), and while a save is in flight. A DIRTY buffer is never replaced:
+a newer version, or a 412 on save, is a **conflict**. `FilePane`'s header then reads "Changed on disk" with
+**Reload** (drop my edits, load the disk) and **Overwrite** (save mine, sending `If-Match` with the newest version
+the pane has heard of), in Read as well as in Edit: Read shows the disk while the unsaved buffer waits behind it,
+and a 412 can land after the switch. **One action at a time:** `EditorConflict.pending` disables both buttons
+while one is out, and the pane refuses the other inside its own closure too (a double click, a conflict object the
+header still held). Reload applies its answer, and reports its failure, only while the conflict it was chosen in
+(`conflictId`) stands, and applies it only if
+nothing was typed since: an edit made while the file was read keeps its text and the conflict. An Overwrite
+refused again keeps the conflict with both buttons back, held to the version the refusal named; one lost on the
+network says "could not overwrite the file" and keeps it the same way. An edit typed while an Overwrite is out is
+saved after it lands, held to the version it made; an Overwrite refused or lost keeps that edit unsaved. Autosave
+and Ctrl+S do not retry while it stands, and it ends when either button lands or the buffer is back to what was
+saved, whichever way it ends (a check included), taking the header's error with it. **Known limit, accepted:** an
+Undo back to the saved text while an Overwrite is out reads as clean, so closing the tab then skips the discard
+prompt. **Known limit, accepted:** a save answered with no version, followed by a switch to Read, can run one extra
+check while hidden. **An answer belongs to its file:** a PUT, 412 or Reload answered after the pane moved to another file or
+unmounted publishes no conflict, sets no header text, calls no `onSaved` and starts no queued save, and the
+pane's `saveRef` is reset with its other handles. A `.md` file's Read view and a markdown tab poll `/md-file`
+with `If-None-Match`, only for the document the tab shows now, and call `setHtml` only when the TEXT differs, so the reader's scroll stays and nothing says
+"Loading…". **A viewer draws the version it checked** (`useFileVersion`): with `fileEtags` on, an image, a PDF
+and an audio or video element load nothing until the first HEAD after the pane is shown has answered, and then
+load their url with `&v=<etag>`, so a file that changed while the tab was hidden is drawn as it is now (the server
+ignores `v`; the PDF known limit above still holds within one version's reading). A first HEAD that fails or names no version loads the plain url, so the
+viewer's own error path still says what is wrong. **Known limit, accepted:** the HEAD and the viewer's GET are two
+opens, so a link repointed between them can show bytes its `v=` does not name until the file changes again. A new version changes the url: an image reloads, a PDF opens its
+document again, and audio and video reload only while paused, otherwise at the next pause or once the element
+fails. The position they come
+back to is the one before the FIRST of several reloads in a row, belongs to its url, is forgotten on another file
+and is put back at that load's `loadedmetadata`. Without `fileEtags` an image loads at once, as it always did.
+**A viewer that failed keeps checking:** the panel keeps the version that failed (for a clip, the one the element
+held, so a clip that fails on bytes changed under it loads the version that was waiting), the same version does
+not try again, and a different one clears the panel and loads it, so a file caught half written is shown once it is
+finished. **Out of scope:** notes (`/pane-file?tab=`), the Explorer's listings, a push channel and any merge or
+diff UI.
 
 **tmux session picker.** `[+]` → "New terminal (tmux)…" lists the host's tmux sessions
 (`server/tmux.ts`, `GET /tmux-sessions`, client `panes/tmux-sessions.ts`) with `＋ New tmux session`
@@ -3033,6 +3258,9 @@ user-facing interaction.
   buffer cell and `Terminal.reset()` (what a tab switch does) restarts those
   coordinates at zero, so a surviving range pointed at whatever the next session
   drew there. `Osc8Tracker.clear()` existed for exactly this and had no callers.
+  The OSC 133 output range is absolute rows too and goes with them (`clearOutputZone`):
+  left over, Copy last command output and the phone's tap resolver read the next
+  session's rows as the old session's output.
   Known limit, unfixed: once the scrollback is FULL every absolute index shifts
   down by one per new line, so long-lived ranges drift — that needs an xterm marker
   per range rather than a number.
@@ -3056,13 +3284,22 @@ user-facing interaction.
   SUB, a bare ESC and C1 ST end or abort one, and a frame can stop mid-sequence). **Session boundary:**
   `reset()` keeps the parser's state too, so an OSC left open at the end of session A's replay would be
   finished by session B's first BEL and copy A's text. Every session swap queues `write('\x18')` (CAN: aborts
-  any control string, does nothing in the ground state) BEFORE the reset; within one session nothing is
-  cancelled. Live output is untouched. Pinned against xterm 6.0.0 and addon-clipboard 0.2.0 with the real
+  any control string, does nothing in the ground state) and runs `reset()`, `clearLinks()` and `clearOutputZone()` in ITS callback,
+  guarded by the socket generation: once session A's queued bytes are parsed and before B's first write. A reset
+  made at once was followed by A's queued bytes, so A's text was drawn on B's screen and A's OSC 8 links stayed
+  live under B's cells (the fast-switch test holds both). Within one session nothing is cancelled. Live output
+  is untouched. Pinned against xterm 6.0.0 and addon-clipboard 0.2.0 with the real
   parser and addon (a bump re-runs them). **Known limit, unfixed:** `PtySession.snapshot()` appends mode-restore
   CSIs after the ring, so a client that attaches while a program is in the middle of printing an OSC 52 gets
   that one sequence ended by the CSI's ESC: that copy is lost and its tail can show once as text. It needs an
   attach inside the few ms of one PTY chunk, it is not the repeated copy, and fixing it is a server change.
-  **Also unfixed:** `suppressInputRef` (the DA/DSR report gate) has the same queue race.
+  **Also unfixed:** `suppressInputRef` (the DA/DSR report gate) has the same queue race. **And unfixed (pre-1.4.0):** a live
+  OSC 52 clipboard READ that the browser answers after a session swap (a permission prompt is still open) is typed
+  into the new session through its socket; the CAN cannot cancel a read already handed to the clipboard API.
+  **And accepted (1.4.0 inspection, TERM-01):** an open clipboard permission prompt pauses xterm's write queue,
+  and the swap's reset waits in that queue, so until the prompt settles the pane still shows the old session's
+  screen and OSC 8 links while typing already goes to the new session's socket. It needs a prompt pending exactly
+  across a tab switch; fixing it means an xterm per session or a gated input, not worth it for that window.
 
 **The PWA manifest is SERVED, not static** (`server/manifest.ts`): an installed app paints its
   system bars from the MANIFEST, never from the `<meta name="theme-color">` the client rewrites on
@@ -3164,7 +3401,10 @@ user-facing interaction.
   every later argument a path (`-` alone is an operand).
   **`open file:line[:col]`, `open --wait`, `web` and `status`** (owner, 2026-11-09, after `code`'s
   `-g`, `-w` and `--status`). `open` tries each argument as typed first and strips a `:N[:M]` suffix
-  only when that is not a file, so a file named `notes:12` opens as itself; the position rides
+  only when that is not a file, so a file named `notes:12` opens as itself (**known limit, deferred, 1.4.0
+  inspection round 3, CLI-01:** an argument goes through `path.resolve` (the CLI's `serverPath` for a
+  relative one, then `/cli` for every one), which collapses `..` by name before anything is checked or opened, so `link/../x` through a symbolic link opens the file the
+  spelling names, not the one the kernel would reach); the position rides
   `cliOpen.goto` (an older bundle drops it and opens at the top), App parks it in
   `panes/editor-goto.ts` (keyed by path), the file's `EditorPane` takes it once Monaco holds the text
   (or at once when it is open, and scrolls a hidden pane on its first non-zero layout), and its
@@ -3176,7 +3416,8 @@ user-facing interaction.
   says something when the server is down or predates the command. **`--wait` polls the SERVER's tab
   list, never a window**: after `open`, the CLI loops `POST /cli { cmd: 'wait', paths, appear? }`,
   each held up to 20 s (`CLI_WAIT_MS`, checked every 100 ms) until no `editor` tab in any window has
-  that url. One long request was rejected: undici's `fetch` gives up on headers after 300 s. The
+  that url (by `fileIdentity`, so a tab stored under another spelling counts, and one whose path differs
+  by a `..` does not). One long request was rejected: undici's `fetch` gives up on headers after 300 s. The
   first request carries `appear`, which gives a file with no tab 5 s (`CLI_APPEAR_MS`) to be created,
   because the window answers `open` on its data socket while its `createTab` travels on the control
   socket. An unreachable server is retried once a second for 60 s (tabs survive a restart). The
@@ -3215,13 +3456,25 @@ user-facing interaction.
 - **Markdown viewer** (`server/markdown.ts` + `GET /md-file?path=` / `GET /md-list?dir=`, client
   `panes/MarkdownPane.tsx` + lazy `panes/markdown-render.ts` = marked→DOMPurify→link/image
   rewriting). `markdown` tab kind; file path in `TabMeta.url` (kind-aware gate: absolute path).
-  `md-file` reads any absolute path (shell-trust, 2 MB cap); `md-list` is CONFINED to config
+  `md-file` reads any absolute path (shell-trust, 2 MB cap on the bytes it reads from ONE nonblocking open,
+  `openRegular` + `readCapped`, as `/file` does: checked and read by name, a file grown in between was read
+  whole and a FIFO swapped in held the request); `md-list` is CONFINED to config
   `markdownRoots` (realpath prefix, symlink-escape-safe) — browsing is the scoped surface. Both use
-  the path exactly as given (`notes.md` and `notes.md ` are two files; they used to trim), with
+  the path exactly as given (`notes.md` and `notes.md ` are two files; they used to trim; and `md-file` no
+  longer normalises, so the kernel follows `link` before the `..` in `link/../x.md`, as `/file` does, and a file
+  tab's Read view reads the same file as its editor), with
   `isAbsolute` on the raw input, and each keeps its own blank rule: `md-file` blank → 400 `path must be
   absolute`, `md-list` absent OR blank → the roots overview (`trim()` only detects blank). The roots
   confinement runs on the same untrimmed path it lists. Relative
-  `.md` links navigate in-pane (`data-md-path` → `updateTab{url}`); marked/dompurify are their own
+  `.md` links navigate in-pane in a `markdown` tab (`data-md-path` → `updateTab{url}`). In a FILE tab's Read
+  view they are an open instead (`PaneHost` focuses that pane, then App's `onOpenFile`, the Explorer's
+  preview open): the tab is an editor, and retargeting it put a second editor over a file another tab held,
+  so an existing tab for the target is shown and one another window holds is refused. **Known limit,
+  deferred (1.4.0 inspection round 3, MD-01):** a document's relative links and images are resolved
+  LEXICALLY (`resolveRelative` in `markdown-render.ts` collapses `..`) while the document itself is read
+  as written, so in a file reached through `link/..` a link names a file in the folder the spelling
+  collapses to, not the one the document was read from. A pinned file tab
+  that links to an unopened file now opens it in the pane's preview tab instead of turning into it. marked/dompurify are their own
   lazy chunks (terminal-only downloads neither).
 **Surviving a restart.** Two mechanisms, for two different deaths.
 `handoff.ts` is the good one: it passes each live pty master fd to a detached

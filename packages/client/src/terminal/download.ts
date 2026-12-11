@@ -82,17 +82,21 @@ export async function downloadLiteral(path: string): Promise<string | null> {
     const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
     return typeof body?.error === 'string' ? `Download failed — ${body.error}` : `Download failed (${res.status})`;
   }
+  // Unmarked, the answer is not the route's: an app shell, or something between the two rewrote
+  // it. A restart is advised only from the missing `fileViewers` capability, which the pane reads
+  // before it offers this at all.
   if (res.headers.get('x-palmux-literal') !== '1') {
     void res.body?.cancel().catch(() => {});
-    return 'Download failed — this server cannot download this file; restart it';
+    return "Download failed — the server's answer could not be verified";
   }
-  // The name is the path's last segment as it is: fallbackName would read `report[1].zip` as a glob.
-  await saveResponse(
-    res,
-    filenameFromDisposition(
-      res.headers.get('content-disposition'),
-      path.split('/').filter(Boolean).pop() ?? 'download',
-    ),
-  );
+  // Saved under the name of the file asked for, as it is (fallbackName would read `report[1].zip`
+  // as a glob): the marker vouches for the bytes, not for a name the answer suggests.
+  try {
+    await saveResponse(res, path.split('/').filter(Boolean).pop() ?? 'download');
+  } catch {
+    // The headers arrived and the body did not (the server died mid-file, the link dropped). The
+    // blob is never made, so nothing partial is saved.
+    return 'Download failed — the transfer was interrupted';
+  }
   return null;
 }

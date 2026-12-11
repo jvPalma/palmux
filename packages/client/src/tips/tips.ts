@@ -156,6 +156,12 @@ export const TIPS: Tip[] = [
   },
   {
     category: 'Side panel',
+    title: 'Click the path above a file',
+    description:
+      'The path at the top of a file is a row of crumbs. Click one to see its folder (the last crumb lists the files beside the open one); click a folder to look inside it, the ‹ item at the top steps back up, and a file opens in the preview tab of that pane, like an Explorer click. It is all on the keyboard too: Tab to a crumb, Enter, the arrow keys, Escape.',
+  },
+  {
+    category: 'Side panel',
     title: 'Right-click in the Explorer',
     description:
       'Right-click a row — long-press on a phone — for Open, Download, Select and Delete; folders offer Pin instead of Open, and download as a zip. Select switches the tree into a picking mode where a click adds to the selection instead of opening, so you can Download or Delete several at once. There is no trash: the confirmation names exactly what goes, and folders take their contents.',
@@ -243,6 +249,12 @@ export const TIPS: Tip[] = [
     title: 'Markdown viewer',
     description:
       'Press + → 📖 Open markdown… and paste an absolute path (/home/user/notes/readme.md) to read it rendered, or leave it empty to browse — configure markdownRoots in config.json for a click-through file tree. Relative links between docs open in the same pane; ⟳ re-reads; 📂 returns to the browser. Read-only (use an editor tab to write).',
+  },
+  {
+    category: 'Tabs',
+    title: 'Markdown text size',
+    description:
+      'The − and + in the header of a markdown tab (or of a .md file while it shows Read) change its text size; Settings → Markdown font size sets the number, and clearing it goes back to the terminal size plus one. The size belongs to this device and is shared by its windows, and the terminal font no longer moves it once you have set one.',
   },
   {
     category: 'Terminal',

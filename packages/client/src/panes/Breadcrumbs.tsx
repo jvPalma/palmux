@@ -4,20 +4,34 @@
 // a kit DropdownMenu listing its folder (the file's crumb lists its siblings), the way VS Code's
 // breadcrumbs do: choosing a folder keeps the menu open and lists THAT folder, a "back" item at the
 // top goes up, and choosing a file opens it like an Explorer click (the host's `onOpenFile`).
-// The listing is the Explorer's own request (`files-api.ts`), so one change reaches both.
+// The listing is the Explorer's own request (`files-api.ts`), so one change reaches both. On a touch
+// screen a crumb opens on a completed tap, so a swipe that starts on one scrolls the bar instead.
 //
-// The path is canonical (`normalizePin`, the identity the server names every listing by): `/work/./a.md`
-// is the crumbs `work` and `a.md`. A listing is accepted only when the server reports exactly the
+// The crumbs come from the file's `fileIdentity`, the one App matches tabs by: `/work/./a.md` is the
+// crumbs `work` and `a.md`. A path with a `..` segment gets none and is drawn as it is: after a
+// symlink, `link/..` is not the folder `link` sits in, and collapsed it would name another file while
+// `/files/list`, which resolves `..` by name, listed a folder the file is not in. A listing is accepted
+// only when the server reports exactly the
 // folder that was asked for. A server that trims a name would answer `report ` with the listing of
 // `report`, and a file picked from it would be the wrong file in the wrong folder; the menu shows an
 // error row and offers no file instead.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
+import { fileIdentity } from '@palmux/shared';
 import { DropdownMenu, type DropdownMenuItemSpec } from '../ui/DropdownMenu';
 import { Icon } from '../ui/icons';
 import { entryIconUrl, iconIndex, loadIconIndex, type IconIndex } from './file-icons';
 import { fetchDirListing, type FileEntry } from './files-api';
 import { normalizePin } from './explorer-pins';
+import { pressMove } from './press';
 import './breadcrumbs.css';
 
 /** One segment of a path. `dir` is the folder its menu opens on. */
@@ -28,20 +42,18 @@ export interface Crumb {
   file: boolean;
 }
 
-/** A menu draws at most this many entries; the rest is one row that says so. */
-export const MAX_MENU_ENTRIES = 1000;
-
 const parentOf = (dir: string): string => dir.slice(0, dir.lastIndexOf('/')) || '/';
 const nameOf = (dir: string): string => (dir === '/' ? '/' : dir.slice(dir.lastIndexOf('/') + 1));
-const joinPath = (dir: string, name: string): string => (dir === '/' ? `/${name}` : `${dir}/${name}`);
+const joinPath = (dir: string, name: string): string =>
+  dir === '/' ? `/${name}` : `${dir}/${name}`;
 
 /**
- * The crumbs of an absolute file path, from its canonical form. A path that is not absolute, or
- * names the root, has none: the caller draws it as it is.
+ * The crumbs of an absolute file path, from its `fileIdentity`. A path that is not absolute, names
+ * the root or holds a `..` segment has none: the caller draws it as it is.
  */
 export function crumbsOf(path: string): Crumb[] {
-  const canonical = normalizePin(path);
-  if (canonical === '' || canonical === '/') return [];
+  const canonical = fileIdentity(path);
+  if (canonical === '' || canonical === '/' || canonical.split('/').includes('..')) return [];
   const names = canonical.slice(1).split('/');
   return names.map((label, i) => {
     const file = i === names.length - 1;
@@ -59,6 +71,13 @@ type View =
   | { dir: string; status: 'error'; message: string };
 
 const noop = (): void => {};
+
+/** A pointer handler that answers a touch and leaves every other pointer to Radix. */
+const touchOnly =
+  (handler: (e: ReactPointerEvent) => void) =>
+  (e: ReactPointerEvent): void => {
+    if (e.pointerType === 'touch') handler(e);
+  };
 
 const statusRow = (label: string): DropdownMenuItemSpec => ({
   id: 'status',
@@ -81,6 +100,12 @@ export interface BreadcrumbsProps {
    * pane's own mousedown handler would have heard.
    */
   onOpen?: (() => void) | undefined;
+  /**
+   * The pane is on screen. Panes stay mounted when another tab is shown, and the menu is portalled
+   * to the body, outside the pane: hidden with a menu open, the menu stayed over the tab now shown
+   * and kept the keyboard.
+   */
+  visible?: boolean | undefined;
   'data-testid'?: string | undefined;
 }
 
@@ -88,6 +113,7 @@ export const Breadcrumbs = ({
   path,
   onOpenFile,
   onOpen,
+  visible = true,
   'data-testid': testid = 'breadcrumbs',
 }: BreadcrumbsProps) => {
   const crumbs = crumbsOf(path);
@@ -107,7 +133,11 @@ export const Breadcrumbs = ({
         setView(
           listing.path === dir
             ? { dir, status: 'ready', entries: listing.entries }
-            : { dir, status: 'error', message: `the server listed a different path: ${listing.path}` },
+            : {
+                dir,
+                status: 'error',
+                message: `the server listed a different path: ${listing.path}`,
+              },
         );
       },
       (error: unknown) => {
@@ -128,6 +158,10 @@ export const Breadcrumbs = ({
 
   // A new file under this pane (a relative link followed in Read) leaves no menu open on the old one.
   useEffect(close, [path, close]);
+  // Nor does hiding the pane, and the close drops a listing still in flight, so it cannot land later.
+  useEffect(() => {
+    if (!visible) close();
+  }, [visible, close]);
 
   // The file is the crumb that matters and it is last: show the end of a path too long for the bar.
   // The bar also measures 0 while its tab is hidden (panes stay mounted), so it scrolls again when
@@ -182,7 +216,8 @@ export const Breadcrumbs = ({
     if (shown.status === 'loading') return [...items, statusRow('Loading…')];
     if (shown.status === 'error') return [...items, statusRow(shown.message)];
     if (shown.entries.length === 0) return [...items, statusRow('Empty folder')];
-    for (const entry of shown.entries.slice(0, MAX_MENU_ENTRIES)) {
+    // Every entry, as the Explorer lists a folder: a capped menu left the rest unreachable.
+    for (const entry of shown.entries) {
       const full = joinPath(shown.dir, entry.name);
       items.push(
         entry.dir
@@ -201,9 +236,6 @@ export const Breadcrumbs = ({
             },
       );
     }
-    if (shown.entries.length > MAX_MENU_ENTRIES) {
-      items.push(statusRow(`${shown.entries.length - MAX_MENU_ENTRIES} more not shown`));
-    }
     return items;
   };
 
@@ -221,6 +253,7 @@ export const Breadcrumbs = ({
         {crumbs.map((crumb, i) => {
           const label = crumb.file ? <b>{crumb.label}</b> : crumb.label;
           const className = `bc-crumb${crumb.file ? ' bc-file' : ''}`;
+          const tap = pressMove(() => openMenu(crumb));
           return (
             // Keyed by position: a pick that opens another file keeps the crumb that held focus, so
             // the menu hands focus back to a button that is still there.
@@ -246,6 +279,22 @@ export const Breadcrumbs = ({
                     className={className}
                     data-testid={`bc-crumb-${i}`}
                     aria-current={crumb.file ? 'page' : undefined}
+                    // On touch a crumb opens on a completed TAP (`pressMove`): the bar scrolls
+                    // sideways, and a swipe that starts on a crumb is how a phone brings a long
+                    // filename's folders into view. Radix's trigger opens on pointerdown and cancels
+                    // it, and its modal menu then stops the pan. Cancelling first would keep Radix out
+                    // and the pan with it, so the touch press is stopped in the capture phase: React
+                    // never runs its bubble phase, where Radix's handler sits, and the browser's pan,
+                    // a default action, is untouched. A bubble-phase window listener does not hear the
+                    // press either. A mouse and the keyboard keep Radix's own handling.
+                    onPointerDownCapture={touchOnly((e) => {
+                      e.stopPropagation();
+                      tap.onPointerDown(e);
+                    })}
+                    onPointerMove={touchOnly(tap.onPointerMove)}
+                    onPointerUp={touchOnly(tap.onPointerUp)}
+                    onPointerCancel={touchOnly(tap.onPointerCancel)}
+                    onPointerLeave={touchOnly(tap.onPointerLeave)}
                   >
                     {label}
                   </button>

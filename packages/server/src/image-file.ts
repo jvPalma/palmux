@@ -6,21 +6,24 @@
 // file gate sits the extension allowlist from shared — a text file served as an
 // image is the exact garbage the viewer exists to avoid, and the two sides must
 // agree on what an image IS, which is why the list lives in shared.
+//
+// The file is opened once and its bytes come from the handle the gate checked
+// (`openRegular`, see file-raw.ts): checked by name and opened again to stream, a
+// FIFO swapped in between held the request waiting for a writer.
 
 import { imageContentType } from '@palmux/shared';
-import { regularFile, type FileError } from './file-rw';
+import { openRegular, type OpenedFile } from './file-raw';
+import type { FileError } from './file-rw';
 
-export interface ImageFile {
-  ok: true;
-  path: string;
-  contentType: string;
-}
-
-/** Gate an absolute path for /file-image: must exist, be a regular file, and name an image. */
-export async function resolveImageFile(path: string): Promise<ImageFile | FileError> {
+/**
+ * Gate an absolute path for /file-image: must name an image, exist, and be a regular file. The
+ * caller owns the handle until it hands it to `sendOpened`.
+ */
+export async function openImage(
+  path: string,
+): Promise<(OpenedFile & { contentType: string }) | FileError> {
   const contentType = imageContentType(path);
   if (!contentType) return { ok: false, status: 400, message: 'not an image file' };
-  const gate = await regularFile(path);
-  if (!gate.ok) return gate;
-  return { ok: true, path, contentType };
+  const opened = await openRegular(path);
+  return opened.ok ? { ...opened, contentType } : opened;
 }

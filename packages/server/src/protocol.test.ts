@@ -350,6 +350,14 @@ describe('parseClientMessage', () => {
     expect(ready({})).not.toHaveProperty('fileViewers');
   });
 
+  it('keeps fileEtags only when it is true', () => {
+    const ready = (extra: Record<string, unknown>) =>
+      parseServerMessage(JSON.stringify({ type: 'ready', cols: 1, rows: 1, ...extra }));
+    expect(ready({ fileEtags: true })).toMatchObject({ fileEtags: true });
+    expect(ready({ fileEtags: 'yes' })).not.toHaveProperty('fileEtags');
+    expect(ready({})).not.toHaveProperty('fileEtags');
+  });
+
   it('returns null for createTab with an unknown kind (forgiving drop, not a crash)', () => {
     expect(parseClientMessage(JSON.stringify({ type: 'createTab', kind: 'popup' }))).toBeNull();
     expect(parseClientMessage(JSON.stringify({ type: 'createTab' }))).toBeNull();

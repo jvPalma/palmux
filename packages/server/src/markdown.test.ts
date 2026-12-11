@@ -1,8 +1,10 @@
 // Markdown viewer backend: capped typed reads, roots-confined listing (incl.
 // symlink escape attempts), and the routes' status mapping + auth gate.
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, renameSync } from 'node:fs';
+import { mkdtemp, mkdir, open, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
@@ -11,6 +13,8 @@ import { SESSION_COOKIE } from './auth';
 import { createServer, createSessionRegistry } from './server';
 import { memoryTabsStore } from './tabs-store';
 import { isMarkdownFile, listMdDir, MAX_MD_FILE_BYTES, readMdFile } from './markdown';
+import { readTextFile } from './file-rw';
+import { fileRawHooks } from './file-raw';
 
 let root: string; // configured markdownRoot
 let outside: string; // sibling dir NOT in the roots
@@ -52,6 +56,17 @@ describe('readMdFile', () => {
     }
   });
 
+  it('answers the version it read, and reads nothing when the caller already holds it', async () => {
+    const path = join(root, 'index.md');
+    const first = await readMdFile(path);
+    expect(first).toMatchObject({ ok: true, etag: expect.stringMatching(/^"/) });
+    const etag = (first as { etag: string }).etag;
+    expect(await readMdFile(path, etag)).toEqual({ ok: true, notModified: true, etag });
+    expect(await readMdFile(path, '"another"')).toMatchObject({ ok: true, etag });
+    // A tag only ever matches a file that exists.
+    expect(await readMdFile(join(root, 'nope.md'), etag)).toMatchObject({ ok: false, status: 404 });
+  });
+
   it('maps relative/missing/oversize to 400/404/413', async () => {
     expect(await readMdFile('relative.md')).toMatchObject({ ok: false, status: 400 });
     expect(await readMdFile(join(root, 'nope.md'))).toMatchObject({ ok: false, status: 404 });
@@ -60,10 +75,84 @@ describe('readMdFile', () => {
     expect(await readMdFile(big)).toMatchObject({ ok: false, status: 413 });
   });
 
+  // The viewer kept its own answers when it moved to the single open, which words a few differently.
+  it('answers a directory and a path it cannot reach as it always did', async () => {
+    const dir = join(outside, 'folder.md');
+    await mkdir(dir);
+    expect(await readMdFile(dir)).toEqual({
+      ok: false,
+      status: 400,
+      message: 'not a regular file',
+    });
+    const file = join(outside, 'plain.md');
+    await writeFile(file, '# x');
+    expect(await readMdFile(join(file, 'below.md'))).toEqual({
+      ok: false,
+      status: 404,
+      message: 'not found',
+    });
+  });
+
   it('serves images with an image content type (relative srcs)', async () => {
     const png = join(outside, 'pic.png');
     await writeFile(png, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
     expect(await readMdFile(png)).toMatchObject({ ok: true, type: 'image/png' });
+  });
+
+  // The file is opened once and read from that handle, as /file's editor reader is: a size looked up
+  // by name and a read by name again let a file that grew in between be read whole, past the cap.
+  it('reads no further than the cap when the file grows after it was opened', async () => {
+    const f = join(outside, 'grows.md');
+    await writeFile(f, '# small\n');
+    const probe = await open(f);
+    const read = vi.spyOn(Object.getPrototypeOf(probe) as { read: () => unknown }, 'read');
+    await probe.close();
+    const reached = vi.fn();
+    fileRawHooks.afterOpen = async () => {
+      reached();
+      appendFileSync(f, Buffer.alloc(MAX_MD_FILE_BYTES * 4, 0x61));
+    };
+    try {
+      expect(await readMdFile(f)).toMatchObject({ ok: false, status: 413 });
+      expect(reached).toHaveBeenCalledTimes(1);
+      let total = 0;
+      for (const result of read.mock.results) {
+        total += ((await result.value) as { bytesRead: number }).bytesRead;
+      }
+      expect(total).toBe(MAX_MD_FILE_BYTES + 1);
+    } finally {
+      delete fileRawHooks.afterOpen;
+      read.mockRestore();
+    }
+  });
+
+  // Read by name again, the replacement would be a FIFO with no writer, and the request would wait
+  // for ever: FilePane mounts this reader beside the editor's, in Edit mode too.
+  it('reads the file it opened when the name is replaced by a FIFO before the read', async () => {
+    const f = join(outside, 'swapped.md');
+    await writeFile(f, '# the original\n');
+    const fifo = join(outside, 'swap-pipe');
+    execFileSync('mkfifo', [fifo]);
+    const reached = vi.fn();
+    fileRawHooks.afterOpen = async () => {
+      reached();
+      renameSync(fifo, f);
+    };
+    try {
+      const res = await readMdFile(f);
+      expect(res.ok && res.data.toString()).toBe('# the original\n');
+      expect(reached).toHaveBeenCalledTimes(1);
+    } finally {
+      delete fileRawHooks.afterOpen;
+    }
+  });
+
+  it('answers a FIFO at once instead of waiting for a writer', async () => {
+    const f = join(outside, 'pipe.md');
+    execFileSync('mkfifo', [f]);
+    const started = Date.now();
+    expect(await readMdFile(f)).toMatchObject({ ok: false, status: 400 });
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });
 
@@ -185,6 +274,25 @@ describe('markdown paths are used exactly as given', () => {
       expect(spaced.ok && spaced.data.toString()).toBe('# spaced\n');
       const plain = await readMdFile(join(base, 'notes.md'));
       expect(plain.ok && plain.data.toString()).toBe('# plain\n');
+    });
+
+    // A file tab's Read view reads /md-file and its editor /file, for the same path. /file opens it as
+    // given, so the kernel follows `link` before `..`; a lexical normalise here read another file.
+    it('reads a path with a symlink and .. as the kernel resolves it: the file the editor opens', async () => {
+      const elsewhere = await mkdtemp(join(tmpdir(), 'palmux-md-link-'));
+      try {
+        await mkdir(join(elsewhere, 'sub'));
+        await writeFile(join(elsewhere, 'notes.md'), '# through the link\n');
+        await symlink(join(elsewhere, 'sub'), join(base, 'link'));
+        // Spelled by hand: join() would collapse the `..` before the test could ask for it.
+        const path = `${base}/link/../notes.md`;
+        const read = await readMdFile(path);
+        expect(read.ok && read.data.toString()).toBe('# through the link\n');
+        const edited = await readTextFile(path, 1024);
+        expect(edited.ok && edited.text).toBe('# through the link\n');
+      } finally {
+        await rm(elsewhere, { recursive: true, force: true });
+      }
     });
 
     it('404s a trailing-space file that does not exist instead of reading its sibling', async () => {

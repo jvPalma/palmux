@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
@@ -153,7 +153,10 @@ describe('the ready frame', () => {
   it('announces the file viewers, so a client knows /file-raw and /file-download exist', async () => {
     const { ws, messages } = await attach('0');
     try {
-      expect(messages.find((m) => m.type === 'ready')).toMatchObject({ fileViewers: true });
+      expect(messages.find((m) => m.type === 'ready')).toMatchObject({
+        fileViewers: true,
+        fileEtags: true,
+      });
     } finally {
       ws.close();
     }
@@ -712,6 +715,32 @@ describe('POST /cli wait', () => {
       appear: true,
     });
     expect(never.body['open']).toEqual([]);
+  });
+
+  // A window shows a file's existing tab when it is opened under another spelling, so a tab stored
+  // as `…/./x` is the tab `palmux open --wait …/x` waits on.
+  it('counts a tab stored under another spelling of the same path', async () => {
+    const d = editorOn('wait-d.txt');
+    const id = registry.createTab({ kind: 'editor', url: `${files}/./wait-d.txt` })!;
+    expect((await postJson({ cmd: 'wait', paths: [d] })).body['open']).toEqual([d]);
+    registry.kill(id);
+  });
+
+  // Through a symlink, `link/..` is the folder above the link's TARGET: a tab on `files/link/../x` is
+  // another file than `files/x` (the server opens both as given), so it holds nothing up.
+  it('does not count a tab whose path differs by a .. after a symlink', async () => {
+    const e = editorOn('wait-e.txt');
+    const elsewhere = mkdtempSync(join(tmpdir(), 'palmux-cli-elsewhere-'));
+    mkdirSync(join(elsewhere, 'sub'));
+    writeFileSync(join(elsewhere, 'wait-e.txt'), 'another file');
+    symlinkSync(join(elsewhere, 'sub'), join(files, 'link-e'));
+    const id = registry.createTab({ kind: 'editor', url: `${files}/link-e/../wait-e.txt` })!;
+    try {
+      expect((await postJson({ cmd: 'wait', paths: [e] })).body['open']).toEqual([]);
+    } finally {
+      registry.kill(id);
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
   });
 
   it('refuses a request with no absolute paths', async () => {

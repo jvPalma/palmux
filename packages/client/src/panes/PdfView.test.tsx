@@ -21,8 +21,10 @@ const pdf = vi.hoisted(() => ({
   cleanups: 0,
 }));
 
-vi.mock('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({ default: '/assets/pdf.worker.test.mjs' }));
-vi.mock('pdfjs-dist', () => ({
+vi.mock('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url', () => ({
+  default: '/assets/pdf.worker.test.mjs',
+}));
+vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
   GlobalWorkerOptions: pdf.worker,
   PasswordResponses: { NEED_PASSWORD: 1, INCORRECT_PASSWORD: 2 },
   getDocument: (params: Record<string, unknown>) => {
@@ -39,14 +41,27 @@ vi.mock('pdfjs-dist', () => ({
   },
 }));
 
-const fakeDoc = (numPages: number) => ({
+interface DocOptions {
+  /** The page size at scale 1, in PDF units. */
+  size?: [number, number];
+  /** Pages whose render rejects. */
+  failPages?: number[];
+}
+
+const fakeDoc = (numPages: number, { size = [600, 800], failPages = [] }: DocOptions = {}) => ({
   numPages,
-  getPage: vi.fn(async () => ({
-    getViewport: ({ scale }: { scale: number }) => ({ width: 600 * scale, height: 800 * scale }),
+  getPage: vi.fn(async (pageNumber: number) => ({
+    getViewport: ({ scale }: { scale: number }) => ({
+      width: size[0] * scale,
+      height: size[1] * scale,
+    }),
     render: ({ canvas }: { canvas: HTMLCanvasElement }) => {
       const cancel = vi.fn();
       pdf.renders.push({ canvas, cancel });
-      return { promise: Promise.resolve(), cancel };
+      const promise = failPages.includes(pageNumber)
+        ? Promise.reject(new Error('bad page'))
+        : Promise.resolve();
+      return { promise, cancel };
     },
     cleanup: () => {
       pdf.cleanups += 1;
@@ -99,10 +114,16 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-const open = async (numPages = 3, onError = vi.fn()) => {
-  const view = render(<PdfView path="/docs/a b.pdf" onError={onError} />);
+const open = async (
+  numPages = 3,
+  onError = vi.fn(),
+  options: DocOptions & { onDownload?: () => void } = {},
+) => {
+  const view = render(
+    <PdfView path="/docs/a b.pdf" onError={onError} onDownload={options.onDownload} />,
+  );
   const task = pdf.tasks[0] as FakeTask;
-  await act(async () => task.resolve(fakeDoc(numPages)));
+  await act(async () => task.resolve(fakeDoc(numPages, options)));
   await screen.findByTestId('pdf-page-1');
   return { ...view, task, onError };
 };
@@ -143,6 +164,19 @@ describe('opening a document', () => {
     const { task } = await open(2);
     fireEvent.click(screen.getByTestId('pdf-reload'));
     expect(task.destroy).toHaveBeenCalledTimes(1);
+    expect(pdf.tasks).toHaveLength(2);
+  });
+
+  it('opens the document again when the file changed on disk, and not for the same version', async () => {
+    const { rerender, task } = await open(2);
+    rerender(<PdfView path="/docs/a b.pdf" onError={() => {}} version={null} />);
+    expect(pdf.tasks).toHaveLength(1);
+    rerender(<PdfView path="/docs/a b.pdf" onError={() => {}} version={'"v2"'} />);
+    expect(task.destroy).toHaveBeenCalledTimes(1);
+    expect(pdf.tasks).toHaveLength(2);
+    // The version is in the url the new task reads from.
+    expect((pdf.tasks[1] as FakeTask).params['url']).toBe(`${task.params['url']}&v=%22v2%22`);
+    rerender(<PdfView path="/docs/a b.pdf" onError={() => {}} version={'"v2"'} />);
     expect(pdf.tasks).toHaveLength(2);
   });
 });
@@ -212,6 +246,29 @@ describe('a password-protected document', () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
+  // Two PDF tabs can both ask at once (two panes, or a hidden tab behind the shown one): a fixed id
+  // would label one field with the other's prompt. And neither takes the keyboard on its own: the
+  // file may have been opened from the Explorer or the CLI, where focus stays where it was.
+  it("labels each prompt's own field and takes no focus", async () => {
+    const one = vi.fn();
+    render(<PdfView path="/docs/one.pdf" onError={one} />);
+    render(<PdfView path="/docs/two.pdf" onError={one} />);
+    act(() => {
+      (pdf.tasks[0] as FakeTask).onPassword?.(vi.fn(), 1);
+      (pdf.tasks[1] as FakeTask).onPassword?.(vi.fn(), 1);
+    });
+    const inputs = screen.getAllByTestId('pdf-password-input');
+    expect(inputs).toHaveLength(2);
+    const ids = inputs.map((input) => input.id);
+    expect(ids[0]).toBeTruthy();
+    expect(ids[0]).not.toBe(ids[1]);
+    for (const input of inputs) {
+      const label = input.closest('form')?.querySelector('label');
+      expect(label?.getAttribute('for')).toBe(input.id);
+      expect(document.activeElement).not.toBe(input);
+    }
+  });
+
   it('cancels the task and reports it when the prompt is dismissed', async () => {
     const { task, onError } = await ask(1);
     fireEvent.click(screen.getByTestId('pdf-password-cancel'));
@@ -249,6 +306,84 @@ describe('drawing pages', () => {
     expect(canvas.width).toBe(0);
     expect(canvas.height).toBe(0);
     expect(pdf.cleanups).toBeGreaterThan(0);
+  });
+
+  // A tall page fitted to a wide pane at 2x asked for a 1200 x 40000 canvas, past what a browser
+  // will back (it blanks or refuses it). The backing store is held to pdf.js's own viewer limits,
+  // and the page keeps its proportions, so the CSS box still fits the column.
+  it("holds a tall page's canvas to the backing-store limits, keeping its proportions", async () => {
+    vi.stubGlobal('devicePixelRatio', 2);
+    columnWidth = 600;
+    await open(1, vi.fn(), { size: [600, 20000] });
+    setNear(1, true);
+    await waitFor(() => expect(pdf.renders).toHaveLength(1));
+    const canvas = (pdf.renders[0] as { canvas: HTMLCanvasElement }).canvas;
+    expect(canvas.height).toBeLessThanOrEqual(32767);
+    expect(canvas.width).toBeLessThanOrEqual(32767);
+    expect(canvas.width * canvas.height).toBeLessThanOrEqual(2 ** 25);
+    expect(canvas.height).toBeGreaterThan(30000);
+    expect(canvas.width / canvas.height).toBeCloseTo(600 / 20000, 3);
+    expect(screen.getByTestId('pdf-page-1').style.aspectRatio).toBe(`1 / ${20000 / 600}`);
+  });
+
+  // A phone's browser backs far less canvas than a desktop's: pdf.js's own viewer drops its limit to
+  // 5 MP on Android and iOS for this reason. Fitted to a 390px column at 2x, this page wanted about
+  // 20 MP, under the desktop limit, and a phone drew it blank or killed the tab.
+  it("holds a tall page to a phone's smaller canvas limit, keeping its proportions", async () => {
+    const ua = vi
+      .spyOn(navigator, 'userAgent', 'get')
+      .mockReturnValue(
+        'Mozilla/5.0 (Linux; Android 15; SM-S931B) AppleWebKit/537.36 Chrome/142.0 Mobile',
+      );
+    try {
+      vi.stubGlobal('devicePixelRatio', 2);
+      columnWidth = 390;
+      await open(1, vi.fn(), { size: [600, 20000] });
+      setNear(1, true);
+      await waitFor(() => expect(pdf.renders).toHaveLength(1));
+      const canvas = (pdf.renders[0] as { canvas: HTMLCanvasElement }).canvas;
+      expect(canvas.width * canvas.height).toBeLessThanOrEqual(5_242_880);
+      expect(canvas.width * canvas.height).toBeGreaterThan(5_000_000);
+      expect(canvas.width / canvas.height).toBeCloseTo(600 / 20000, 2);
+    } finally {
+      ua.mockRestore();
+    }
+  });
+
+  it('keeps the desktop limit for the same page and column on a desktop browser', async () => {
+    vi.stubGlobal('devicePixelRatio', 2);
+    columnWidth = 390;
+    await open(1, vi.fn(), { size: [600, 20000] });
+    setNear(1, true);
+    await waitFor(() => expect(pdf.renders).toHaveLength(1));
+    const canvas = (pdf.renders[0] as { canvas: HTMLCanvasElement }).canvas;
+    // 390 css px at 2x is 780 x 26000: under 2^25, so nothing is cut.
+    expect(canvas.width).toBe(780);
+    expect(canvas.height).toBe(26000);
+  });
+
+  it('offers a Download beside a page it could not draw', async () => {
+    const onDownload = vi.fn();
+    const { onError } = await open(3, vi.fn(), { failPages: [2], onDownload });
+    setNear(2, true);
+    const page = screen.getByTestId('pdf-page-2');
+    await waitFor(() => expect(page.textContent).toContain('Could not draw this page'));
+    fireEvent.click(screen.getByTestId('pdf-page-download-2'));
+    expect(onDownload).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('reports a document none of whose pages can be drawn, once', async () => {
+    const { onError } = await open(2, vi.fn(), { failPages: [1, 2] });
+    setNear(1, true);
+    await waitFor(() =>
+      expect(screen.getByTestId('pdf-page-1').textContent).toContain('Could not draw this page'),
+    );
+    // One page of two is not the document: the other may still draw.
+    expect(onError).not.toHaveBeenCalled();
+    setNear(2, true);
+    await waitFor(() => expect(onError).toHaveBeenCalledWith('failed'));
+    expect(onError).toHaveBeenCalledTimes(1);
   });
 
   it('draws nothing while the pane is hidden and has no width', async () => {

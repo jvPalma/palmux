@@ -49,10 +49,13 @@ const VIEWABLE = new Map<string, Viewable>([
   ['mov', entry('video', 'video/quicktime')],
 ]);
 
+// The extension of the file's own name: a dot in a folder (`v1.2/README`) is not one, and neither is
+// the leading dot of a dotfile (`.pdf` is a file named so, which the editor opens).
 const lookup = (path: string): Viewable | null => {
-  const dot = path.lastIndexOf('.');
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const dot = name.lastIndexOf('.');
   if (dot <= 0) return null;
-  return VIEWABLE.get(path.slice(dot + 1).toLowerCase()) ?? null;
+  return VIEWABLE.get(name.slice(dot + 1).toLowerCase()) ?? null;
 };
 
 /** What a browser can show this path as, or null when the name is not a viewable file. */

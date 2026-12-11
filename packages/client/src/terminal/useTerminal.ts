@@ -99,6 +99,8 @@ export interface UseTerminalResult {
   syncCursor: () => void;
   /** Forget every tracked OSC 8 range — call alongside `Terminal.reset()`. */
   clearLinks: () => void;
+  /** Forget the OSC 133 output range — call alongside `Terminal.reset()`. */
+  clearOutputZone: () => void;
 }
 
 export function useTerminal(params: UseTerminalParams): UseTerminalResult {
@@ -551,6 +553,11 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
   // Stable: the socket effect in TerminalPane lists this as a dependency, and a
   // fresh arrow per render would reopen the WebSocket on every render.
   const clearLinks = useCallback(() => osc8Ref.current.clear(), []);
+  // Stable for the same reason.
+  const clearOutputZone = useCallback(() => {
+    outStartRef.current = null;
+    outEndRef.current = null;
+  }, []);
 
   return {
     ref,
@@ -576,6 +583,12 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
      * marker per range rather than a number; this only closes the reset case.
      */
     clearLinks,
+    /**
+     * Forget the OSC 133 output range. MUST be called with `Terminal.reset()`, for the reason above:
+     * its rows are absolute too, so a range left from the previous session made Copy last command
+     * output and the phone's tap resolver read the next session's rows as that session's output.
+     */
+    clearOutputZone,
     /** Re-evaluate the focus-aware cursor (call when the pane's focus changes). */
     syncCursor: applyCursor,
   };

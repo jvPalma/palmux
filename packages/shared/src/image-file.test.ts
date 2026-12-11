@@ -64,6 +64,25 @@ describe('viewableKind', () => {
     }
   });
 
+  // The kind is the extension of the FILE's name. A dotfile such as `.pdf` has none, and a dot in
+  // a folder's name is no extension of the file inside it: both used to open a viewer on bytes it
+  // could not show, where the editor would have opened the file.
+  it('reads the extension from the last path component only', () => {
+    for (const p of [
+      '/work/.pdf',
+      '/work/.mp3',
+      '/work/.PNG',
+      '/work/v1.2/README',
+      '/a.pdf/notes',
+    ]) {
+      expect(viewableKind(p), p).toBeNull();
+      expect(viewableContentType(p), p).toBeNull();
+    }
+    expect(viewableKind('/work/.report.pdf')).toBe('pdf');
+    expect(viewableKind('/work/v1.2/clip.mp4')).toBe('video');
+    expect(viewableContentType('/work/.report.pdf')).toBe('application/pdf');
+  });
+
   it('gives each kind a content type', () => {
     expect(viewableContentType('a.pdf')).toBe('application/pdf');
     expect(viewableContentType('a.mp3')).toBe('audio/mpeg');

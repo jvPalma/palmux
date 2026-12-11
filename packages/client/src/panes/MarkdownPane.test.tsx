@@ -42,6 +42,22 @@ const iconPaths = (name: string): string | undefined => {
 
 const mdTab = (url?: string): TabMeta => ({ id: '0', kind: 'markdown', ...(url ? { url } : {}) });
 
+// A fetch answer the way the server sends a versioned one: the text, and the file's ETag in a header.
+const versioned = (body: string, etag: string) => ({
+  ok: true,
+  status: 200,
+  headers: new Headers({ etag }),
+  text: async () => body,
+  json: async () => ({}),
+});
+const notModified = () => ({
+  ok: false,
+  status: 304,
+  headers: new Headers(),
+  text: async () => '',
+  json: async () => ({}),
+});
+
 describe('document view', () => {
   it('fetches the path and renders it', async () => {
     fetchMock.mockResolvedValueOnce(textRes('# hello'));
@@ -331,6 +347,25 @@ describe('path in the header', () => {
     fireEvent.click(await screen.findByTestId('bc-menu-f:b.md'));
     expect(onOpenFile).toHaveBeenCalledWith('/docs/b.md');
   });
+
+  // The tab stays mounted when another is shown, and its crumb menu is portalled outside it.
+  it('closes an open crumb menu when the tab is hidden', async () => {
+    fetchMock.mockResolvedValueOnce(textRes('doc'));
+    const props = { tab: mdTab('/docs/a.md'), onChangePath: vi.fn(), onOpenFile: vi.fn() };
+    const { rerender } = render(<MarkdownPane {...props} visible />);
+    await screen.findByTestId('md-body');
+    fetchMock.mockImplementation((url: string) =>
+      Promise.resolve(
+        url.startsWith('/files/list')
+          ? jsonRes({ path: '/docs', parent: '/', entries: [] })
+          : errRes(404, 'no icons'),
+      ),
+    );
+    fireEvent.pointerDown(screen.getByTestId('bc-crumb-1'), { button: 0, ctrlKey: false });
+    await screen.findByRole('menu');
+    rerender(<MarkdownPane {...props} visible={false} />);
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+  });
 });
 
 // FilePane's Read view embeds this pane under a header of its own, which carries the path and
@@ -343,5 +378,194 @@ describe('embedded in a file pane', () => {
     expect(screen.getByTestId('markdown-pane').querySelector('.pane-header')).toBeNull();
     expect(screen.queryByTestId('md-size')).toBeNull();
     expect(screen.queryByTestId('md-refresh')).toBeNull();
+  });
+});
+
+describe('following the file on disk', () => {
+  let visibility: 'visible' | 'hidden';
+  let disk: { text: string; etag: string };
+  const checks = () =>
+    fetchMock.mock.calls.filter(
+      (c) => (c[1] as { headers?: Record<string, string> } | undefined)?.headers?.['if-none-match'],
+    );
+  const tick = (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  const mount = async (props: { fileEtags?: boolean; visible?: boolean } = {}) => {
+    const view = render(
+      <MarkdownPane
+        tab={mdTab('/docs/a.md')}
+        onChangePath={vi.fn()}
+        fileEtags
+        visible
+        {...props}
+      />,
+    );
+    await tick(0);
+    return view;
+  };
+
+  beforeEach(() => {
+    visibility = 'visible';
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibility,
+    });
+    vi.useFakeTimers();
+    disk = { text: 'v1', etag: '"e1"' };
+    fetchMock.mockImplementation(
+      async (_url: string, init?: { headers?: Record<string, string> }) =>
+        init?.headers?.['if-none-match'] === disk.etag
+          ? notModified()
+          : versioned(disk.text, disk.etag),
+    );
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (document as { visibilityState?: unknown }).visibilityState;
+  });
+
+  it('re-renders an external change in place: no loading state, the same scroller', async () => {
+    await mount();
+    expect(screen.getByTestId('md-body')).toHaveTextContent('v1');
+    const scroller = screen.getByTestId('md-scroll');
+    scroller.scrollTop = 120;
+    // The first check asks about the version the document was read at.
+    await tick(0);
+    expect(checks().at(-1)?.[1]).toEqual({
+      headers: { 'if-none-match': '"e1"' },
+      signal: expect.any(AbortSignal),
+    });
+    disk = { text: 'v2', etag: '"e2"' };
+    let sawLoading = false;
+    const watch = new MutationObserver(() => {
+      if (screen.queryByText('Loading…')) sawLoading = true;
+    });
+    watch.observe(document.body, { childList: true, subtree: true });
+    await tick(2000);
+    watch.disconnect();
+    expect(screen.getByTestId('md-body')).toHaveTextContent('v2');
+    expect(sawLoading).toBe(false);
+    expect(screen.getByTestId('md-scroll')).toBe(scroller);
+    expect(scroller.scrollTop).toBe(120);
+    // The next check is about the new version.
+    await tick(2000);
+    expect(checks().at(-1)?.[1]).toEqual({
+      headers: { 'if-none-match': '"e2"' },
+      signal: expect.any(AbortSignal),
+    });
+  });
+
+  it('draws nothing when the version moved but the text did not', async () => {
+    await mount();
+    const body = screen.getByTestId('md-body');
+    const before = body.innerHTML;
+    // A marker the renderer would not write: if the pane redrew, it would be gone.
+    body.setAttribute('data-kept', 'yes');
+    disk = { text: 'v1', etag: '"e2"' };
+    await tick(2000);
+    expect(screen.getByTestId('md-body')).toHaveAttribute('data-kept', 'yes');
+    expect(screen.getByTestId('md-body').innerHTML).toBe(before);
+    await tick(2000);
+    expect(checks().at(-1)?.[1]).toEqual({
+      headers: { 'if-none-match': '"e2"' },
+      signal: expect.any(AbortSignal),
+    });
+  });
+
+  it('leaves the document alone for a 304, a failed answer and a network error', async () => {
+    await mount();
+    const body = screen.getByTestId('md-body');
+    body.setAttribute('data-kept', 'yes');
+    await tick(2000); // 304
+    fetchMock.mockImplementation(async () => errRes(404, 'not found'));
+    await tick(2000);
+    fetchMock.mockImplementation(async () => {
+      throw new Error('offline');
+    });
+    await tick(4000);
+    expect(screen.getByTestId('md-body')).toHaveAttribute('data-kept', 'yes');
+    expect(screen.queryByTestId('md-error')).toBeNull();
+  });
+
+  it('asks nothing while hidden or without the capability, and asks at once when shown', async () => {
+    const view = await mount({ visible: false });
+    await tick(30_000);
+    expect(checks()).toHaveLength(0);
+    view.rerender(
+      <MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} fileEtags visible />,
+    );
+    await tick(0);
+    expect(checks()).toHaveLength(1);
+    view.unmount();
+    fetchMock.mockClear();
+    await mount({ fileEtags: false });
+    await tick(30_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1); // the load itself, with no condition
+    expect(fetchMock.mock.calls[0]).toEqual([`/md-file?path=${encodeURIComponent('/docs/a.md')}`]);
+  });
+
+  it('drops the answer of a check sent before the pane was hidden and shown again', async () => {
+    const view = await mount();
+    const held: (() => void)[] = [];
+    const holdNext = () =>
+      fetchMock.mockImplementationOnce(
+        (_url: string, init?: { headers?: Record<string, string> }) =>
+          new Promise((resolve) => {
+            // The answer the server gave when the request arrived.
+            const snapshot =
+              init?.headers?.['if-none-match'] === disk.etag
+                ? notModified()
+                : versioned(disk.text, disk.etag);
+            held.push(() => resolve(snapshot));
+          }),
+      );
+    holdNext();
+    disk = { text: 'v2', etag: '"e2"' };
+    await tick(2000);
+    expect(held).toHaveLength(1);
+    view.rerender(
+      <MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} fileEtags visible={false} />,
+    );
+    disk = { text: 'v3', etag: '"e3"' };
+    holdNext();
+    view.rerender(
+      <MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} fileEtags visible />,
+    );
+    await tick(0);
+    expect(held).toHaveLength(2);
+    // The first answer belongs to a run that is over.
+    await act(async () => held[0]?.());
+    await tick(0);
+    expect(screen.getByTestId('md-body')).toHaveTextContent('v1');
+    await act(async () => held[1]?.());
+    await tick(0);
+    expect(screen.getByTestId('md-body')).toHaveTextContent('v3');
+  });
+
+  // A tab that moves to another document still reads "ready" for the render in which it moved: the
+  // watch for the new path starts then, and must not ask about the document that was left.
+  it('asks nothing about the document it left when it moves to another one', async () => {
+    const view = await mount();
+    const from = fetchMock.mock.calls.length;
+    view.rerender(
+      <MarkdownPane tab={mdTab('/docs/b.md')} onChangePath={vi.fn()} fileEtags visible />,
+    );
+    await tick(0);
+    await tick(2000);
+    const urls = fetchMock.mock.calls.slice(from).map((c) => c[0] as string);
+    expect(urls.filter((u) => u.includes('a.md'))).toEqual([]);
+    expect(urls.filter((u) => u.includes('b.md')).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByTestId('md-body')).toHaveTextContent('v1');
+  });
+
+  it('does not check a document it has not shown yet, or the roots browser', async () => {
+    fetchMock.mockImplementation(async () =>
+      jsonRes({ dir: null, root: null, dirs: [], files: [] }),
+    );
+    render(<MarkdownPane tab={mdTab()} onChangePath={vi.fn()} fileEtags visible />);
+    await tick(30_000);
+    expect(checks()).toHaveLength(0);
   });
 });

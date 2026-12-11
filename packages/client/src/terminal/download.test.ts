@@ -73,7 +73,25 @@ describe('downloadLiteral', () => {
     expect(saved).toEqual(['report[1].zip']);
   });
 
-  it('saves nothing from a legacy server that answers the unknown path with the app shell', async () => {
+  // The marker checks the answer, not the name it suggests: the file the user asked for is saved
+  // under its own name, whatever a proxy or an older route put in the disposition.
+  it('saves a marked answer under the name of the path asked for, not the one the answer suggests', async () => {
+    const { saved } = stub(
+      new Response('bytes', {
+        headers: {
+          'x-palmux-literal': '1',
+          'content-disposition': 'attachment; filename="index.html"',
+        },
+      }),
+    );
+    expect(await downloadLiteral('/work/report[1].zip')).toBeNull();
+    expect(saved).toEqual(['report[1].zip']);
+  });
+
+  // An unmarked 200 is the app shell a server without the route answers, or something between the
+  // two rewrote the answer. Neither says a restart would help: that advice belongs to a missing
+  // `fileViewers` capability, which FilePane reads before it offers a Download at all.
+  it('saves nothing from an answer without the marker, and says it could not be verified', async () => {
     const { saved } = stub(
       new Response('<!doctype html><title>palmux</title>', {
         status: 200,
@@ -81,7 +99,8 @@ describe('downloadLiteral', () => {
       }),
     );
     const error = await downloadLiteral('/work/report.zip');
-    expect(error).toMatch(/restart/);
+    expect(error).toBe("Download failed — the server's answer could not be verified");
+    expect(error).not.toMatch(/restart/i);
     expect(saved).toEqual([]);
   });
 
@@ -94,5 +113,21 @@ describe('downloadLiteral', () => {
   it('reports an unreachable server', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new TypeError('network'))));
     expect(await downloadLiteral('/work/a.zip')).toBe('Download failed — server unreachable');
+  });
+
+  // The headers can arrive and the body still fail (the server died mid-file, the link dropped).
+  // That has to come back as a message, not a rejection nobody catches, and nothing is saved.
+  it('reports a body that fails after a marked answer, and saves nothing', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('first bytes'));
+        controller.error(new Error('connection reset'));
+      },
+    });
+    const { saved } = stub(new Response(body, { headers: { 'x-palmux-literal': '1' } }));
+    expect(await downloadLiteral('/work/big.iso')).toBe(
+      'Download failed — the transfer was interrupted',
+    );
+    expect(saved).toEqual([]);
   });
 });
