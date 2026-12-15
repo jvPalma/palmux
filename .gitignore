@@ -2,6 +2,7 @@
 node_modules/
 
 # Build output
+native/target/
 packages/*/dist/
 dist/
 *.tsbuildinfo

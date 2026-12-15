@@ -1,26 +1,31 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULT_APP_CONFIG, type AppConfig } from './app-config';
 import { createSessionRegistry, type SessionRegistry } from './server';
 import { createTabsStore, memoryGroupsStore, memoryTabsStore, type TabsStore } from './tabs-store';
-import { memoryRestoreStore } from './session-restore';
+import { createHintStore, memoryRestoreStore, type HintStore } from './session-restore';
 
 const cfg: AppConfig = { ...DEFAULT_APP_CONFIG, fontDirs: [] };
 
 // PTYs spawned here are real shells — track registries so afterAll reaps them.
 const registries: SessionRegistry[] = [];
-// A memory restore store, always: with the default the registry reads the REAL
-// <configDir>/sessions/, so a live palmux writing a snapshot mid-run decided
-// whether this file passed.
+let hintStore: HintStore | undefined;
+// Isolate both snapshots and tty hints: registry startup reads the former
+// and sweeps the latter under the real config directory if left to defaults.
 const make = (store: TabsStore = memoryTabsStore(), groupsStore = memoryGroupsStore()) => {
-  const r = createSessionRegistry(cfg, store, groupsStore, undefined, memoryRestoreStore());
+  const hints = (hintStore ??= createHintStore(mkdtempSync(join(tmpdir(), 'palmux-tabs-hints-'))));
+  const r = createSessionRegistry(cfg, store, groupsStore, undefined, memoryRestoreStore(), hints);
   registries.push(r);
   return r;
 };
 afterAll(() => {
-  for (const r of registries) for (const id of r.ids()) r.kill(id);
+  try {
+    for (const r of registries) for (const id of r.ids()) r.kill(id);
+  } finally {
+    if (hintStore) rmSync(hintStore.dir(), { recursive: true, force: true });
+  }
 });
 
 describe('tab registry — kinds and metadata', () => {

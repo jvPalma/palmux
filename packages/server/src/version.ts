@@ -1,11 +1,12 @@
-// Runtime version identity: the package version plus a best-effort short git SHA.
-// Read once at module load. In the bundled/no-git runtime the SHA is simply
-// omitted (git call fails silently), leaving the bare package version.
+// Bundles embed the release version so they need neither a manifest nor git at runtime.
+// Source runs read the package version and append a best-effort short git SHA.
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+declare const __PALMUX_VERSION__: string;
 
 function readPackageVersion(): string {
   try {
@@ -36,8 +37,12 @@ function readGitSha(): string {
   }
 }
 
-const pkgVersion = readPackageVersion();
-const gitSha = readGitSha();
+function sourceVersion(): string {
+  const pkgVersion = readPackageVersion();
+  const gitSha = readGitSha();
+  return gitSha ? `${pkgVersion}+${gitSha}` : pkgVersion;
+}
 
 /** Build version, e.g. `2.0.0+ab12cd3` (source with git) or `2.0.0` (bundle). */
-export const APP_VERSION: string = gitSha ? `${pkgVersion}+${gitSha}` : pkgVersion;
+export const APP_VERSION: string =
+  typeof __PALMUX_VERSION__ === 'string' ? __PALMUX_VERSION__ : sourceVersion();

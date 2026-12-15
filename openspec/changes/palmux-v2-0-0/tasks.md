@@ -33,19 +33,22 @@ Conventions for every task:
 
 - [x] 1.1 Archive the finished `palmux-cli-commands` change with `openspec archive palmux-cli-commands --yes`. Verify `openspec/specs/palmux-cli/spec.md` exists, `openspec validate --specs` passes, and `openspec validate palmux-v2-0-0 --strict` no longer reports that the `palmux-cli` delta's target spec is missing.
   - Receipt (2026-12-15): the CLI delta had no living target spec → archived to `../archive/2026-12-15-palmux-cli-commands/` and synced three specs → 45/45 living specs valid and strict v2 validation reports `issues: []`; `yarn typecheck` and `yarn lint` exit 0; scoped CLI tests 26/26. Archive smoke: independent review confirmed all 8 archived files match HEAD byte for byte and the new living CLI spec preserves all 11 requirements and 29 scenarios. Prior browser checks are in the archived `verify.md`; no new live run or full `yarn test` for this docs-only task.
-- [ ] 1.2 Create the scratch root: `S=$XDG_RUNTIME_DIR/palmux-v2; install -d -m 700 "$S" "$S/cfg" "$S/claude" "$S/tmux" "$S/dist"`, write `$S/env.sh` (Conventions) with mode 0600, and copy `~/.claude/settings.json` and `~/.claude/.credentials.json` into `$S/claude`. Verify `stat -c %a "$S"` prints `700` and `. $S/env.sh && env | grep -E '^PALMUX_(HOST|PORT|CONFIG_DIR|CLIENT_DIR)='` prints four lines and `PALMUX_NO_AUTH` is unset.
+- [x] 1.2 Create the scratch root: `S=$XDG_RUNTIME_DIR/palmux-v2; install -d -m 700 "$S" "$S/cfg" "$S/claude" "$S/tmux" "$S/dist"`, write `$S/env.sh` (Conventions) with mode 0600, and copy `~/.claude/settings.json` and `~/.claude/.credentials.json` into `$S/claude`. Verify `stat -c %a "$S"` prints `700` and `. $S/env.sh && env | grep -E '^PALMUX_(HOST|PORT|CONFIG_DIR|CLIENT_DIR)='` prints four lines and `PALMUX_NO_AUTH` is unset.
+  - Receipt (2026-12-15): no isolated runtime existed → created the owner-only scratch root and configured `127.0.0.1:44099` → `yarn typecheck` and `yarn lint` exit 0; scoped CLI tests 26/26, no full suite for this environment-only task. Smoke (GPT-6 Luna): root and four children mode 0700, `env.sh` mode 0600 and matches Conventions, all four variables correct, all three seeded runtime flags unset. The private config copies matched their sources at mode 0600 in a separate local check. No listener or service started.
 
 ## 2. PTY host (spec `pty-host`, `session-handoff`, `self-update`, terminal-images DA1; D1, D6)
 
-- [ ] 2.1 Create `packages/server/src/pty-host-protocol.ts`:
-  - `encodeFrame(kind, payload)` and a streaming `FrameDecoder` over `[u32 BE length][u8 kind][payload]` (max 8 MiB);
-  - `encodeData(kind, id, bytes)` / `decodeData` for kinds 2 (live) and 3 (ring), and `chunkRing(id, bytes)` (1 MiB chunks);
-  - the D1 control messages, every session-scoped one carrying `{id, gen}`, and `PTY_HOST_PROTOCOL = 1`.
+- [x] 2.1 Create `packages/server/src/pty-host-protocol.ts`:
+  - `encodeFrame(kind, payload)` and a streaming `FrameDecoder` over `[u32 BE length][u8 kind][payload]`; length includes the kind byte and excludes its own four bytes (1 byte through 8 MiB inclusive);
+  - `encodeData(kind, id, gen, bytes)` / `decodeData` (returns `{id, gen, bytes}`) for kinds 2 (live) and 3 (ring), and `chunkRing(id, gen, bytes)` (at most 1 MiB of raw bytes per chunk). Both codecs enforce D1's UTF-8 id and ASCII generation rules; do not decode the remaining bytes as text;
+  - the D1 control messages, including `renamed` and `renameFailed`, every session-scoped one carrying `{id, gen}`, and `PTY_HOST_PROTOCOL = 1`.
 
-  Add `packages/server/src/__fixtures__/pty-host-frames.json`: hex-encoded frames for every D1 message and edge case (`hello`; `spawn` with `restoreRingBytes`; `resize`; a ring chunk; `ringEnd`; `ready`; a live data frame with a 3-byte id; `welcome` with one live, one closing and one exited session; the protocol-mismatch `welcome` with no sessions; `spawned` with `cwdFallback`; `spawnFailed` for `id in use`; `exit` by code, by `SIGKILL` and by `SIG40`; `title`; `close`; `forget`; `rename`; `superseded`; `shutdown`), shared with the Rust tests in 2.3.
+  Add `packages/server/src/__fixtures__/pty-host-frames.json`: hex-encoded frames for every D1 message (`hello`; `spawn` with `restoreRingBytes`; `resize`; a ring chunk; `ringEnd`; `ready`; a live data frame with a 3-byte id; `welcome` with one live, one closing and one exited session; the protocol-mismatch `welcome` with no sessions; `spawned` with `cwdFallback`; `spawnFailed` for `id in use`; `exit` by code, by `SIGKILL` and by `SIG40`; `title`; `close`; `forget`; `rename`; `renamed`; `renameFailed`; `superseded`; `shutdown`), shared with the Rust tests in 2.3. Include valid kind-2 and kind-3 frames with the same id but different generations and non-UTF-8 raw bytes, and invalid frames with empty, truncated or invalid UTF-8 ids, truncated or malformed generations, or zero frame length.
 
-  Test `src/pty-host-protocol.test.ts`: round trip, a frame split across 1-byte chunks, two frames in one chunk, an 8 MiB frame accepted and one byte more rejected, an id of 255 bytes, a 3 MiB ring chunked into 3 frames and joined, every fixture decoded.
-- [ ] 2.2 Refactor `packages/server/src/pty.ts` to the D1 constructor:
+  Test `src/pty-host-protocol.test.ts`: decode and re-encode every valid fixture byte for byte and reject every invalid fixture. Test one-byte fragmentation, two frames in one chunk, bounds (255-byte id and 256-byte refusal, 8 MiB frame body and one-byte excess, 1 MiB raw ring chunk and one-byte excess), and byte-exact reassembly of a 3 MiB ring from three chunks. The host and client tests in 2.3 and 2.4 cover dispatch and ordering.
+
+  - Receipt (2026-12-15): added strict framing and generation-aware binary data, a shared byte-exact fixture, and scoped coverage of fragmentation, bounds and control validation. TypeScript: 116 codec tests pass. Rust fixture decoder: 43 codec tests pass. Independent GPT-6.3 Astra reviews passed after fixes; `yarn typecheck`, `yarn lint --format unix` (1,314 warnings, no errors), and the combined five-file server gate (279 tests) exited 0. Host dispatch and replay ordering still require 2.3 and 2.4.
+- [x] 2.2 Refactor `packages/server/src/pty.ts` to the D1 constructor:
   - `PtySessionInit` (with `trimmed`) and `spawnSession(opts: PtyOptions & {env})`;
   - move `restorableRing` from `session-restore.ts` (lines 203–216, with `ALT_SCREEN_RE`) to `pty.ts` as the exported `prepareRestoreRing`; update its caller in `server.ts` (around line 575) and its tests in `session-restore.test.ts` (lines 161–172);
   - `restoreCommand` typed through the transport 400 ms after creation;
@@ -62,6 +65,8 @@ Conventions for every task:
   - with the default it writes nothing.
 
   Scenarios "Restored tmux client with no window" (unit level), "A window is attached" (unit level).
+
+  - Receipt (2026-12-15): `PtySession` now takes an injected transport; `spawnSession` owns local spawning. The four targeted suites passed all 163 tests, including DA1 with and without an attachment, split and consecutive queries, the default-off path, and the same shell surviving an fd handoff across processes. GPT-6.3 Astra re-review passed. The combined five-file gate passed 279 tests in isolated `HOME`, `TMPDIR` and `PALMUX_CONFIG_DIR`; typecheck and lint exited 0. DA1 remains off by default; live browser/tmux integration belongs to 3.4. The registry test now injects a temporary hint store: a synthetic default-store hint was removed before the fixture fix and preserved byte-for-byte afterwards.
 - [ ] 2.3 Create the Rust workspace `native/` with one crate, `native/pty-host/` (D1, including "Rust engineering rules"):
   - `native/Cargo.toml`: `[workspace]` with `members = ["pty-host"]`, `resolver = "3"`, the `[workspace.lints]` of D1, and `[profile.release]` with `lto = true`, `strip = true`, `panic = "abort"`;
   - `native/clippy.toml`: `allow-unwrap-in-tests = true`, `allow-expect-in-tests = true`;
@@ -79,7 +84,7 @@ Conventions for every task:
   Both run inside `native/`, so rustup reads `native/rust-toolchain.toml`, and the output is `native/target/` (the workspace's target directory, which D1's lookup uses).
 
   Write each test before its code (red, then green). Rust tests:
-  - `proto` (rstest over the fixture file): every frame decodes to the same message and re-encodes to the same bytes. proptest: any message, split at any offsets, round-trips. A 255-byte id passes, and a 256-byte id is `FrameError::BadId`. A frame of 8 MiB + 1 byte is `FrameError::TooLong`;
+  - `proto` (rstest over the fixture file): decode and re-encode every valid fixture byte for byte and reject the same invalid fixtures as TypeScript. proptest: any valid message, split at any offsets, round-trips. Pin the id, frame-body and raw ring-chunk limits and their one-byte excess as in 2.1; a 256-byte id is `FrameError::BadId`, and an oversized frame body is `FrameError::TooLong`;
   - `scan` (proptest): `ESC[?1000;1006h` split at any offsets sets both modes. A mode outside `SYNCED_MODES` is ignored. OSC 0 and OSC 2 set the title with either terminator, BEL or ST;
   - `session` (integration, real PTYs):
     - spawning `/bin/sh -c 'echo hi; sleep 5'` answers `spawned` with a pid and streams `hi`;
@@ -95,12 +100,12 @@ Conventions for every task:
     - a second `hello` makes the host send `superseded` to the first connection and close it;
     - a `welcome` with two sessions sends each session's metadata, then its ring chunks and `ringEnd`, then `ready`, and bytes a session produces while the welcome is being written arrive once, after its own `ringEnd` (a session writing in a tight loop during the welcome; the concatenated ring and live bytes equal what the shell wrote);
     - a ring over 8 MiB (with `--scrollback-bytes 12582912`) is delivered whole;
-    - a restore ring sent as chunks before `spawn` is the start of the ring, and a `restoreRingBytes` that does not match the chunks answers `spawnFailed`;
+    - a restore ring sent as chunks before `spawn` is the start of the ring, and a `restoreRingBytes` that does not match the chunks answers `spawnFailed`. Interleave chunks for two generations of one id; a refused spawn spends only its own chunks and a retry starts empty for that pair. Disconnect and takeover both discard pending chunks from the old connection;
     - the idle exit fires after 60 s (`start_paused`);
     - a stale socket whose pid is dead is replaced;
     - a shell that exits while no server is connected is listed with its `exit` in the next `welcome`, and again in the one after until `forget` is sent;
     - a session being closed is listed with `closing: true`;
-    - `rename` re-keys a session and its output frames carry the new id;
+    - `rename` checks the live source pair and reserves the destination atomically. Assert `renamed` after old-id output and before new-id output and events. A dead, closing or mismatched source returns `renameFailed` with `source not live`; a destination already held, including by another generation, returns `id in use`. Neither refusal re-keys a session. Disconnect before the re-key and after the re-key but before acknowledgement delivery; the next inventory lists exactly one mapping for the shell. Obsolete live frames for a retired pair never reach its replacement;
     - another protocol gets a `welcome` with no sessions and no ring chunks and no `ready`, and only `shutdown` afterwards;
 
   Verify, all exit 0:
@@ -118,9 +123,10 @@ Conventions for every task:
 - [ ] 2.4 Create `packages/server/src/pty-host-client.ts` (depends on 2.1–2.3):
   - `hostBinary()`: the D1 lookup (`PALMUX_PTY_HOST=off`, an authoritative `PALMUX_PTY_HOST_BIN`, then the bundle and `<repo>/native/target/...` paths);
   - `connectPtyHost({port, configDir, scrollbackBytes, spawnHost?, binary?})`, in this order: (1) unless `PALMUX_PTY_HOST=off`, connect to the existing socket with its token; (2) only when none answers, look up the binary, call `spawnHost` (default: the D1 spawn line) and retry the connection for 5 s; (3) return `null` when there is no live host and no binary, or the start failed, and the caller uses `localPtyHost()` with the D1 log line;
-  - on `welcome` it branches on `protocol` at once (D1 "Protocol mismatch"): a different one sends `shutdown`, waits up to 5 s for the close and resolves `{incompatible: true}`; an equal one collects ring chunks and `ringEnd`, and resolves `sessions` on `ready`;
-  - `superseded` calls `onSuperseded` (never reconnects); the restore ring is sent as chunks before `spawn`;
-  - `transport(id, gen)` returns a `PtyTransport` with `fd = -1`, `pid` 0 until `spawned`, `onPid(cb)` with `{fresh}`, the D1 exit conversion to node-pty's `onExit` shape, and a streaming UTF-8 decoder; `ringFor(id, gen)` returns `{prefix, suffix}` (D1 "UTF-8 across the ring boundary"), the suffix pre-fed to that decoder.
+  - on `welcome` it branches on `protocol` at once (D1 "Protocol mismatch"): a different one sends `shutdown`, waits up to 5 s for the close and resolves `{incompatible: true}`; an equal one validates the advertised inventory and replay per D1. Resolve `sessions` only on `ready` after exactly `ringBytes` bytes and one `ringEnd` per pair, even for an empty ring. An invalid replay closes the connection and requests a fresh inventory from the same host, not a shutdown or cold restore;
+  - `superseded` calls `onSuperseded` (never reconnects); the restore ring is sent as chunks for the spawn's `{id, gen}` before `spawn`;
+  - `transport(id, gen)` returns a `PtyTransport` with `fd = -1`, `pid` 0 until `spawned`, `onPid(cb)` with `{fresh}`, the D1 exit conversion to node-pty's `onExit` shape, and a streaming UTF-8 decoder; `ringFor(id, gen)` returns `{prefix, suffix}` (D1 "UTF-8 across the ring boundary"), the suffix pre-fed to that decoder;
+  - match a rename reply to the pending `{id, gen, newId}`. On `renamed`, re-key the same transport and decoder synchronously before dispatching the next frame, without publishing a tab. On `renameFailed`, leave that transport unchanged and fail the reconciliation pass. Discard obsolete live data without routing by bare id.
 
   Create `pty-host-local.ts` (`localPtyHost()`, the same interface in-process over `spawnSession`, with today's JS close escalation).
 
@@ -135,12 +141,14 @@ Conventions for every task:
   - for the binary only: a host from `PALMUX_PTY_HOST_TEST_BIN` started with `--protocol-override 2` (compiled only under the `test-hooks` feature) resolves `{incompatible: true}` and exits after `shutdown`;
   - "First start": `spawnHost` is called once when no socket exists;
   - a live socket with `binary` returning null still connects (scenario "A self-update ships no binary");
-  - a second client supersedes the first, whose `onSuperseded` fires once.
+  - a second client supersedes the first, whose `onSuperseded` fires once;
+  - a synthetic host sends old-id output, `renamed`, new-id output and a new-id title or exit in one read, splitting a UTF-8 character across the two data frames: the existing decoder emits the character once and the event reaches the same transport. A later old-generation frame cannot reach a replacement;
+  - a synthetic host sends a valid empty ring, then in separate runs a wrong-generation chunk, excess or short replay, duplicate `ringEnd`, a chunk after `ringEnd` or early `ready`. Only the complete handshake becomes ready; the others publish no partial inventory and request a fresh handshake on the same host. Scenarios: "Output stays continuous across a rename", "A recycled id rejects old data" and "Incomplete replay is not published".
 - [ ] 2.5 Wire the registry and the boot (depends on 2.4), per D1:
   - terminal records gain `gen` (minted at creation, persisted in `tabs.json` by `tabs-store.ts`; an older server's parser drops the field on a rollback, which is harmless);
-  - `createSessionRegistry(cfg, …, host = localPtyHost())` replaces the `adopted` parameter; the registry has the states `connecting`, `reconnecting` and `ready`, and attaches wait (5 s) and terminal input is dropped while not `ready`;
+  - `createSessionRegistry(cfg, …, host = localPtyHost())` replaces the `adopted` parameter; the registry has the states `connecting`, `reconnecting` and `ready`. Gate data attaches, terminal input and control-socket inventories and mutations per D1 "Server boot order", including the retryable 1013 close for control sockets. Do not send an initial `sessions` frame or broadcast a partial pass;
   - `index.ts` boot order (D1 "Server boot order"): build the app and registry in `connecting`, `app.listen` (EADDRINUSE exits before any host contact), then `connectPtyHost` and Reconcile. Remove `index.ts`'s handoff import and its calls to `readHandoff`, `adoptSessions` and `restartViaHandoff`, and its signal handler for the handoff (`handoff.ts` itself goes in 2.6). `incompatible` starts a new host and restores from snapshots. `onSuperseded` logs and exits 1 without writing;
-  - Reconcile (D1), before dormant records are filtered (around line 424), the boot snapshot sweep and any id allocation: `exit` → exit + `forget`; `closing` → skipped; same `{id, gen}` → reattach (`answerDa1` as 3.4 leaves it); otherwise → recovered under the lowest free id with a `rename`, persisted at once. Reattached ttys are captured before the hint sweep;
+  - Reconcile (D1), before dormant records are filtered (around line 424), the boot snapshot sweep and any id allocation: `exit` → exit + `forget`; `closing` → skipped; same `{id, gen}` → reattach (`answerDa1` as 3.4 leaves it). For unmatched live shells, keep an unclaimed current id; otherwise reserve the lowest id not in the saved tabs, host inventory or pending destinations and request `rename`. Stage the new mapping only on its matching acknowledgement; persist and publish recovered records only after the pass commits. A refusal, unexpected reply, disconnect or 5 s acknowledgement timeout discards pending mappings and retries reconciliation against the same host's next valid inventory. Reattached ttys are captured before the hint sweep;
   - `spawnInto`: restore ring chunks + `spawn`, the mirror at once; the snapshot is forgotten only on `spawned`; `spawnFailed` keeps the record dormant with its snapshot, and the pane shows "Could not start the shell: <error>" with Reconnect; `hints.clear` and the tty capture run in `onPid` for a fresh spawn only;
   - `killTab` sends `close {id, gen}`; the JS escalation stays only in `localPtyHost()`;
   - `hostTransport` exits handled by the existing `onExit` path, followed by `forget`;
@@ -152,7 +160,8 @@ Conventions for every task:
   Tests in `src/tabs-registry.test.ts` (a fake `PtyHostClient` with controllable timers):
   - a host listing one session with the record's `gen` reattaches with its ring and spawns nothing;
   - a host session with no record (`restoreSessions: false`; a record lost to the 150 ms debounce) is recovered as a terminal, persisted, and not killed;
-  - a stale `tabs.json` where id 2 is an editor and the host lists terminal 2 with another `gen`: the editor is kept, the shell is recovered under a free id with a `rename`, and nothing is killed;
+  - saved tab 0 is an editor and the host lists unsaved live shells 0 and 1, in both inventory orders: the editor stays at 0, shell 1 keeps id 1 without a rename, and shell 0 recovers at id 2 only after `renamed`. Verify both PIDs and rings. Repeat with an additional conflicting shell and a closing inventory entry to check that pending destinations and closing ids stay reserved;
+  - a refused rename or lost acknowledgement publishes no intermediate inventory. Keep new control sockets behind the gate; on timeout or a mutation during reconnect, close the relevant control socket with 1013. Reconcile from a fresh inventory without replacing the live host, including when a committed rename is visible there but its reply never arrived. Scenarios: "Recovery reserves live shell ids" and "A rename reply is lost";
   - a `closing` session is not recovered;
   - an `exit` listed in `welcome` closes that tab and sends `forget`; a crash before `forget` (the fake lists it again) closes nothing twice;
   - a reattached session keeps its tty hint, and a fresh spawn clears it;

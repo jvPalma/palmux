@@ -7,7 +7,7 @@
 // replay recent output so a reconnecting client restores its screen.
 
 import { homedir } from 'node:os';
-import { adoptTransport, spawnTransport, type PtyTransport } from './pty-transport';
+import { spawnTransport, type PtyTransport } from './pty-transport';
 
 export interface PtyOptions {
   cols: number;
@@ -26,13 +26,19 @@ export interface PtyOptions {
     ring?: Buffer;
     command?: string;
   };
-  /**
-   * Where a program running in this shell may advertise its own restore command
-   * (session-restore.ts's hint channel). Exported as `$PALMUX_RESTORE_HINT_DIR`
-   * so a caller doesn't have to guess the config dir — the file within it is
-   * named after the caller's own tty.
-   */
-  hintDir?: string;
+}
+
+export interface PtySessionInit {
+  transport: PtyTransport;
+  cols: number;
+  rows: number;
+  scrollbackBytes?: number;
+  ring?: Buffer;
+  trimmed?: boolean;
+  modes?: [number, boolean][];
+  title?: string;
+  restoreCommand?: string;
+  answerDa1?: boolean;
 }
 
 /**
@@ -42,22 +48,6 @@ export interface PtyOptions {
  * it) would eat the line instead.
  */
 const RESTORE_DELAY_MS = 400;
-
-/**
- * Adopt an INHERITED pty master fd from a live handoff instead of spawning a new
- * shell — the running shell (and everything inside it) survives a server restart.
- */
-export interface AdoptOptions {
-  adoptFd: number;
-  adoptPid: number;
-  cols: number;
-  rows: number;
-  scrollbackBytes?: number;
-  /** Replay ring + terminal mode state carried across the handoff. */
-  ring?: Buffer;
-  modes?: [number, boolean][];
-  title?: string;
-}
 
 // Variables that tell a shell it is running *inside* a terminal multiplexer.
 // If the server was launched from within tmux/screen these leak into every
@@ -78,6 +68,49 @@ export function buildShellEnv(
   env['TERM_PROGRAM'] = 'palmux';
   if (hintDir) env['PALMUX_RESTORE_HINT_DIR'] = hintDir;
   return env;
+}
+
+// Alt-screen enter/leave. The restored ring is replayed as SCROLLBACK into a
+// fresh terminal, so it must not switch buffers: a `?1049h` mid-replay would put
+// the client in the alternate screen, and a later `?1049l` would then wipe
+// everything the replay had just drawn. Stripping them flattens a full-screen
+// app's last frame into ordinary scrollback — imperfect, but the restore command
+// repaints over it immediately, and the alternative is a blank terminal.
+const ALT_SCREEN_RE = /\x1b\[\?(?:1049|1047|47)[hl]/g;
+
+/** Prepare a persisted ring for replay into a freshly spawned terminal. */
+export function prepareRestoreRing(ring: Buffer): Buffer {
+  const flat = ring.toString('latin1').replace(ALT_SCREEN_RE, '');
+  if (!flat.trim()) return Buffer.alloc(0);
+  // The ring is RAW BYTES, so it round-trips through latin1; the marker is real
+  // text and has to be encoded as utf8 — sending it through latin1 too would
+  // truncate each box-drawing char to one byte and emit mojibake.
+  return Buffer.concat([
+    Buffer.from(flat, 'latin1'),
+    Buffer.from('\x1b[0m\r\n\x1b[2m── restored ──\x1b[0m\r\n', 'utf8'),
+  ]);
+}
+
+export function spawnSession(opts: PtyOptions & { env: NodeJS.ProcessEnv }): PtySession {
+  const cols = Math.max(1, opts.cols);
+  const rows = Math.max(1, opts.rows);
+  const shell = opts.shell || process.env['SHELL'] || '/bin/bash';
+  // Login shell (-l) so the user's full profile loads, like a native terminal.
+  const transport = spawnTransport(shell, ['-l'], {
+    cols,
+    rows,
+    cwd: opts.cwd || homedir(),
+    env: opts.env,
+  });
+  const { scrollbackBytes, restore } = opts;
+  return new PtySession({
+    transport,
+    cols,
+    rows,
+    ...(scrollbackBytes === undefined ? {} : { scrollbackBytes }),
+    ...(restore?.ring ? { ring: restore.ring } : {}),
+    ...(restore?.command ? { restoreCommand: restore.command } : {}),
+  });
 }
 
 /**
@@ -101,6 +134,9 @@ const TITLE_RE = /\x1b\][02];([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
 const SYNCED_MODES = new Set([25, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 2004]);
 const MODE_RE = /\x1b\[\?([\d;]+)([hl])/g;
 
+const DA1_RE = /(?:\x1b\[|\u009b)0?c/g;
+const DA1_REPLY = '\x1b[?62;4;9;22c';
+
 export class PtySession {
   private readonly pty: PtyTransport;
   // The ONE client currently owning this session (see `attach`). Output goes
@@ -121,13 +157,14 @@ export class PtySession {
   private readonly chunks: Buffer[] = [];
   private bufferedBytes = 0;
   private readonly maxBufferedBytes: number;
-  private trimmed = false;
+  private trimmed: boolean;
+  private da1Tail = '';
 
   cols: number;
   rows: number;
   alive = true;
   /** Last OSC 0/2 window title seen in the output stream ('' until one appears). */
-  title = '';
+  title: string;
   // Live values of SYNCED_MODES, scanned from the output stream. Appended to
   // every replay so a (re)connecting client's parser can't drift out of sync
   // when the enabling/disabling sequence was trimmed from the ring buffer —
@@ -137,48 +174,30 @@ export class PtySession {
   /** Pending restore-command write; cleared if the shell exits before it fires. */
   private restoreTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(opts: PtyOptions | AdoptOptions) {
-    this.cols = Math.max(1, opts.cols);
-    this.rows = Math.max(1, opts.rows);
-    this.maxBufferedBytes = opts.scrollbackBytes ?? 512 * 1024;
-    if ('adoptFd' in opts) {
-      // Live handoff: the SAME shell keeps running behind an inherited master fd.
-      // Restore the replay ring + mode state so reattaching clients see no gap.
-      this.pty = adoptTransport(opts.adoptFd, opts.adoptPid);
-      if (opts.ring?.length) {
-        this.chunks.push(opts.ring);
-        this.bufferedBytes = opts.ring.length;
-      }
-      for (const [mode, on] of opts.modes ?? []) this.modeState.set(mode, on);
-      if (opts.title) this.title = opts.title;
-    } else {
-      const shell = opts.shell || process.env['SHELL'] || '/bin/bash';
-      // Login shell (-l) so the user's full profile loads, like a native terminal.
-      this.pty = spawnTransport(shell, ['-l'], {
-        cols: this.cols,
-        rows: this.rows,
-        cwd: opts.cwd || homedir(),
-        env: buildShellEnv(process.env, opts.hintDir),
-      });
-      // Cold-start restore. The ring goes in FIRST so it sits below everything
-      // the new shell prints, exactly like scrollback from before the restart.
-      const restoreRing = opts.restore?.ring;
-      if (restoreRing?.length) {
-        this.chunks.push(restoreRing);
-        this.bufferedBytes = restoreRing.length;
-      }
-      const command = opts.restore?.command;
-      if (command) {
-        this.restoreTimer = setTimeout(() => {
-          this.restoreTimer = null;
-          if (this.alive) this.write(`${command}\r`);
-        }, RESTORE_DELAY_MS);
-      }
+  constructor(init: PtySessionInit) {
+    this.pty = init.transport;
+    this.cols = Math.max(1, init.cols);
+    this.rows = Math.max(1, init.rows);
+    this.maxBufferedBytes = init.scrollbackBytes ?? 512 * 1024;
+    this.trimmed = init.trimmed ?? false;
+    this.title = init.title ?? '';
+    if (init.ring?.length) {
+      this.chunks.push(init.ring);
+      this.bufferedBytes = init.ring.length;
+    }
+    for (const [mode, on] of init.modes ?? []) this.modeState.set(mode, on);
+    const { restoreCommand, answerDa1 = false } = init;
+    if (restoreCommand) {
+      this.restoreTimer = setTimeout(() => {
+        this.restoreTimer = null;
+        if (this.alive) this.write(`${restoreCommand}\r`);
+      }, RESTORE_DELAY_MS);
     }
     this.pty.onData((data) => {
       const bytes = this.remember(data);
       this.scanTitle(data);
       this.scanModes(data);
+      if (answerDa1) this.replyToDa1(data);
       this.attachment?.onData(data, bytes);
     });
     this.pty.onExit((exitCode, signal) => {
@@ -219,6 +238,17 @@ export class PtySession {
       modes: [...this.modeState.entries()],
       title: this.title,
     };
+  }
+
+  private replyToDa1(data: string): void {
+    const tailLength = this.da1Tail.length;
+    const stream = this.da1Tail + data;
+    // The longest query is four characters. A match wholly in the tail was
+    // answered when its last character arrived.
+    this.da1Tail = stream.slice(-3);
+    for (const match of stream.matchAll(DA1_RE)) {
+      if (match.index + match[0].length > tailLength) this.write(DA1_REPLY);
+    }
   }
 
   private scanTitle(data: string): void {

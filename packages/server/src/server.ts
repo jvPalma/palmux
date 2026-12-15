@@ -64,7 +64,7 @@ import {
   secretEquals,
 } from './auth';
 import { configDir, loadExtraKeys, loadSettings, saveExtraKeys, saveSettings } from './config';
-import { PtySession } from './pty';
+import { buildShellEnv, prepareRestoreRing, spawnSession, type PtySession } from './pty';
 import { themeIdFrom, writeThemeExport } from './theme-export';
 import { APP_VERSION } from './version';
 import { discoverThemes, watchThemes } from './theme-files';
@@ -102,7 +102,6 @@ import {
   createHintStore,
   createRestoreStore,
   quoteArgv,
-  restorableRing,
   ttyOf,
   type HintStore,
   type RestoreStore,
@@ -572,7 +571,7 @@ export function createSessionRegistry(
     // and then typing a second command on top of it would be neither.
     const snap = restoreEnabled && !wanted ? restoreStore.load(id) : null;
     if (restoreEnabled && (snap || wanted)) restoreStore.forget(id);
-    const ring = snap?.ring ? restorableRing(Buffer.from(snap.ring, 'base64')) : undefined;
+    const ring = snap?.ring ? prepareRestoreRing(Buffer.from(snap.ring, 'base64')) : undefined;
     // Rendered here, not stored rendered: the snapshot keeps argv as an array so
     // quoting is applied at the last possible moment, by the one place that
     // knows the string is about to be typed into a shell.
@@ -588,13 +587,13 @@ export function createSessionRegistry(
     const pty = wireSession(
       id,
       rec,
-      new PtySession({
+      spawnSession({
         cols: 80,
         rows: 24,
         ...(cfg.shell ? { shell: cfg.shell } : {}),
         ...(snap?.cwd ? { cwd: snap.cwd } : cfg.cwd ? { cwd: cfg.cwd } : {}),
         scrollbackBytes: cfg.scrollbackBytes,
-        ...(restoreEnabled ? { hintDir: hints.dir() } : {}),
+        env: buildShellEnv(process.env, restoreEnabled ? hints.dir() : undefined),
         ...(restore ? { restore } : {}),
       }),
     );

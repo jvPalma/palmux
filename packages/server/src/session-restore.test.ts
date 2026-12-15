@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { prepareRestoreRing } from './pty';
 import {
   argvOf,
   captureProcess,
@@ -14,7 +15,6 @@ import {
   createRestoreStore,
   foregroundPid,
   quoteArgv,
-  restorableRing,
   ttyOf,
 } from './session-restore';
 
@@ -154,28 +154,28 @@ describe('captureProcess', () => {
   });
 });
 
-describe('restorableRing', () => {
+describe('prepareRestoreRing', () => {
   const ESC = '\x1b';
 
   it('strips alt-screen switches so the replay stays in the normal buffer', () => {
     // A `?1049h` mid-replay would put the client in the alternate screen, and
     // the matching `?1049l` would then wipe everything the replay just drew.
     const ring = Buffer.from(`before${ESC}[?1049hFULLSCREEN${ESC}[?1049lafter`, 'latin1');
-    const out = restorableRing(ring).toString('latin1');
+    const out = prepareRestoreRing(ring).toString('latin1');
     expect(out).not.toContain('1049');
     expect(out).toContain('beforeFULLSCREENafter');
   });
 
   it('closes any open SGR and marks where the old session ended', () => {
     // Decoded as utf8: the marker is TEXT, while the ring before it is raw bytes.
-    const out = restorableRing(Buffer.from(`${ESC}[31mred`, 'latin1')).toString('utf8');
+    const out = prepareRestoreRing(Buffer.from(`${ESC}[31mred`, 'latin1')).toString('utf8');
     expect(out).toContain('── restored ──');
     expect(out.indexOf(`${ESC}[0m`)).toBeGreaterThan(out.indexOf('red'));
   });
 
   it('is empty for a blank ring rather than emitting a lone marker', () => {
-    expect(restorableRing(Buffer.from('   \n', 'latin1'))).toHaveLength(0);
-    expect(restorableRing(Buffer.alloc(0))).toHaveLength(0);
+    expect(prepareRestoreRing(Buffer.from('   \n', 'latin1'))).toHaveLength(0);
+    expect(prepareRestoreRing(Buffer.alloc(0))).toHaveLength(0);
   });
 });
 

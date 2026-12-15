@@ -18,6 +18,7 @@
 
 import { spawn } from 'node:child_process';
 import { PtySession } from './pty';
+import { adoptTransport } from './pty-transport';
 
 export interface HandoffEntry {
   id: string;
@@ -132,8 +133,7 @@ export function adoptSessions(
       out.set(
         e.id,
         new PtySession({
-          adoptFd: FD_BASE + e.fdIndex,
-          adoptPid: e.pid,
+          transport: adoptTransport(FD_BASE + e.fdIndex, e.pid),
           cols: e.cols,
           rows: e.rows,
           scrollbackBytes,

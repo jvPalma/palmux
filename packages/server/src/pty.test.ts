@@ -1,5 +1,157 @@
-import { describe, it, expect } from 'vitest';
-import { buildShellEnv, PtySession } from './pty';
+import { describe, it, expect, vi } from 'vitest';
+import { buildShellEnv, PtySession, spawnSession } from './pty';
+import type { PtyTransport } from './pty-transport';
+
+function mockTransport() {
+  let onData: Parameters<PtyTransport['onData']>[0] = () => {};
+  let onExit: Parameters<PtyTransport['onExit']>[0] = () => {};
+  const transport = {
+    pid: 123,
+    fd: 3,
+    write: vi.fn<PtyTransport['write']>(),
+    resize: vi.fn<PtyTransport['resize']>(),
+    kill: vi.fn<PtyTransport['kill']>(),
+    onData: (cb) => {
+      onData = cb;
+    },
+    onExit: (cb) => {
+      onExit = cb;
+    },
+  } satisfies PtyTransport;
+  return {
+    transport,
+    emit: (data: string) => onData(data),
+    exit: () => onExit(0, null),
+  };
+}
+
+const DA1 = '\x1b[c';
+const DA1_ZERO = '\x1b[0c';
+const DA1_REPLY = '\x1b[?62;4;9;22c';
+
+describe('PtySession DA1', () => {
+  it('answers once with no client attached', () => {
+    const { transport, emit } = mockTransport();
+    new PtySession({ transport, cols: 80, rows: 24, answerDa1: true });
+    emit(DA1);
+    expect(transport.write.mock.calls).toEqual([[DA1_REPLY]]);
+  });
+
+  it('answers both forms with a client attached and preserves original output', () => {
+    const { transport, emit } = mockTransport();
+    const session = new PtySession({ transport, cols: 80, rows: 24, answerDa1: true });
+    const onData = vi.fn();
+    session.attach(
+      {},
+      'client',
+      onData,
+      () => {},
+      () => {},
+    );
+    const data = `before${DA1}${DA1_ZERO}after`;
+    emit(data);
+    expect(transport.write.mock.calls).toEqual([[DA1_REPLY], [DA1_REPLY]]);
+    expect(onData.mock.calls).toEqual([[data, Buffer.from(data)]]);
+    expect(session.ringBytes()).toEqual(Buffer.from(data));
+  });
+
+  it('answers consecutive C1 queries once each, even across chunk boundaries', () => {
+    const { transport, emit } = mockTransport();
+    new PtySession({ transport, cols: 80, rows: 24, answerDa1: true });
+    emit('\u009b0');
+    expect(transport.write).not.toHaveBeenCalled();
+    emit('c\u009bc');
+    expect(transport.write.mock.calls).toEqual([[DA1_REPLY], [DA1_REPLY]]);
+    emit('after');
+    expect(transport.write).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores secondary DA and nonzero primary parameters', () => {
+    const { transport, emit } = mockTransport();
+    new PtySession({ transport, cols: 80, rows: 24, answerDa1: true });
+    emit('\x1b[>c\x1b[1c\u009b>c\u009b1c');
+    expect(transport.write).not.toHaveBeenCalled();
+  });
+
+  it('does not answer unless enabled', () => {
+    const { transport, emit } = mockTransport();
+    new PtySession({ transport, cols: 80, rows: 24 });
+    emit(DA1 + DA1_ZERO);
+    expect(transport.write).not.toHaveBeenCalled();
+  });
+
+  it('answers queries split across chunks without answering from the retained tail again', () => {
+    const { transport, emit } = mockTransport();
+    new PtySession({ transport, cols: 80, rows: 24, answerDa1: true });
+    emit('\x1b[');
+    expect(transport.write).not.toHaveBeenCalled();
+    emit('c');
+    expect(transport.write.mock.calls).toEqual([[DA1_REPLY]]);
+    emit('');
+    emit('\x1b');
+    emit('[');
+    emit('0');
+    expect(transport.write.mock.calls).toEqual([[DA1_REPLY]]);
+    emit('c');
+    emit('after');
+    expect(transport.write.mock.calls).toEqual([[DA1_REPLY], [DA1_REPLY]]);
+  });
+
+  it('does not answer a query carried in the seed ring', () => {
+    const { transport, emit } = mockTransport();
+    const session = new PtySession({
+      transport,
+      cols: 80,
+      rows: 24,
+      answerDa1: true,
+      ring: Buffer.from(DA1 + '\x1b[0'),
+    });
+    emit('c');
+    expect(transport.write).not.toHaveBeenCalled();
+    expect(session.ringBytes()).toEqual(Buffer.from(DA1 + DA1_ZERO));
+  });
+});
+
+describe('PtySession restore state', () => {
+  it('resyncs a ring seeded as trimmed while retaining its raw bytes', () => {
+    const { transport } = mockTransport();
+    const ring = Buffer.from('partial\nkept\n');
+    const session = new PtySession({ transport, cols: 80, rows: 24, ring, trimmed: true });
+    expect(session.ringBytes()).toEqual(ring);
+    expect(session.snapshot()).toEqual(Buffer.from('kept\n'));
+  });
+
+  it('writes the restore command once after 400 ms and cancels it on exit', () => {
+    vi.useFakeTimers();
+    try {
+      const live = mockTransport();
+      const dead = mockTransport();
+      new PtySession({
+        transport: live.transport,
+        cols: 80,
+        rows: 24,
+        restoreCommand: 'echo live',
+      });
+      new PtySession({
+        transport: dead.transport,
+        cols: 80,
+        rows: 24,
+        restoreCommand: 'echo dead',
+      });
+      vi.advanceTimersByTime(399);
+      expect(live.transport.write).not.toHaveBeenCalled();
+      expect(dead.transport.write).not.toHaveBeenCalled();
+      dead.exit();
+      vi.advanceTimersByTime(1);
+      expect(live.transport.write.mock.calls).toEqual([['echo live\r']]);
+      vi.advanceTimersByTime(400);
+      expect(live.transport.write.mock.calls).toEqual([['echo live\r']]);
+      expect(dead.transport.write).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe('buildShellEnv', () => {
   it('strips multiplexer context so the shell is not seen as nested', () => {
@@ -40,7 +192,7 @@ describe('buildShellEnv', () => {
 
 describe('PtySession', () => {
   it('sizes the PTY to the one active client, ignoring evicted ones', () => {
-    const session = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
+    const session = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
     try {
       const c1 = {};
       const c2 = {};
@@ -62,7 +214,7 @@ describe('PtySession', () => {
   });
 
   it('onExit fires when the shell exits', async () => {
-    const session = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
+    const session = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
     let called = false;
     const exited = new Promise<void>((resolve) => {
       session.onExit(() => {
@@ -81,7 +233,7 @@ describe('PtySession', () => {
   }, 5000);
 
   it('a new attach takes over: the previous client is evicted and goes silent', async () => {
-    const session = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
+    const session = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
     try {
       const noop = (): void => {};
       const first: string[] = [];
@@ -109,7 +261,7 @@ describe('PtySession', () => {
   }, 5000);
 
   it('the SAME client reconnecting is an eviction, but not a takeover', () => {
-    const session = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
+    const session = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
     try {
       const noop = (): void => {};
       let sameClient: boolean | null = null;
@@ -125,7 +277,7 @@ describe('PtySession', () => {
   }, 5000);
 
   it('a DIFFERENT client is a real takeover', () => {
-    const session = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
+    const session = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
     try {
       const noop = (): void => {};
       let sameClient: boolean | null = null;
@@ -140,7 +292,7 @@ describe('PtySession', () => {
   }, 5000);
 
   it('an empty key never matches — an older client keeps takeover semantics', () => {
-    const session = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
+    const session = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
     try {
       const noop = (): void => {};
       let sameClient: boolean | null = null;
@@ -155,7 +307,7 @@ describe('PtySession', () => {
   }, 5000);
 
   it('the evicted client detaching does not tear down its successor', () => {
-    const session = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
+    const session = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
     try {
       const noop = (): void => {};
       const b = {};
@@ -175,7 +327,7 @@ describe('PtySession', () => {
   }, 5000);
 
   it('onExit listeners are independent of attach/detach', async () => {
-    const session = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
+    const session = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
     let attachExitCalled = false;
     const detach = session.attach(
       {},
@@ -209,7 +361,7 @@ describe('PtySession', () => {
 
 describe('idle tracking (emptySince, for idle-session eviction)', () => {
   it('is empty at construction, null while a client is attached, set again on drop', () => {
-    const session = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
+    const session = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
     try {
       // Dormant / never-attached → eligible for the idle sweep.
       expect(session.emptySince()).not.toBeNull();
@@ -232,7 +384,7 @@ describe('idle tracking (emptySince, for idle-session eviction)', () => {
 // and this is the assertion that stops the second `Buffer.from` coming back.
 describe('PtySession output chunks', () => {
   it('hands the listener the SAME buffer it appended to the replay ring', async () => {
-    const session = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
+    const session = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
     try {
       const seen: { text: string; bytes: Buffer }[] = [];
       session.attach(

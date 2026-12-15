@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as nodePty from 'node-pty';
-import { PtySession } from './pty';
+import { buildShellEnv, PtySession, spawnSession } from './pty';
+import { adoptTransport } from './pty-transport';
 import {
   adoptSessions,
   buildHandoff,
@@ -24,8 +25,8 @@ const until = async (pred: () => boolean, ms = 5000): Promise<void> => {
 
 describe('buildHandoff', () => {
   it('assigns sequential fd indices and skips dead sessions', () => {
-    const live = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
-    const dead = new PtySession({ shell: '/bin/sh', cols: 80, rows: 24 });
+    const live = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
+    const dead = spawnSession({ shell: '/bin/sh', cols: 80, rows: 24, env: buildShellEnv() });
     try {
       dead.kill();
       (dead as unknown as { alive: boolean }).alive = false;
@@ -98,8 +99,7 @@ describe('adopted PtySession state', () => {
     }) as nodePty.IPty & { fd: number };
     raw.pause();
     const adopted = new PtySession({
-      adoptFd: raw.fd,
-      adoptPid: raw.pid,
+      transport: adoptTransport(raw.fd, raw.pid),
       cols: 80,
       rows: 24,
       ring: Buffer.from('previous-scrollback\r\n', 'utf8'),
@@ -118,15 +118,19 @@ describe('adopted PtySession state', () => {
     }
   }, 15000);
 
-  it('recomputes smallest-client-wins from the reattaching clients, not the carried size', () => {
+  it('resizes for the active client rather than keeping the carried size', () => {
     const raw = nodePty.spawn('/bin/sh', [], {
       name: 'xterm-256color',
       cols: 80,
       rows: 24,
     }) as nodePty.IPty & { fd: number };
     raw.pause();
-    // Handed over at the previous process's aggregated size…
-    const adopted = new PtySession({ adoptFd: raw.fd, adoptPid: raw.pid, cols: 200, rows: 60 });
+    // Handed over at the previous process's size.
+    const adopted = new PtySession({
+      transport: adoptTransport(raw.fd, raw.pid),
+      cols: 200,
+      rows: 60,
+    });
     try {
       expect(adopted.cols).toBe(200);
       const a = {};

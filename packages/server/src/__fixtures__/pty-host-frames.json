@@ -1,0 +1,545 @@
+{
+  "valid": [
+    {
+      "name": "hello",
+      "hex": "00000069017b2274797065223a2268656c6c6f222c22746f6b656e223a2230303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030222c2270726f746f636f6c223a317d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "hello",
+          "token": "0000000000000000000000000000000000000000000000000000000000000000",
+          "protocol": 1
+        }
+      }
+    },
+    {
+      "name": "spawn with restore byte count",
+      "hex": "0000009e017b2274797065223a22737061776e222c226964223a22313233222c2267656e223a223031323361626364222c227368656c6c223a222f62696e2f7368222c22637764223a222f746d70222c22656e76223a7b2250415448223a222f7573722f62696e222c225445524d223a22787465726d227d2c22636f6c73223a38302c22726f7773223a32342c22726573746f726552696e674279746573223a347d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "spawn",
+          "id": "123",
+          "gen": "0123abcd",
+          "shell": "/bin/sh",
+          "cwd": "/tmp",
+          "env": {
+            "PATH": "/usr/bin",
+            "TERM": "xterm"
+          },
+          "cols": 80,
+          "rows": 24,
+          "restoreRingBytes": 4
+        }
+      }
+    },
+    {
+      "name": "resize",
+      "hex": "00000043017b2274797065223a22726573697a65222c226964223a22313233222c2267656e223a223031323361626364222c22636f6c73223a3132302c22726f7773223a34307d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "resize",
+          "id": "123",
+          "gen": "0123abcd",
+          "cols": 120,
+          "rows": 40
+        }
+      }
+    },
+    {
+      "name": "live data with a three-byte id",
+      "hex": "000000110203313233303132336162636400ff80fe",
+      "expected": {
+        "kind": 2,
+        "id": "123",
+        "gen": "0123abcd",
+        "bytesHex": "00ff80fe"
+      }
+    },
+    {
+      "name": "ring data for the same id with a different generation",
+      "hex": "0000001103033132333839616263646566feff0080",
+      "expected": {
+        "kind": 3,
+        "id": "123",
+        "gen": "89abcdef",
+        "bytesHex": "feff0080"
+      }
+    },
+    {
+      "name": "live UTF-8 id with leading BOM and decomposed text",
+      "hex": "00000015020befbbbf65cc81f09fa680206162636465663031",
+      "expected": {
+        "kind": 2,
+        "id": "﻿é🦀 ",
+        "gen": "abcdef01",
+        "bytesHex": ""
+      }
+    },
+    {
+      "name": "ring data with a 255-byte UTF-8 id",
+      "hex": "0000010a03fff09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680f09fa680e282ac3030303030303030ff",
+      "expected": {
+        "kind": 3,
+        "id": "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀€",
+        "gen": "00000000",
+        "bytesHex": "ff"
+      }
+    },
+    {
+      "name": "ring end",
+      "hex": "0000002f017b2274797065223a2272696e67456e64222c226964223a22313233222c2267656e223a223031323361626364227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "ringEnd",
+          "id": "123",
+          "gen": "0123abcd"
+        }
+      }
+    },
+    {
+      "name": "ready",
+      "hex": "00000011017b2274797065223a227265616479227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "ready"
+        }
+      }
+    },
+    {
+      "name": "welcome with live, closing, and exited sessions",
+      "hex": "00000230017b2274797065223a2277656c636f6d65222c2270726f746f636f6c223a312c2273657373696f6e73223a5b7b226964223a22313233222c2267656e223a223031323361626364222c22706964223a34322c22636f6c73223a38302c22726f7773223a32342c2272696e674279746573223a342c227472696d6d6564223a66616c73652c226d6f646573223a5b5b32352c747275655d2c5b313030362c66616c73655d5d2c227469746c65223a22636166c3a920f09fa680222c22636c6f73696e67223a66616c73657d2c7b226964223a22313234222c2267656e223a226162636465663031222c22706964223a34332c22636f6c73223a38302c22726f7773223a32342c2272696e674279746573223a302c227472696d6d6564223a66616c73652c226d6f646573223a5b5b32352c747275655d2c5b313030362c66616c73655d5d2c227469746c65223a22636166c3a920f09fa680222c22636c6f73696e67223a747275657d2c7b226964223a22313235222c2267656e223a223030303030303030222c22706964223a34342c22636f6c73223a38302c22726f7773223a32342c2272696e674279746573223a342c227472696d6d6564223a747275652c226d6f646573223a5b5b32352c747275655d2c5b313030362c66616c73655d5d2c227469746c65223a22636166c3a920f09fa680222c22636c6f73696e67223a66616c73652c2265786974223a7b22636f6465223a6e756c6c2c227369676e616c223a225349474b494c4c227d7d5d7d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "welcome",
+          "protocol": 1,
+          "sessions": [
+            {
+              "id": "123",
+              "gen": "0123abcd",
+              "pid": 42,
+              "cols": 80,
+              "rows": 24,
+              "ringBytes": 4,
+              "trimmed": false,
+              "modes": [
+                [25, true],
+                [1006, false]
+              ],
+              "title": "café 🦀",
+              "closing": false
+            },
+            {
+              "id": "124",
+              "gen": "abcdef01",
+              "pid": 43,
+              "cols": 80,
+              "rows": 24,
+              "ringBytes": 0,
+              "trimmed": false,
+              "modes": [
+                [25, true],
+                [1006, false]
+              ],
+              "title": "café 🦀",
+              "closing": true
+            },
+            {
+              "id": "125",
+              "gen": "00000000",
+              "pid": 44,
+              "cols": 80,
+              "rows": 24,
+              "ringBytes": 4,
+              "trimmed": true,
+              "modes": [
+                [25, true],
+                [1006, false]
+              ],
+              "title": "café 🦀",
+              "closing": false,
+              "exit": {
+                "code": null,
+                "signal": "SIGKILL"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "welcome with incompatible protocol",
+      "hex": "0000002e017b2274797065223a2277656c636f6d65222c2270726f746f636f6c223a322c2273657373696f6e73223a5b5d7d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "welcome",
+          "protocol": 2,
+          "sessions": []
+        }
+      }
+    },
+    {
+      "name": "spawned with cwd fallback",
+      "hex": "0000004b017b2274797065223a22737061776e6564222c226964223a22313233222c2267656e223a223031323361626364222c22706964223a34322c2263776446616c6c6261636b223a747275657d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "spawned",
+          "id": "123",
+          "gen": "0123abcd",
+          "pid": 42,
+          "cwdFallback": true
+        }
+      }
+    },
+    {
+      "name": "spawn failed for id in use",
+      "hex": "00000047017b2274797065223a22737061776e4661696c6564222c226964223a22313233222c2267656e223a223031323361626364222c226572726f72223a22696420696e20757365227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "spawnFailed",
+          "id": "123",
+          "gen": "0123abcd",
+          "error": "id in use"
+        }
+      }
+    },
+    {
+      "name": "exit by code zero",
+      "hex": "00000043017b2274797065223a2265786974222c226964223a22313233222c2267656e223a223031323361626364222c22636f6465223a302c227369676e616c223a6e756c6c7d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "exit",
+          "id": "123",
+          "gen": "0123abcd",
+          "code": 0,
+          "signal": null
+        }
+      }
+    },
+    {
+      "name": "exit by code",
+      "hex": "00000044017b2274797065223a2265786974222c226964223a22313233222c2267656e223a223031323361626364222c22636f6465223a31372c227369676e616c223a6e756c6c7d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "exit",
+          "id": "123",
+          "gen": "0123abcd",
+          "code": 17,
+          "signal": null
+        }
+      }
+    },
+    {
+      "name": "exit by SIGKILL",
+      "hex": "0000004b017b2274797065223a2265786974222c226964223a22313233222c2267656e223a223031323361626364222c22636f6465223a6e756c6c2c227369676e616c223a225349474b494c4c227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "exit",
+          "id": "123",
+          "gen": "0123abcd",
+          "code": null,
+          "signal": "SIGKILL"
+        }
+      }
+    },
+    {
+      "name": "exit by SIG40",
+      "hex": "00000049017b2274797065223a2265786974222c226964223a22313233222c2267656e223a223031323361626364222c22636f6465223a6e756c6c2c227369676e616c223a225349473430227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "exit",
+          "id": "123",
+          "gen": "0123abcd",
+          "code": null,
+          "signal": "SIG40"
+        }
+      }
+    },
+    {
+      "name": "title",
+      "hex": "00000042017b2274797065223a227469746c65222c226964223a22313233222c2267656e223a223031323361626364222c227469746c65223a22636166c3a920f09fa680227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "title",
+          "id": "123",
+          "gen": "0123abcd",
+          "title": "café 🦀"
+        }
+      }
+    },
+    {
+      "name": "close",
+      "hex": "0000002d017b2274797065223a22636c6f7365222c226964223a22313233222c2267656e223a223031323361626364227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "close",
+          "id": "123",
+          "gen": "0123abcd"
+        }
+      }
+    },
+    {
+      "name": "forget",
+      "hex": "0000002e017b2274797065223a22666f72676574222c226964223a22313233222c2267656e223a223031323361626364227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "forget",
+          "id": "123",
+          "gen": "0123abcd"
+        }
+      }
+    },
+    {
+      "name": "rename",
+      "hex": "0000003c017b2274797065223a2272656e616d65222c226964223a22313233222c2267656e223a223031323361626364222c226e65774964223a22313234227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "rename",
+          "id": "123",
+          "gen": "0123abcd",
+          "newId": "124"
+        }
+      }
+    },
+    {
+      "name": "renamed",
+      "hex": "0000003d017b2274797065223a2272656e616d6564222c226964223a22313233222c2267656e223a223031323361626364222c226e65774964223a22313234227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "renamed",
+          "id": "123",
+          "gen": "0123abcd",
+          "newId": "124"
+        }
+      }
+    },
+    {
+      "name": "rename failed",
+      "hex": "0000005c017b2274797065223a2272656e616d654661696c6564222c226964223a22313233222c2267656e223a223031323361626364222c226e65774964223a22313234222c226572726f72223a22736f75726365206e6f74206c697665227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "renameFailed",
+          "id": "123",
+          "gen": "0123abcd",
+          "newId": "124",
+          "error": "source not live"
+        }
+      }
+    },
+    {
+      "name": "rename failed for id in use",
+      "hex": "00000056017b2274797065223a2272656e616d654661696c6564222c226964223a22313233222c2267656e223a223031323361626364222c226e65774964223a22313234222c226572726f72223a22696420696e20757365227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "renameFailed",
+          "id": "123",
+          "gen": "0123abcd",
+          "newId": "124",
+          "error": "id in use"
+        }
+      }
+    },
+    {
+      "name": "superseded",
+      "hex": "00000016017b2274797065223a2273757065727365646564227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "superseded"
+        }
+      }
+    },
+    {
+      "name": "shutdown",
+      "hex": "00000014017b2274797065223a2273687574646f776e227d",
+      "expected": {
+        "kind": 1,
+        "control": {
+          "type": "shutdown"
+        }
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "zero frame length",
+      "hex": "00000000",
+      "layer": "frame",
+      "error": "frame length"
+    },
+    {
+      "name": "frame body exceeds 8 MiB",
+      "hex": "00800001",
+      "layer": "frame",
+      "error": "frame length"
+    },
+    {
+      "name": "unknown kind",
+      "hex": "00000001ff",
+      "layer": "frame",
+      "error": "frame kind"
+    },
+    {
+      "name": "truncated frame header",
+      "hex": "000000",
+      "layer": "frame",
+      "error": "truncated frame"
+    },
+    {
+      "name": "truncated frame body",
+      "hex": "000000030200",
+      "layer": "frame",
+      "error": "truncated frame"
+    },
+    {
+      "name": "missing id length",
+      "hex": "0000000102",
+      "layer": "data",
+      "error": "id"
+    },
+    {
+      "name": "empty id",
+      "hex": "0000000a02003031323361626364",
+      "layer": "data",
+      "error": "id"
+    },
+    {
+      "name": "truncated id",
+      "hex": "0000000403036162",
+      "layer": "data",
+      "error": "id"
+    },
+    {
+      "name": "invalid UTF-8 id",
+      "hex": "0000000c0202c0af3031323361626364",
+      "layer": "data",
+      "error": "UTF-8"
+    },
+    {
+      "name": "UTF-8 encoded surrogate id",
+      "hex": "0000000d0203eda0803031323361626364",
+      "layer": "data",
+      "error": "UTF-8"
+    },
+    {
+      "name": "truncated generation",
+      "hex": "0000000a03016130313233616263",
+      "layer": "data",
+      "error": "generation"
+    },
+    {
+      "name": "uppercase generation",
+      "hex": "0000000b0201613031323341424364",
+      "layer": "data",
+      "error": "generation"
+    },
+    {
+      "name": "high-bit byte in generation",
+      "hex": "0000000b02016130313233616263e4",
+      "layer": "data",
+      "error": "generation"
+    },
+    {
+      "name": "newline within generation",
+      "hex": "0000000b030161303132336162630a",
+      "layer": "data",
+      "error": "generation"
+    },
+    {
+      "name": "invalid UTF-8 in control JSON",
+      "hex": "00000036017b2274797065223a227469746c65222c226964223a22ff222c2267656e223a223031323361626364222c227469746c65223a22227d",
+      "layer": "control",
+      "error": "UTF-8"
+    },
+    {
+      "name": "malformed control JSON",
+      "hex": "00000002017b",
+      "layer": "control",
+      "error": "control JSON"
+    },
+    {
+      "name": "escaped lone surrogate in control id",
+      "hex": "00000030017b2274797065223a22636c6f7365222c226964223a225c7564383030222c2267656e223a223031323361626364227d",
+      "layer": "control",
+      "error": "id"
+    },
+    {
+      "name": "newline after control generation",
+      "hex": "0000002f017b2274797065223a22636c6f7365222c226964223a22313233222c2267656e223a2230313233616263645c6e227d",
+      "layer": "control",
+      "error": "generation"
+    },
+    {
+      "name": "empty destination id",
+      "hex": "00000039017b2274797065223a2272656e616d65222c226964223a22313233222c2267656e223a223031323361626364222c226e65774964223a22227d",
+      "layer": "control",
+      "error": "id"
+    },
+    {
+      "name": "exit with both code and signal",
+      "hex": "00000048017b2274797065223a2265786974222c226964223a22313233222c2267656e223a223031323361626364222c22636f6465223a302c227369676e616c223a225349474b494c4c227d",
+      "layer": "control",
+      "error": "exit status"
+    },
+    {
+      "name": "exit without code or signal",
+      "hex": "00000046017b2274797065223a2265786974222c226964223a22313233222c2267656e223a223031323361626364222c22636f6465223a6e756c6c2c227369676e616c223a6e756c6c7d",
+      "layer": "control",
+      "error": "exit status"
+    },
+    {
+      "name": "exit with an empty signal",
+      "hex": "00000044017b2274797065223a2265786974222c226964223a22313233222c2267656e223a223031323361626364222c22636f6465223a6e756c6c2c227369676e616c223a22227d",
+      "layer": "control",
+      "error": "exit status"
+    },
+    {
+      "name": "welcome with both exit code and signal",
+      "hex": "000000d1017b2274797065223a2277656c636f6d65222c2270726f746f636f6c223a312c2273657373696f6e73223a5b7b226964223a22313233222c2267656e223a223031323361626364222c22706964223a34322c22636f6c73223a38302c22726f7773223a32342c2272696e674279746573223a302c227472696d6d6564223a66616c73652c226d6f646573223a5b5d2c227469746c65223a22222c22636c6f73696e67223a66616c73652c2265786974223a7b22636f6465223a302c227369676e616c223a225349474b494c4c227d7d5d7d",
+      "layer": "control",
+      "error": "exit status"
+    },
+    {
+      "name": "welcome without exit code or signal in an exit record",
+      "hex": "000000cf017b2274797065223a2277656c636f6d65222c2270726f746f636f6c223a312c2273657373696f6e73223a5b7b226964223a22313233222c2267656e223a223031323361626364222c22706964223a34322c22636f6c73223a38302c22726f7773223a32342c2272696e674279746573223a302c227472696d6d6564223a66616c73652c226d6f646573223a5b5d2c227469746c65223a22222c22636c6f73696e67223a66616c73652c2265786974223a7b22636f6465223a6e756c6c2c227369676e616c223a6e756c6c7d7d5d7d",
+      "layer": "control",
+      "error": "exit status"
+    },
+    {
+      "name": "rename failed with an empty reason",
+      "hex": "0000004d017b2274797065223a2272656e616d654661696c6564222c226964223a22313233222c2267656e223a223031323361626364222c226e65774964223a22313234222c226572726f72223a22227d",
+      "layer": "control",
+      "error": "renameFailed.error"
+    },
+    {
+      "name": "rename failed with an unknown reason",
+      "hex": "00000052017b2274797065223a2272656e616d654661696c6564222c226964223a22313233222c2267656e223a223031323361626364222c226e65774964223a22313234222c226572726f72223a226f74686572227d",
+      "layer": "control",
+      "error": "renameFailed.error"
+    },
+    {
+      "name": "unknown control type",
+      "hex": "00000017017b2274797065223a226e6f74414d657373616765227d",
+      "layer": "control",
+      "error": "control type"
+    }
+  ]
+}

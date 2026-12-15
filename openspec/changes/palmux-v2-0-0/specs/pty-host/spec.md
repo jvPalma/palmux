@@ -36,6 +36,29 @@ When the server process ends for any reason, every shell SHALL keep running in t
 - **WHEN** the owner runs `systemctl --user restart palmux`
 - **THEN** every shell keeps its PID
 
+#### Scenario: Recovery reserves live shell ids
+- **WHEN** a saved editor claims id 0 and the host lists unsaved live shells at ids 0 and 1
+- **THEN** the editor stays at 0, shell 1 keeps its id, and shell 0 recovers at id 2 after the host confirms the rename, regardless of inventory order; both shells keep their PIDs and replay rings
+
+#### Scenario: A rename reply is lost
+- **WHEN** the connection drops before the server learns whether a recovery rename committed
+- **THEN** the server publishes no guessed mapping and reconnects to the same host. It keeps the committed id if the new inventory lists it, or reconciles again from the old id if the rename did not commit. The shell appears once, without restarting
+
+### Requirement: Session data stays with its shell
+The host and server SHALL route live and replay data by both session id and generation. A rename SHALL preserve output and event order across the change of id. Reattachment SHALL publish an inventory only after validating the complete replay of every advertised session.
+
+#### Scenario: A recycled id rejects old data
+- **WHEN** live data arrives for an earlier generation of an id that now belongs to another shell
+- **THEN** the receiver discards it without writing to the replacement shell or adding it to that shell's output
+
+#### Scenario: Output stays continuous across a rename
+- **WHEN** a UTF-8 character is split across old-id and new-id output in the same socket read, with the rename acknowledgement between the frames
+- **THEN** the same transport emits the character once and receives subsequent events under the new id
+
+#### Scenario: Incomplete replay is not published
+- **WHEN** the host sends an early `ready`, a wrong-generation replay chunk or a replay with the wrong byte count or terminator
+- **THEN** the server publishes no partial inventory and requests a fresh inventory from the same host without restarting its shells
+
 ### Requirement: Only one server talks to a host
 The PTY host SHALL serve one server connection at a time, authenticated by a token readable only by the owner, on a socket only the owner can reach. A second server SHALL take the connection over and the first SHALL be disconnected.
 

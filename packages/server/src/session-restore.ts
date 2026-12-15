@@ -194,27 +194,6 @@ export function captureProcess(
   };
 }
 
-// Alt-screen enter/leave. The restored ring is replayed as SCROLLBACK into a
-// fresh terminal, so it must not switch buffers: a `?1049h` mid-replay would put
-// the client in the alternate screen, and a later `?1049l` would then wipe
-// everything the replay had just drawn. Stripping them flattens a full-screen
-// app's last frame into ordinary scrollback — imperfect, but the restore command
-// repaints over it immediately, and the alternative is a blank terminal.
-const ALT_SCREEN_RE = /\x1b\[\?(?:1049|1047|47)[hl]/g;
-
-/** Prepare a persisted ring for replay into a freshly spawned terminal. */
-export function restorableRing(ring: Buffer): Buffer {
-  const flat = ring.toString('latin1').replace(ALT_SCREEN_RE, '');
-  if (!flat.trim()) return Buffer.alloc(0);
-  // The ring is RAW BYTES, so it round-trips through latin1; the marker is real
-  // text and has to be encoded as utf8 — sending it through latin1 too would
-  // truncate each box-drawing char to one byte and emit mojibake.
-  return Buffer.concat([
-    Buffer.from(flat, 'latin1'),
-    Buffer.from('\x1b[0m\r\n\x1b[2m── restored ──\x1b[0m\r\n', 'utf8'),
-  ]);
-}
-
 // ── The hint channel ─────────────────────────────────────────────────────────
 //
 // Some things cannot be read off a process, and the motivating one is exact

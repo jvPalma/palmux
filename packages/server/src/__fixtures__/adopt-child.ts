@@ -6,31 +6,38 @@
 // fd conflict — the whole point of the handoff is that the ORIGINAL owner is gone.
 
 import { writeFileSync } from 'node:fs';
+import { PtySession } from '../pty';
 import { adoptTransport } from '../pty-transport';
 
 const outPath = process.argv[2]!;
-const transport = adoptTransport(3, Number(process.env['ADOPT_PID'] ?? '0'));
-
-let got = '';
-transport.onData((d) => {
-  got += d;
+const session = new PtySession({
+  transport: adoptTransport(3, Number(process.env['ADOPT_PID'] ?? '0')),
+  cols: 80,
+  rows: 24,
 });
 
-setTimeout(() => transport.write('echo SURVIVED=$MARK\n'), 400);
+let got = '';
+const client = {};
+const noop = (): void => {};
+session.attach(
+  client,
+  'handoff-test',
+  (data) => {
+    got += data;
+  },
+  noop,
+  noop,
+);
+session.resizeClient(client, 100, 30);
+session.write('echo SURVIVED=$MARK; echo SIZE=$(stty size)\n');
 
-// Poll for the answer instead of guessing a settle time — a fixed timeout makes
-// this flaky on a loaded machine.
+// Poll for the shell's answers: neither value appears in the echoed command.
 const deadline = Date.now() + 8000;
 const tick = setInterval(() => {
   const sameShell = got.includes('SURVIVED=handoff-ok');
-  if (!sameShell && Date.now() < deadline) return;
+  const resized = got.includes('SIZE=30 100');
+  if (!(sameShell && resized) && Date.now() < deadline) return;
   clearInterval(tick);
-  let resized = true;
-  try {
-    transport.resize(100, 30);
-  } catch {
-    resized = false;
-  }
   writeFileSync(outPath, JSON.stringify({ sameShell, resized }));
   process.exit(0);
 }, 100);
