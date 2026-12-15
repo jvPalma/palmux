@@ -31,7 +31,8 @@ Conventions for every task:
 
 ## 1. Prerequisites
 
-- [ ] 1.1 Archive the finished `palmux-cli-commands` change with `openspec archive palmux-cli-commands --yes`. Verify `openspec/specs/palmux-cli/spec.md` exists, `openspec validate --specs` passes, and `openspec validate palmux-v2-0-0 --strict` no longer reports that the `palmux-cli` delta's target spec is missing.
+- [x] 1.1 Archive the finished `palmux-cli-commands` change with `openspec archive palmux-cli-commands --yes`. Verify `openspec/specs/palmux-cli/spec.md` exists, `openspec validate --specs` passes, and `openspec validate palmux-v2-0-0 --strict` no longer reports that the `palmux-cli` delta's target spec is missing.
+  - Receipt (2026-12-15): the CLI delta had no living target spec → archived to `../archive/2026-12-15-palmux-cli-commands/` and synced three specs → 45/45 living specs valid and strict v2 validation reports `issues: []`; `yarn typecheck` and `yarn lint` exit 0; scoped CLI tests 26/26. Archive smoke: independent review confirmed all 8 archived files match HEAD byte for byte and the new living CLI spec preserves all 11 requirements and 29 scenarios. Prior browser checks are in the archived `verify.md`; no new live run or full `yarn test` for this docs-only task.
 - [ ] 1.2 Create the scratch root: `S=$XDG_RUNTIME_DIR/palmux-v2; install -d -m 700 "$S" "$S/cfg" "$S/claude" "$S/tmux" "$S/dist"`, write `$S/env.sh` (Conventions) with mode 0600, and copy `~/.claude/settings.json` and `~/.claude/.credentials.json` into `$S/claude`. Verify `stat -c %a "$S"` prints `700` and `. $S/env.sh && env | grep -E '^PALMUX_(HOST|PORT|CONFIG_DIR|CLIENT_DIR)='` prints four lines and `PALMUX_NO_AUTH` is unset.
 
 ## 2. PTY host (spec `pty-host`, `session-handoff`, `self-update`, terminal-images DA1; D1, D6)
