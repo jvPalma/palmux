@@ -63,13 +63,21 @@ systemctl() {
   esac
 }
 
+blocked_pid=''
+replacement_pid=''
+replacement_base=''
 palmux_signal() {
   local child
   for child in "${children[@]}"; do
     if [[ $child == "$2" ]] && owned_job "$child"; then
       printf '%s %s\n' "$1" "$2" >> "$root/signals"
-      builtin kill "-$1" -- "$2"
-      return
+      if [[ $2 == "$blocked_pid" ]]; then return 1; fi
+      builtin kill "-$1" -- "$2" || return
+      if [[ $2 == "$replacement_pid" ]]; then
+        wait "$2" 2>/dev/null || true
+        record "$replacement_base" "$h3"
+      fi
+      return 0
     fi
   done
   fail "attempted to signal unowned PID $2"
@@ -81,7 +89,7 @@ host() {
   local dir=$1 port=$2 program=$3
   shift 3
   bash -c 'exec -a "$@"' _ "$program" bash -c \
-    'printf "test ) host\n" > /proc/self/comm; : > "$1"; while :; do :; done' \
+    'printf "test ) host\n" > /proc/self/comm; if [[ $3 == 44109 ]]; then trap "" TERM; fi; : > "$1"; while :; do :; done' \
     _ "$dir/run/ready-$port" --port "$port" --config-dir "$dir" "$@" &
   spawned=$!
   children+=("$spawned")
@@ -134,6 +142,21 @@ done
 for pid in "$h3" "$unrelated" "$duplicate"; do alive "$pid" || fail "stopped a foreign process"; done
 empty_files "$cfg/run/pty-host-"{44097,44098,44103,44104,44105,44106}.{pid,token,sock}
 [[ -f $other/run/pty-host-44101.pid ]] || fail "removed foreign host files"
+
+host "$cfg" 44108 palmux-pty-host; stuck=$spawned
+base="$cfg/run/pty-host-44108"
+record "$base" "$stuck"
+blocked_pid=$stuck
+if palmux_stop_pty_host "$cfg"; then fail "reported success for a live host"; fi
+alive "$stuck" && [[ -f $base.pid && -f $base.token && -f $base.sock ]] || fail "did not preserve live host files"
+blocked_pid=''
+replacement_pid=$stuck
+replacement_base=$base
+if palmux_stop_pty_host "$cfg"; then fail "reported cleanup across replacement startup"; fi
+await gone "$stuck"
+[[ $(<"$base.pid") == "$h3 "* && -f $base.token && -f $base.sock ]] || fail "removed replacement files"
+replacement_pid=''
+rm -- "$base."{pid,token,sock}
 
 # The same checkout can have two supervisors and two Node workers. Use a
 # relative config and a cwd with spaces for one, HOME's default for the other.

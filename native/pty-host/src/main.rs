@@ -109,9 +109,7 @@ async fn main() -> Result<()> {
     let mut sigterm = signal(SignalKind::terminate()).context("listen for SIGTERM")?;
     let (listener, run_files) = RunFiles::bind(&args.config_dir, args.port)?;
     let mut host = Host::new(args.protocol, args.scrollback_bytes);
-    let result = host
-        .serve(&listener, run_files.token(), &mut sigterm)
-        .await;
+    let result = host.serve(&listener, run_files.token(), &mut sigterm).await;
     drop(listener);
     host.close_sessions().await;
     // Do not deliberately give the shutdown requester EOF while the old host
@@ -179,22 +177,35 @@ impl InventoryEntry {
         SessionSink::new(
             move |event| {
                 match event {
-                    SessionEvent::Output(bytes) => forward(&mut outbox, |_, key| {
-                        proto::encode_data(FrameKind::Live, key, &bytes)
-                    }, &key),
-                    SessionEvent::Title(title) => forward(&mut outbox, |_, key| {
-                        proto::encode_host(&HostMsg::Title { key: key.clone(), title })
-                    }, &key),
+                    SessionEvent::Output(bytes) => forward(
+                        &mut outbox,
+                        |_, key| proto::encode_data(FrameKind::Live, key, &bytes),
+                        &key,
+                    ),
+                    SessionEvent::Title(title) => forward(
+                        &mut outbox,
+                        |_, key| {
+                            proto::encode_host(&HostMsg::Title {
+                                key: key.clone(),
+                                title,
+                            })
+                        },
+                        &key,
+                    ),
                     SessionEvent::Exit(status) => {
                         exited.store(true, Ordering::Relaxed);
                         life.live.fetch_sub(1, Ordering::Relaxed);
                         life.changed.notify_one();
-                        forward(&mut outbox, |_, key| {
-                            proto::encode_host(&HostMsg::Exit {
-                                key: key.clone(),
-                                status: exit_status(status),
-                            })
-                        }, &key);
+                        forward(
+                            &mut outbox,
+                            |_, key| {
+                                proto::encode_host(&HostMsg::Exit {
+                                    key: key.clone(),
+                                    status: exit_status(status),
+                                })
+                            },
+                            &key,
+                        );
                     }
                     SessionEvent::Barrier(_) => {
                         let new_id = rename
@@ -202,12 +213,16 @@ impl InventoryEntry {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .take();
                         if let Some(new_id) = new_id {
-                            forward(&mut outbox, |_, key| {
-                                proto::encode_host(&HostMsg::Renamed {
-                                    key: key.clone(),
-                                    new_id: new_id.clone(),
-                                })
-                            }, &key);
+                            forward(
+                                &mut outbox,
+                                |_, key| {
+                                    proto::encode_host(&HostMsg::Renamed {
+                                        key: key.clone(),
+                                        new_id: new_id.clone(),
+                                    })
+                                },
+                                &key,
+                            );
                             key.id = new_id;
                         }
                     }
@@ -264,19 +279,29 @@ struct Candidate {
 impl Candidate {
     async fn authenticate(stream: UnixStream, token: Arc<str>, protocol: u32) -> Option<Self> {
         let (mut reader, writer, outbox) = connection::split(stream);
-        let frame = timeout(HELLO_TIMEOUT, reader.next_frame()).await.ok()?.ok()??;
+        let frame = timeout(HELLO_TIMEOUT, reader.next_frame())
+            .await
+            .ok()?
+            .ok()??;
         if frame.kind != FrameKind::Control {
             return None;
         }
-        let ServerMsg::Hello { token: supplied, protocol: offered } =
-            proto::decode_server(&frame.payload).ok()?
+        let ServerMsg::Hello {
+            token: supplied,
+            protocol: offered,
+        } = proto::decode_server(&frame.payload).ok()?
         else {
             return None;
         };
         if supplied != *token {
             return None;
         }
-        Some(Self { reader, writer, outbox, compatible: offered.as_f64() == Some(f64::from(protocol)) })
+        Some(Self {
+            reader,
+            writer,
+            outbox,
+            compatible: offered.as_f64() == Some(f64::from(protocol)),
+        })
     }
 }
 
@@ -408,12 +433,24 @@ struct Replay {
 impl Replay {
     fn frames(self) -> impl Iterator<Item = Result<Vec<u8>, FrameError>> {
         std::iter::once_with(move || proto::encode_host(&self.welcome))
-            .chain(self.rings.into_iter().flat_map(|(key, ring)| ring_frames(key, ring)))
-            .chain(self.compatible.then_some(HostMsg::Ready).into_iter().map(|msg| proto::encode_host(&msg)))
+            .chain(
+                self.rings
+                    .into_iter()
+                    .flat_map(|(key, ring)| ring_frames(key, ring)),
+            )
+            .chain(
+                self.compatible
+                    .then_some(HostMsg::Ready)
+                    .into_iter()
+                    .map(|msg| proto::encode_host(&msg)),
+            )
     }
 }
 
-fn ring_frames(key: SessionKey, mut ring: Ring) -> impl Iterator<Item = Result<Vec<u8>, FrameError>> {
+fn ring_frames(
+    key: SessionKey,
+    mut ring: Ring,
+) -> impl Iterator<Item = Result<Vec<u8>, FrameError>> {
     let mut offset = 0;
     let mut end_sent = false;
     std::iter::from_fn(move || {
@@ -454,7 +491,12 @@ impl Host {
         }
     }
 
-    async fn serve(&mut self, listener: &UnixListener, token: &str, sigterm: &mut Signal) -> Result<()> {
+    async fn serve(
+        &mut self,
+        listener: &UnixListener,
+        token: &str,
+        sigterm: &mut Signal,
+    ) -> Result<()> {
         let token: Arc<str> = token.into();
         let mut authenticating = JoinSet::new();
         let mut active = None;
@@ -508,12 +550,20 @@ impl Host {
     }
 
     async fn activate(&mut self, candidate: Candidate) -> Option<Active> {
-        let Candidate { reader, writer, outbox, compatible } = candidate;
+        let Candidate {
+            reader,
+            writer,
+            outbox,
+            compatible,
+        } = candidate;
         let mut sessions = Vec::new();
         let mut rings = Vec::new();
         if compatible {
             for (id, entry) in &self.inventory {
-                let key = SessionKey { id: id.clone(), generation: entry.generation.clone() };
+                let key = SessionKey {
+                    id: id.clone(),
+                    generation: entry.generation.clone(),
+                };
                 let sink = entry.sink(key.clone(), outbox.clone(), &self.life);
                 let state = entry.control.snapshot(Some(sink)).await.ok()?;
                 sessions.push(HostSession {
@@ -532,7 +582,10 @@ impl Host {
             }
         }
         let replay = Replay {
-            welcome: HostMsg::Welcome { protocol: self.protocol.into(), sessions },
+            welcome: HostMsg::Welcome {
+                protocol: self.protocol.into(),
+                sessions,
+            },
             rings,
             compatible,
         };
@@ -550,7 +603,9 @@ impl Host {
     }
 
     fn entry(&self, key: &SessionKey) -> Option<&InventoryEntry> {
-        self.inventory.get(&key.id).filter(|entry| entry.generation == key.generation)
+        self.inventory
+            .get(&key.id)
+            .filter(|entry| entry.generation == key.generation)
     }
 
     /// Returns true only for an authenticated shutdown request.
@@ -573,18 +628,39 @@ impl Host {
         }
         match msg {
             ServerMsg::Hello { .. } => peer.outbox.close(),
-            ServerMsg::Spawn { key, shell, cwd, env, cols, rows, restore_ring_bytes } => {
+            ServerMsg::Spawn {
+                key,
+                shell,
+                cwd,
+                env,
+                cols,
+                rows,
+                restore_ring_bytes,
+            } => {
                 let restore_ring = peer.restore.take(&key);
                 let result = if restore_ring.len() != restore_ring_bytes {
                     Err("restore ring byte count mismatch".into())
                 } else {
-                    self.spawn(peer, &key, SpawnOptions {
-                        shell: shell.into(), cwd: cwd.into(), env, cols, rows, restore_ring,
-                        ring_capacity: self.scrollback_bytes,
-                    })
+                    self.spawn(
+                        peer,
+                        &key,
+                        SpawnOptions {
+                            shell: shell.into(),
+                            cwd: cwd.into(),
+                            env,
+                            cols,
+                            rows,
+                            restore_ring,
+                            ring_capacity: self.scrollback_bytes,
+                        },
+                    )
                 };
                 peer.send(match result {
-                    Ok((pid, cwd_fallback)) => HostMsg::Spawned { key, pid, cwd_fallback },
+                    Ok((pid, cwd_fallback)) => HostMsg::Spawned {
+                        key,
+                        pid,
+                        cwd_fallback,
+                    },
                     Err(error) => HostMsg::SpawnFailed { key, error },
                 });
             }
@@ -599,7 +675,10 @@ impl Host {
                 }
             }
             ServerMsg::Forget { key } => {
-                if self.entry(&key).is_some_and(|entry| entry.exited.load(Ordering::Relaxed)) {
+                if self
+                    .entry(&key)
+                    .is_some_and(|entry| entry.exited.load(Ordering::Relaxed))
+                {
                     self.inventory.remove(&key.id);
                 }
             }
@@ -635,21 +714,38 @@ impl Host {
         Ok(())
     }
 
-    fn spawn(&mut self, peer: &Active, key: &SessionKey, options: SpawnOptions) -> Result<(u32, bool), String> {
+    fn spawn(
+        &mut self,
+        peer: &Active,
+        key: &SessionKey,
+        options: SpawnOptions,
+    ) -> Result<(u32, bool), String> {
         if self.inventory.contains_key(&key.id) {
             return Err("id in use".into());
         }
         let exited = Arc::new(AtomicBool::new(false));
         let rename = Arc::new(Mutex::new(None));
-        let sink = make_sink(key.clone(), peer.outbox.clone(), &self.life, &exited, &rename);
+        let sink = make_sink(
+            key.clone(),
+            peer.outbox.clone(),
+            &self.life,
+            &exited,
+            &rename,
+        );
         // Start does not yield. On this runtime, the InventoryEntry and the
         // spawned reply are both installed before the actor can emit output.
         let started = session::start(options, Some(sink)).map_err(|error| error.to_string())?;
         self.life.live.fetch_add(1, Ordering::Relaxed);
-        self.inventory.insert(key.id.clone(), InventoryEntry {
-            generation: key.generation.clone(), pid: started.pid, control: started.control,
-            exited, rename,
-        });
+        self.inventory.insert(
+            key.id.clone(),
+            InventoryEntry {
+                generation: key.generation.clone(),
+                pid: started.pid,
+                control: started.control,
+                exited,
+                rename,
+            },
+        );
         Ok((started.pid, started.cwd_fallback))
     }
 
@@ -659,11 +755,17 @@ impl Host {
         // before it calls the decision. No other inventory work can interleave.
         let reserved = (!self.inventory.contains_key(new_id)).then(|| new_id.clone());
         let rename = Arc::clone(&entry.rename);
-        let committed = entry.control.barrier(RENAME_BARRIER, move || {
-            let Some(new_id) = reserved else { return false };
-            *rename.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(new_id);
-            true
-        }).await.map_err(|_| RenameFailure::SourceNotLive)?;
+        let committed = entry
+            .control
+            .barrier(RENAME_BARRIER, move || {
+                let Some(new_id) = reserved else { return false };
+                *rename
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(new_id);
+                true
+            })
+            .await
+            .map_err(|_| RenameFailure::SourceNotLive)?;
         if !committed {
             return Err(RenameFailure::IdInUse);
         }

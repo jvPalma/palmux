@@ -306,9 +306,10 @@ palmux_server_kind() {
     node|nodejs)
       script=${argv[1]-}
       kind=worker
-      if [[ $script == "$tsx/cli.mjs" || ( $script == --import && ${argv[2]-} == tsx ) ]]; then
+      if [[ $script == "$tsx/cli.mjs" ]]; then
+        script=${argv[2]-}
+      elif [[ $script == --import && ${argv[2]-} == tsx ]]; then
         script=${argv[3-]}
-        [[ ${argv[1]} == --import ]] || script=${argv[2]-}
       elif [[ $script == --require && ${argv[2]-} == "$tsx/preflight.cjs" &&
               ( ${argv[3]-} == --import || ${argv[3]-} == --loader ) &&
               ${argv[4]-} == file://*/tsx/dist/loader.mjs ]]; then
@@ -349,11 +350,20 @@ palmux_server_matches() {
 palmux_stop_unit_pid() {
   local wd pid state
   command -v systemctl >/dev/null 2>&1 || return 1
-  if ! wd=$(systemctl --user show palmux.service -p WorkingDirectory --value 2>/dev/null) || [[ -z $wd ]]; then
-    # An unavailable user bus is normal on a supervised install. But if
-    # systemd says the unit is enabled, don't guess when inspection fails.
+  if ! wd=$(systemctl --user show palmux.service -p WorkingDirectory --value 2>/dev/null); then
+    # An unavailable user bus is normal on a supervised install. If we can
+    # see a loaded or enabled unit despite the failed query, do not guess.
+    if state=$(systemctl --user show palmux.service -p LoadState --value 2>/dev/null); then
+      [[ $state == not-found ]] && return 1
+      return 2
+    fi
     systemctl --user is-enabled --quiet palmux.service 2>/dev/null && return 2
     return 1
+  fi
+  if [[ -z $wd ]]; then
+    state=$(systemctl --user show palmux.service -p LoadState --value 2>/dev/null) || return 2
+    [[ $state == not-found ]] && return 1
+    return 2
   fi
   [[ $wd == "$REPO/packages/server" || $wd == "$REPO" ]] || return 1
   pid=$(systemctl --user show palmux.service -p MainPID --value 2>/dev/null) || return 2
@@ -378,7 +388,7 @@ palmux_stop_unit() {
   palmux_server_matches "$pid" "$start" "$cfg" worker || return 2
   echo "palmux: stopping systemd unit"
   systemctl --user stop palmux.service || return 2
-  palmux_wait_gone "$pid" "$start" 50 || return 2
+  palmux_wait_gone "$pid" "$start" 5 || return 2
 }
 
 palmux_stop_servers() {
@@ -417,7 +427,7 @@ palmux_stop_servers() {
       pid=${pids[actual]} start=${starts[actual]}
       if palmux_server_matches "$pid" "$start" "$cfg" "$phase"; then
         palmux_signal TERM "$pid" || { palmux_wait_gone "$pid" "$start" 0 || return 1; }
-        palmux_wait_gone "$pid" "$start" 50 || return 1
+        palmux_wait_gone "$pid" "$start" 5 || return 1
         if [[ $phase == supervisor && $pid == "$recorded" && -n $record ]]; then
           current=$(palmux_file_stamp "$pidfile") || return 1
           if [[ $current == "$record" ]]; then rm -f -- "$pidfile" || return 1; fi
