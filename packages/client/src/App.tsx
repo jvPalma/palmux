@@ -136,7 +136,7 @@ import {
 import { decide, type WorkspaceEffect, type WorkspaceEvent } from './session/workspaceController';
 import { GroupDropOverlay } from './session/GroupDropOverlay';
 import { GroupsView } from './session/GroupsView';
-import { type MobileGestures } from './terminal/TerminalPane';
+import { type MobileGestures, type TakeSpawnTmux } from './terminal/TerminalPane';
 import { downloadFromServer } from './terminal/download';
 import { NewTabChooser } from './panes/NewTabChooser';
 import type { DropdownMenuItemSpec } from './ui';
@@ -637,15 +637,24 @@ export function App() {
     setSessionIdRef.current(id);
   }, []);
   // Terminal tabs chosen "open in tmux <name>": id → session name, or null for a
-  // new unnamed one. Read-and-cleared by the pane that mounts on that id, so a
-  // recycled id can never inherit a previous tab's target.
-  const pendingTmuxRef = useRef(new Map<string, string | null>());
-  const takeSpawnTmux = useCallback((id: string): string | null | undefined => {
-    const map = pendingTmuxRef.current;
-    if (!map.has(id)) return undefined;
-    const target = map.get(id);
-    map.delete(id);
-    return target;
+  // new unnamed one. The pane on that id reads it for each socket it opens and
+  // takes it once the shell has shown that it started, because a failed spawn is
+  // tried again with it. It also goes when the tab leaves the list and when a new
+  // terminal is given the id, so a recycled id never inherits a previous target.
+  // `closed`: this window sent the tab's close, so no pane gets the name.
+  const pendingTmuxRef = useRef(new Map<string, { name: string | null; closed?: true }>());
+  const takeSpawnTmux = useCallback<TakeSpawnTmux>((id, peek) => {
+    const target = pendingTmuxRef.current.get(id);
+    if (peek === undefined) pendingTmuxRef.current.delete(id);
+    return target?.closed ? undefined : target?.name;
+  }, []);
+  // Every close goes through here. The tmux target goes with the kill, not with the next
+  // broadcast: another terminal can have the id by then, and the list never shows it missing.
+  // Sent is not done, though: a kill lost with its connection leaves the tab, and its target.
+  const sendKill = useCallback((id: string) => {
+    if (!wsControlRef.current?.sendKill(id)) return;
+    const target = pendingTmuxRef.current.get(id);
+    if (target) pendingTmuxRef.current.set(id, { ...target, closed: true });
   }, []);
 
   // The LATEST tab list, ahead of React: whatever changes the list (a `sessions`
@@ -1546,7 +1555,10 @@ export function App() {
     const exclude = [...tabsRef.current.map((t) => t.id), sessionIdRef.current];
     const current = layoutRef.current;
     if (current) for (const l of leaves(current)) for (const t of l.tabs) exclude.push(t.id);
-    return nextFreeId(exclude);
+    const id = nextFreeId(exclude);
+    // A terminal whose shell never started can leave its tmux target under an id that is free again.
+    pendingTmuxRef.current.delete(id);
+    return id;
   }, []);
 
   // Apply one declarative effect from the workspace controller.
@@ -1689,6 +1701,7 @@ export function App() {
     fullTabsRef: tabsRef,
     dirtyRef,
     wsRef: wsControlRef,
+    sendKill,
     showToast,
   });
   const {
@@ -2076,6 +2089,9 @@ export function App() {
     // long blip), so the first `sessions` after EVERY open is the one it takes them back on.
     ws.onOpen(() => {
       awaitingReclaimRef.current = true;
+      // A close sent on the connection before may never have arrived, so its tab can be started
+      // again. If it did arrive, the list that follows leaves the tab out and drops the target.
+      for (const [id, { name }] of pendingTmuxRef.current) pendingTmuxRef.current.set(id, { name });
     });
     // A detached window takes back the tabs its layout holds that `list` shows with no owner
     // (design D6), plus the tab it was opened for on its first open only. Always INTO this window,
@@ -2201,6 +2217,11 @@ export function App() {
         // controller reads seenTermIds); `setTabs` is async so `tabsRef.current`
         // is still the OLD list the close-nav decision needs.
         for (const t of msg.tabs) if (t.kind === 'terminal') seenTermIdsRef.current.add(t.id);
+        // A tab that left the list takes its tmux target with it: the id can come back as another
+        // terminal. Only a tab that WAS listed: a new one is not until its attach creates it.
+        for (const { id } of tabsRef.current) {
+          if (!msg.tabs.some((t) => t.id === id)) pendingTmuxRef.current.delete(id);
+        }
         // A terminal this window picked an id for is pending until a broadcast lists it, and from
         // then on the server's list is the truth. The layout hook forgets the ids it RENDERS with
         // a list, and two frames batched into one render show only the second: one that lists a
@@ -2547,7 +2568,7 @@ export function App() {
         // a free id and the PTY spawns on the first /ws attach. So a tmux target
         // cannot be sent with a create message; it waits here for the pane that
         // is about to mount on this id to collect it.
-        if (spec.tmux !== undefined) pendingTmuxRef.current.set(id, spec.tmux);
+        if (spec.tmux !== undefined) pendingTmuxRef.current.set(id, { name: spec.tmux });
         if (takeFocus) requestTabFocus(id);
         selectTab(id);
         return true;
@@ -2569,21 +2590,24 @@ export function App() {
   const createChosenTab = useCallback((spec: AppCreateSpec) => createTab(spec, true), [createTab]);
 
   // Close = kill, with kind-appropriate confirmation owned here.
-  const closeTab = useCallback((id: string) => {
-    const kind = tabsRef.current.find((t) => t.id === id)?.kind ?? 'terminal';
-    if (kind === 'terminal') {
-      if (
-        !window.confirm(
-          `Kill terminal ${id}? The shell and everything running in it will be terminated.`,
-        )
-      ) {
-        return;
+  const closeTab = useCallback(
+    (id: string) => {
+      const kind = tabsRef.current.find((t) => t.id === id)?.kind ?? 'terminal';
+      if (kind === 'terminal') {
+        if (
+          !window.confirm(
+            `Kill terminal ${id}? The shell and everything running in it will be terminated.`,
+          )
+        ) {
+          return;
+        }
+      } else if (kind === 'editor' && dirtyRef.current[id]) {
+        if (!window.confirm('This editor tab has unsaved changes. Close and discard them?')) return;
       }
-    } else if (kind === 'editor' && dirtyRef.current[id]) {
-      if (!window.confirm('This editor tab has unsaved changes. Close and discard them?')) return;
-    }
-    wsControlRef.current?.sendKill(id);
-  }, []);
+      sendKill(id);
+    },
+    [sendKill],
+  );
 
   // Ctrl+W / Cmd+W never closes the app window: see `close-key.ts`. Capture
   // phase on window, so it runs before Monaco, an input or xterm. Registered
@@ -2619,17 +2643,20 @@ export function App() {
   // All kills go out in ONE pass rather than through `closeTab`: that would ask
   // per tab, and each close would navigate to a neighbour that is itself about
   // to close.
-  const closeMany = useCallback((ids: string[]) => {
-    const set = new Set(ids);
-    const victims = tabsRef.current.filter((t) => set.has(t.id));
-    const message = closeManyMessage(
-      victims,
-      dirtyRef.current,
-      `Close ${victims.length} tab${victims.length > 1 ? 's' : ''}?`,
-    );
-    if (!message || !window.confirm(message)) return;
-    for (const t of victims) wsControlRef.current?.sendKill(t.id);
-  }, []);
+  const closeMany = useCallback(
+    (ids: string[]) => {
+      const set = new Set(ids);
+      const victims = tabsRef.current.filter((t) => set.has(t.id));
+      const message = closeManyMessage(
+        victims,
+        dirtyRef.current,
+        `Close ${victims.length} tab${victims.length > 1 ? 's' : ''}?`,
+      );
+      if (!message || !window.confirm(message)) return;
+      for (const { id } of victims) sendKill(id);
+    },
+    [sendKill],
+  );
 
   // Reload app, behind the same discard confirm closing a dirty editor gets.
   // `reloadApp` reloads unconditionally, and an editor whose save was refused

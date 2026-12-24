@@ -170,6 +170,10 @@ const CONFIG_GITIGNORE = `# Written by palmux on first run; yours to edit — it
 # The auth secret IS the shell. Never sync this.
 secret
 
+# The PTY host's run files: its socket, pid and token. Whoever holds that token
+# drives every shell the host owns.
+run/
+
 # Per-device: which theme this machine uses (see LOCAL_SETTINGS_KEYS in config.ts).
 settings.local.json
 

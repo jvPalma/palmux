@@ -3,18 +3,21 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     future::pending,
-    io,
+    io::{self, Write},
     os::{fd::OwnedFd, unix::process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use rustix::{
     fs::{self, Mode, OFlags},
     io::Errno,
-    process::{self, Pid, Signal, WaitOptions},
+    process::{self, Pid, Signal, WaitId, WaitIdOptions, WaitOptions},
     pty::{self, OpenptFlags},
     termios::{self, Winsize},
 };
@@ -22,18 +25,22 @@ use thiserror::Error;
 use tokio::{
     io::{Interest, unix::AsyncFd},
     process::{Child, Command},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
-    time::{Instant, sleep_until},
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot, watch},
+    time::{Instant, sleep, sleep_until},
 };
 
 use crate::scan::Scanner;
 
-const CONTROL_SLOTS: usize = 32;
 const INPUT_BYTES: usize = 8 * 1024 * 1024;
-const INPUT_SLOTS: usize = 32;
+// Charged per queued frame on top of its bytes, so tiny frames cannot grow the queue without bound.
+const ENTRY_BYTES: usize = 64;
 const READ_BYTES: usize = 4096;
 const EXIT_DRAIN_READS: usize = 256;
+const SEED_CHUNK: usize = 64 * 1024;
+const PTY_RETRY_DELAY: Duration = Duration::from_millis(25);
+const CHILD_RETRY_DELAY: Duration = Duration::from_millis(100);
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
+const RESTORE_DELAY: Duration = Duration::from_millis(400);
 
 /// The shell and terminal state to start. Replay bytes are already prepared by the caller.
 #[derive(Debug)]
@@ -45,6 +52,8 @@ pub struct SpawnOptions {
     pub rows: u16,
     pub restore_ring: Vec<u8>,
     pub ring_capacity: usize,
+    /// Typed once, with a carriage return, shortly after the child starts.
+    pub restore_command: Option<String>,
 }
 
 /// The child identity plus the control handle the inventory must keep until forget.
@@ -61,6 +70,8 @@ pub enum SpawnError {
     InvalidGeometry,
     #[error("could not prepare PTY: {0}")]
     Pty(#[source] io::Error),
+    #[error("restore command does not fit in the input queue")]
+    RestoreCommandTooLong,
     #[error("could not start shell: {0}")]
     Shell(#[source] io::Error),
 }
@@ -73,8 +84,11 @@ pub enum ControlError {
     NotLive,
     #[error("terminal dimensions must be positive")]
     InvalidGeometry,
-    #[error("input exceeds the per-session byte budget")]
-    InputTooLarge,
+    #[error("input dropped: the session is not reading")]
+    InputDropped {
+        /// True for the first frame dropped since the queue was last empty.
+        first: bool,
+    },
     #[error("could not resize PTY: {0}")]
     Resize(#[source] io::Error),
 }
@@ -111,9 +125,11 @@ pub enum SessionEvent {
 
 /// The connection's synchronous enqueue function and its one-shot rejection callback.
 /// Neither callback may block. Replacement or normal retirement does not call `on_rejection`.
+/// While `paused` is true the session starts no PTY read; everything else goes on.
 pub struct SessionSink {
     enqueue: Box<dyn FnMut(SessionEvent) -> bool + Send>,
     on_rejection: Box<dyn FnOnce() + Send>,
+    paused: watch::Receiver<bool>,
 }
 
 impl SessionSink {
@@ -121,52 +137,43 @@ impl SessionSink {
     pub fn new(
         enqueue: impl FnMut(SessionEvent) -> bool + Send + 'static,
         on_rejection: impl FnOnce() + Send + 'static,
+        paused: watch::Receiver<bool>,
     ) -> Self {
         Self {
             enqueue: Box::new(enqueue),
             on_rejection: Box::new(on_rejection),
+            paused,
         }
     }
 }
 
-/// Cloneable handle to the bounded mailbox. Dropping every handle closes a live shell.
+/// Cloneable handle to the mailbox. Dropping every handle closes a live shell.
+/// The mailbox is unbounded: input is charged to a byte budget, and every other command has
+/// a caller that waits for its reply.
 #[derive(Clone, Debug)]
 pub struct SessionControl {
-    tx: mpsc::Sender<Control>,
+    tx: mpsc::UnboundedSender<Control>,
     input_space: Arc<InputSpace>,
 }
 
 impl SessionControl {
-    /// Queues bytes, waiting for byte budget and mailbox space, not for the kernel write.
-    /// An individual input must be at most 8 MiB. Closing the PTY discards any unwritten tail.
-    pub async fn input(&self, bytes: Vec<u8>) -> Result<(), ControlError> {
+    /// Queues bytes without ever waiting, for the budget or for the kernel write. A frame that
+    /// does not fit in what is left of the 8 MiB budget is dropped whole. Closing the PTY
+    /// discards any unwritten tail.
+    pub fn input(&self, bytes: Vec<u8>) -> Result<(), ControlError> {
         if bytes.is_empty() {
             return Ok(());
         }
-        if bytes.len() > INPUT_BYTES {
-            return Err(ControlError::InputTooLarge);
-        }
-        let slots = self
+        let input = self
             .input_space
-            .slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| ControlError::Closed)?;
-        let bytes_permit = self
-            .input_space
-            .bytes
-            .clone()
-            .acquire_many_owned(bytes.len() as u32)
-            .await
-            .map_err(|_| ControlError::Closed)?;
-        self.send(Control::Input(Input {
-            bytes: bytes.into_boxed_slice(),
-            offset: 0,
-            _slot: slots,
-            _bytes: bytes_permit,
-        }))
-        .await
+            .charge(bytes)
+            .map_err(|error| match error {
+                TryAcquireError::Closed => ControlError::Closed,
+                TryAcquireError::NoPermits => ControlError::InputDropped {
+                    first: !self.input_space.dropping.swap(true, Ordering::Relaxed),
+                },
+            })?;
+        self.send(Control::Input(input))
     }
 
     /// Applies a new size and reports whether the kernel accepted it.
@@ -175,15 +182,17 @@ impl SessionControl {
             return Err(ControlError::InvalidGeometry);
         }
         let (reply, result) = oneshot::channel();
-        self.send(Control::Resize(geometry(cols, rows), reply))
-            .await?;
+        self.send(Control::Resize(geometry(cols, rows), reply))?;
         result.await.map_err(|_| ControlError::Closed)?
     }
 
     /// Starts closing, or acknowledges an already closing or exited session.
     pub async fn close(&self) -> Result<(), ControlError> {
         let (reply, result) = oneshot::channel();
-        self.send(Control::Close(reply)).await?;
+        // The session may serve a due restore command or a writable PTY before this request.
+        // Closing the budget here stops both at once.
+        self.input_space.close();
+        self.send(Control::Close(reply))?;
         result.await.map_err(|_| ControlError::Closed)
     }
 
@@ -194,7 +203,7 @@ impl SessionControl {
         sink: Option<SessionSink>,
     ) -> Result<SessionSnapshot, ControlError> {
         let (reply, result) = oneshot::channel();
-        self.send(Control::Snapshot(sink, reply)).await?;
+        self.send(Control::Snapshot(sink, reply))?;
         result.await.map_err(|_| ControlError::Closed)
     }
 
@@ -212,16 +221,12 @@ impl SessionControl {
             token,
             commit: Box::new(commit),
             reply,
-        })
-        .await?;
+        })?;
         result.await.map_err(|_| ControlError::Closed)?
     }
 
-    async fn send(&self, command: Control) -> Result<(), ControlError> {
-        self.tx
-            .send(command)
-            .await
-            .map_err(|_| ControlError::Closed)
+    fn send(&self, command: Control) -> Result<(), ControlError> {
+        self.tx.send(command).map_err(|_| ControlError::Closed)
     }
 }
 
@@ -235,6 +240,18 @@ pub fn start(
     if options.cols == 0 || options.rows == 0 {
         return Err(SpawnError::InvalidGeometry);
     }
+    let input_space = Arc::new(InputSpace {
+        bytes: Arc::new(Semaphore::new(INPUT_BYTES)),
+        dropping: AtomicBool::new(false),
+        #[cfg(test)]
+        read_eio: tokio::sync::Notify::new(),
+    });
+    // The session types it itself, so no lost connection can drop it or send it twice.
+    let restore = options
+        .restore_command
+        .map(|command| input_space.charge(format!("{command}\r").into_bytes()))
+        .transpose()
+        .map_err(|_| SpawnError::RestoreCommandTooLong)?;
     let size = geometry(options.cols, options.rows);
     let (master, slave) = open_pty(size).map_err(SpawnError::Pty)?;
     let cwd_fallback = !options.cwd.is_dir();
@@ -250,11 +267,7 @@ pub fn start(
     };
     let (child, pid) = spawn_shell(&master, slave, &options.shell, cwd, &options.env)
         .map_err(SpawnError::Shell)?;
-    let (tx, rx) = mpsc::channel(CONTROL_SLOTS);
-    let input_space = Arc::new(InputSpace {
-        bytes: Arc::new(Semaphore::new(INPUT_BYTES)),
-        slots: Arc::new(Semaphore::new(INPUT_SLOTS)),
-    });
+    let (tx, rx) = mpsc::unbounded_channel();
     let control = SessionControl {
         tx,
         input_space: Arc::clone(&input_space),
@@ -268,7 +281,9 @@ pub fn start(
         closing: false,
         exit: None,
     };
-    tokio::spawn(run(master, child, pid, rx, input_space, state));
+    let child = OwnedChild::new(child, pid);
+    let restore = restore.map(|line| (Instant::now() + RESTORE_DELAY, line));
+    tokio::spawn(run(master, child, rx, input_space, state, restore));
     Ok(StartedSession {
         pid: pid.as_raw_pid() as u32,
         cwd_fallback,
@@ -339,8 +354,9 @@ fn spawn_shell(
         .envs(env)
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
-        .stderr(Stdio::from(slave.try_clone()?))
-        .kill_on_drop(true);
+        .stderr(Stdio::from(slave.try_clone()?));
+    // The actor closes the child explicitly. Tokio's kill-on-drop could signal a
+    // recycled PID if try_wait reported ECHILD without caching an exit status.
     set_controlling_terminal(&mut command, slave);
     // Prepare the fallback reaper before spawning. Tokio can still fail after exec if it
     // cannot register a pidfd; the private PTY lets us identify that unclaimed child.
@@ -356,15 +372,207 @@ fn spawn_shell(
     Ok((child, pid))
 }
 
+// Check only this PID and leave its status for its owner to collect. A waitable
+// child pins the PID until reaped; there is no competing waiter for these children.
+fn probe_child(pid: Pid) -> rustix::io::Result<Option<process::WaitIdStatus>> {
+    #[cfg(test)]
+    if let Some(error) = tests::WAITID_ERROR.get() {
+        return Err(error);
+    }
+    process::waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+}
+
+fn log_process_error(operation: &str, error: &io::Error) {
+    let _ = writeln!(
+        io::stderr(),
+        "palmux-pty-host: {operation}: {:?} (errno {:?})",
+        error.kind(),
+        error.raw_os_error()
+    );
+}
+
 fn reap_failed_spawn(master: &OwnedFd) {
-    if let Ok(pid) = termios::tcgetsid(master)
-        && matches!(process::waitpid(Some(pid), WaitOptions::NOHANG), Ok(None))
-    {
-        let _ = process::kill_process_group(pid, Signal::KILL);
-        while matches!(
-            process::waitpid(Some(pid), WaitOptions::empty()),
-            Err(Errno::INTR)
-        ) {}
+    // Tokio returns no Child on a post-exec spawn error. If the shell has already
+    // lost its controlling tty, we cannot identify it safely from the private PTY.
+    let Ok(pid) = termios::tcgetsid(master) else {
+        return;
+    };
+    // No Child owns the exit status here. This task is the exclusive waiter:
+    // waitpid either verifies a live child, reaps it, or leaves it unsignalled.
+    tokio::spawn(async move {
+        let mut kill_pending = true;
+        let mut reported = false;
+        loop {
+            match process::waitpid(Some(pid), WaitOptions::NOHANG) {
+                Ok(Some(_)) | Err(Errno::CHILD) => break,
+                Ok(None) if kill_pending => {
+                    kill_pending = false;
+                    // tcgetsid names the leader of its own process group.
+                    if let Err(error) = process::kill_process_group(pid, Signal::KILL) {
+                        log_process_error("signal failed-spawn group", &error.into());
+                    }
+                }
+                Ok(None) => {}
+                Err(error) if !reported => {
+                    log_process_error("reap failed-spawn child", &error.into());
+                    reported = true;
+                }
+                Err(_) => {}
+            }
+            sleep(CHILD_RETRY_DELAY).await;
+        }
+    });
+}
+
+enum SignalTarget {
+    Live,
+    Waitable,
+    Gone,
+    Unknown,
+}
+
+struct OwnedChild {
+    child: Child,
+    pid: Pid,
+    lost: bool,
+    retry_at: Option<Instant>,
+    probe_error_logged: bool,
+    signal_probe_error_logged: bool,
+}
+
+impl OwnedChild {
+    fn new(child: Child, pid: Pid) -> Self {
+        Self {
+            child,
+            pid,
+            lost: false,
+            retry_at: None,
+            probe_error_logged: false,
+            signal_probe_error_logged: false,
+        }
+    }
+
+    async fn wait_ready(&mut self) -> io::Result<ExitStatus> {
+        #[cfg(test)]
+        if tests::FAIL_WAIT.get() {
+            return Err(io::Error::other("injected child wait error"));
+        }
+        self.child.wait().await
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(test)]
+        if tests::FAIL_TRY_WAIT.replace(false) {
+            return Err(Errno::INTR.into());
+        }
+        let result = self.child.try_wait();
+        // Unlike a readiness error, ECHILD from the direct wait means there
+        // is no longer an owned waitable child or a status we can recover.
+        if matches!(&result, Err(error) if Errno::from_io_error(error) == Some(Errno::CHILD)) {
+            self.lost = true;
+        }
+        result
+    }
+
+    async fn wait(&mut self) -> Option<ExitStatus> {
+        if self.lost {
+            return None;
+        }
+        let mut at = match self.retry_at {
+            Some(at) => at,
+            None => {
+                match self.wait_ready().await {
+                    Ok(status) => return Some(status),
+                    Err(error) => log_process_error("wait for session child", &error),
+                }
+                Instant::now() + CHILD_RETRY_DELAY
+            }
+        };
+        // Tokio's pidfd readiness can fail independently of the child. Bypass
+        // readiness after an error and keep the deadline across select! turns.
+        loop {
+            self.retry_at = Some(at);
+            sleep_until(at).await;
+            match self.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => self.probe_error_logged = false,
+                Err(error) if self.lost => {
+                    log_process_error("lost session child", &error);
+                    return None;
+                }
+                Err(error) if !self.probe_error_logged => {
+                    log_process_error("poll session child", &error);
+                    self.probe_error_logged = true;
+                }
+                Err(_) => {}
+            }
+            at = Instant::now() + CHILD_RETRY_DELAY;
+        }
+    }
+
+    fn signal_target(&mut self) -> SignalTarget {
+        if self.lost || self.child.id().is_none() {
+            return SignalTarget::Gone;
+        }
+        match probe_child(self.pid) {
+            Ok(None) => SignalTarget::Live,
+            // A waitable child still pins the group ID. Only a group signal is useful.
+            Ok(Some(_)) => SignalTarget::Waitable,
+            Err(Errno::CHILD) => {
+                self.lost = true;
+                log_process_error("lost session child", &Errno::CHILD.into());
+                SignalTarget::Gone
+            }
+            Err(_) => match self.try_wait() {
+                Ok(None) => SignalTarget::Live,
+                // Tokio cached the real exit status. The PID may now be recycled.
+                Ok(Some(_)) => SignalTarget::Gone,
+                Err(error) if self.lost => {
+                    log_process_error("lost session child", &error);
+                    SignalTarget::Gone
+                }
+                Err(error) => {
+                    if !self.signal_probe_error_logged {
+                        log_process_error("check session child before signal", &error);
+                        self.signal_probe_error_logged = true;
+                    }
+                    SignalTarget::Unknown
+                }
+            },
+        }
+    }
+
+    // Return true only if ownership is uncertain and escalation should try again.
+    fn signal_group(&mut self, signal: Signal) -> bool {
+        let live = match self.signal_target() {
+            SignalTarget::Live => true,
+            SignalTarget::Waitable => false,
+            SignalTarget::Gone => return false,
+            SignalTarget::Unknown => return true,
+        };
+        let result = match process::kill_process_group(self.pid, signal) {
+            // Preserve escalation's direct-child fallback only for a verified live child.
+            Err(_) if signal == Signal::KILL && live => process::kill_process(self.pid, signal),
+            result => result,
+        };
+        if let Err(error) = result {
+            log_process_error("signal session child", &error.into());
+        }
+        false
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        // Preserve kill-on-drop for a cancelled actor, but only with a verified live child.
+        if matches!(self.signal_target(), SignalTarget::Live)
+            && let Err(error) = self.child.start_kill()
+        {
+            log_process_error("kill cancelled session child", &error);
+        }
     }
 }
 
@@ -384,8 +592,9 @@ impl Ring {
             capacity,
             trimmed: start > 0,
         };
-        if start < seed.len() {
-            ring.push(Arc::from(&seed[start..]));
+        // The ring drops whole chunks, so one block would be evicted by the next byte.
+        for chunk in seed[start..].chunks(SEED_CHUNK) {
+            ring.push(Arc::from(chunk));
         }
         ring
     }
@@ -412,17 +621,29 @@ impl Ring {
     }
 }
 
-// Limit the count as well as payload bytes: tiny writes still cost a queue entry.
 #[derive(Debug)]
 struct InputSpace {
     bytes: Arc<Semaphore>,
-    slots: Arc<Semaphore>,
+    // Set by the first dropped frame and cleared once the queue drains: one report per episode.
+    dropping: AtomicBool,
+    #[cfg(test)]
+    read_eio: tokio::sync::Notify,
 }
 
 impl InputSpace {
+    /// Takes the room `bytes` needs for as long as the returned input exists.
+    fn charge(&self, bytes: Vec<u8>) -> Result<Input, TryAcquireError> {
+        let charge = u32::try_from(bytes.len().saturating_add(ENTRY_BYTES)).unwrap_or(u32::MAX);
+        let permit = Arc::clone(&self.bytes).try_acquire_many_owned(charge)?;
+        Ok(Input {
+            bytes: bytes.into_boxed_slice(),
+            offset: 0,
+            _charge: permit,
+        })
+    }
+
     fn close(&self) {
         self.bytes.close();
-        self.slots.close();
     }
 
     fn is_closed(&self) -> bool {
@@ -433,8 +654,7 @@ impl InputSpace {
 struct Input {
     bytes: Box<[u8]>,
     offset: usize,
-    _slot: OwnedSemaphorePermit,
-    _bytes: OwnedSemaphorePermit,
+    _charge: OwnedSemaphorePermit,
 }
 
 enum Control {
@@ -460,6 +680,10 @@ struct State {
 }
 
 impl State {
+    fn paused(&mut self) -> Option<&mut watch::Receiver<bool>> {
+        self.sink.as_mut().map(|sink| &mut sink.paused)
+    }
+
     fn emit(&mut self, event: SessionEvent) {
         if let Some(sink) = &mut self.sink
             && !(sink.enqueue)(event)
@@ -508,7 +732,7 @@ impl State {
 
     fn close(
         &mut self,
-        pid: Pid,
+        child: &mut OwnedChild,
         input: &InputSpace,
         pending_input: &mut VecDeque<Input>,
     ) -> Option<Instant> {
@@ -518,28 +742,91 @@ impl State {
         self.closing = true;
         input.close();
         pending_input.clear();
-        let _ = process::kill_process_group(pid, Signal::HUP);
+        child.signal_group(Signal::HUP);
         Some(Instant::now() + CLOSE_GRACE)
     }
 }
 
-async fn read_master(master: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> io::Result<usize> {
-    master
-        .async_io(Interest::READABLE, |fd| {
-            rustix::io::read(fd, &mut *buf).map_err(Into::into)
-        })
-        .await
+async fn master_io(
+    master: &AsyncFd<OwnedFd>,
+    interest: Interest,
+    retry_at: &mut Option<Instant>,
+    mut op: impl FnMut(&OwnedFd) -> rustix::io::Result<usize>,
+) -> io::Result<usize> {
+    if let Some(at) = *retry_at {
+        sleep_until(at).await;
+        *retry_at = None;
+    }
+    loop {
+        let mut guard = master.ready(interest).await?;
+        tokio::task::consume_budget().await;
+        match op(master.get_ref()) {
+            Err(Errno::AGAIN)
+                if !guard.ready().is_read_closed() && !guard.ready().is_write_closed() =>
+            {
+                guard.clear_ready();
+            }
+            result => return result.map_err(Into::into),
+        }
+    }
 }
 
-async fn write_master(master: &AsyncFd<OwnedFd>, front: Option<&Input>) -> io::Result<usize> {
+async fn read_master(
+    master: &AsyncFd<OwnedFd>,
+    mut paused: Option<&mut watch::Receiver<bool>>,
+    retry_at: &mut Option<Instant>,
+    mut read: impl FnMut(&OwnedFd) -> rustix::io::Result<usize>,
+) -> io::Result<usize> {
+    if let Some(paused) = &mut paused {
+        let _ = paused.wait_for(|paused| !paused).await;
+    }
+    master_io(master, Interest::READABLE, retry_at, |fd| {
+        // Checked at the read itself: another session can fill the queue while this one waits
+        // for its PTY. An interrupted read sends the session back to wait for the queue.
+        if paused.as_ref().is_some_and(|paused| *paused.borrow()) {
+            return Err(Errno::INTR);
+        }
+        read(fd)
+    })
+    .await
+}
+
+async fn write_master(
+    master: &AsyncFd<OwnedFd>,
+    front: Option<&Input>,
+    space: &InputSpace,
+    retry_at: &mut Option<Instant>,
+) -> io::Result<usize> {
     let Some(front) = front else {
         return pending().await;
     };
-    master
-        .async_io(Interest::WRITABLE, |fd| {
-            rustix::io::write(fd, &front.bytes[front.offset..]).map_err(Into::into)
-        })
-        .await
+    master_io(master, Interest::WRITABLE, retry_at, |fd| {
+        // Checked at the write itself: a close can be requested while this waits for the PTY.
+        if space.is_closed() {
+            return Err(Errno::CANCELED);
+        }
+        rustix::io::write(fd, &front.bytes[front.offset..])
+    })
+    .await
+}
+
+fn master_retry(master: &mut AsyncFd<OwnedFd>, error: io::Error) -> Option<Instant> {
+    match Errno::from_io_error(&error) {
+        // Linux reports EIO while the slave has no open descriptors. Keep the master
+        // and queued input: the child can still reopen the slave.
+        Some(Errno::IO) => {}
+        // Tokio never clears the closed bits set by EPOLLHUP. If I/O would block
+        // after reopening, refresh the registration so idle I/O can await an edge.
+        Some(Errno::AGAIN) => {
+            // Keep the current registration if a refresh fails. The timer still
+            // makes progress without spinning on its cached hangup.
+            if let Ok(refreshed) = master.get_ref().try_clone().and_then(register_master) {
+                *master = refreshed;
+            }
+        }
+        _ => return None,
+    }
+    Some(Instant::now() + PTY_RETRY_DELAY)
 }
 
 async fn wait_until(deadline: Option<Instant>) {
@@ -551,41 +838,59 @@ async fn wait_until(deadline: Option<Instant>) {
 }
 
 async fn run(
-    master: AsyncFd<OwnedFd>,
-    mut child: Child,
-    pid: Pid,
-    mut rx: mpsc::Receiver<Control>,
+    mut master: AsyncFd<OwnedFd>,
+    mut child: OwnedChild,
+    mut rx: mpsc::UnboundedReceiver<Control>,
     input_space: Arc<InputSpace>,
     mut state: State,
+    mut restore: Option<(Instant, Input)>,
 ) {
     let mut buf = [0; READ_BYTES];
     let mut input: VecDeque<Input> = VecDeque::new();
     let mut readable = true;
+    let mut read_retry_at = None;
+    let mut write_retry_at = None;
     let mut controls_open = true;
     let mut kill_at = None;
     let status = loop {
         tokio::select! {
             status = child.wait() => break status,
-            result = read_master(&master, &mut buf), if readable => match result {
+            result = read_master(&master, state.paused(), &mut read_retry_at, |fd| {
+                let result = rustix::io::read(fd, &mut buf);
+                #[cfg(test)]
+                if matches!(result, Err(Errno::IO)) {
+                    input_space.read_eio.notify_one();
+                }
+                result
+            }), if readable => match result {
                 Ok(n) if n > 0 => state.output(&buf[..n]),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-                Ok(_) | Err(_) => {
-                    readable = false;
-                    input_space.close();
-                    input.clear();
+                result => {
+                    read_retry_at = result.err().and_then(|error| master_retry(&mut master, error));
+                    if read_retry_at.is_none() {
+                        readable = false;
+                        input_space.close();
+                        input.clear();
+                    }
                 }
             },
-            result = write_master(&master, input.front()) => match result {
+            result = write_master(&master, input.front(), &input_space, &mut write_retry_at) => match result {
                 Ok(n) if n > 0 => if let Some(front) = input.front_mut() {
                     front.offset += n;
                     if front.offset == front.bytes.len() {
                         input.pop_front();
+                        if input.is_empty() {
+                            input_space.dropping.store(false, Ordering::Relaxed);
+                        }
                     }
                 },
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-                Ok(_) | Err(_) => {
-                    input_space.close();
-                    input.clear();
+                result => {
+                    write_retry_at = result.err().and_then(|error| master_retry(&mut master, error));
+                    if write_retry_at.is_none() {
+                        input_space.close();
+                        input.clear();
+                    }
                 }
             },
             command = rx.recv(), if controls_open => match command {
@@ -601,9 +906,10 @@ async fn run(
                     let _ = reply.send(result);
                 }
                 Some(Control::Close(reply)) => {
-                    if let Some(at) = state.close(pid, &input_space, &mut input) {
+                    if let Some(at) = state.close(&mut child, &input_space, &mut input) {
                         kill_at = Some(at);
                     }
+                    restore = None;
                     let _ = reply.send(());
                 }
                 Some(Control::Snapshot(sink, reply)) => {
@@ -611,18 +917,18 @@ async fn run(
                     state.subscribe(sink, reply);
                 }
                 Some(Control::Barrier { token, commit, reply }) => {
-                    let live = if state.closing {
+                    let live = if state.closing || child.lost {
                         false
                     } else {
                         match child.try_wait() {
                             Ok(None) => true,
                             Ok(Some(status)) => {
                                 let _ = reply.send(Err(ControlError::NotLive));
-                                break Ok(status);
+                                break Some(status);
                             }
                             Err(error) => {
-                                let _ = reply.send(Err(ControlError::NotLive));
-                                break Err(error);
+                                log_process_error("check child before rename", &error);
+                                false
                             }
                         }
                     };
@@ -638,23 +944,30 @@ async fn run(
                 }
                 None => {
                     controls_open = false;
-                    if let Some(at) = state.close(pid, &input_space, &mut input) {
+                    if let Some(at) = state.close(&mut child, &input_space, &mut input) {
                         kill_at = Some(at);
                     }
+                    restore = None;
                 }
             },
             () = wait_until(kill_at) => {
-                kill_at = None;
-                if process::kill_process_group(pid, Signal::KILL).is_err() {
-                    let _ = child.start_kill();
+                kill_at = child.signal_group(Signal::KILL).then(|| Instant::now() + CHILD_RETRY_DELAY);
+            }
+            () = wait_until(restore.as_ref().map(|&(at, _)| at)) => {
+                // A requested close or a broken PTY has closed the budget, and drops the command.
+                if let Some((_, line)) = restore.take()
+                    && !input_space.is_closed()
+                {
+                    input.push_back(line);
                 }
             }
         }
     };
     input_space.close();
     drop(input);
+    drop(restore);
     // Read without waiting for readiness after wait(): bytes may already be buffered even
-    // though the child is gone. Bound the work if a descendant still writes to the slave.
+    // though the child is gone. The queue does not pause this: the exit must not wait. Bound the work if a descendant still writes to the slave.
     for _ in 0..EXIT_DRAIN_READS {
         match rustix::io::read(master.get_ref(), &mut buf) {
             Ok(n) if n > 0 => state.output(&buf[..n]),
@@ -666,8 +979,8 @@ async fn run(
     drop(master);
     drop(child);
     let exit = match status {
-        Ok(status) => exit_of(status),
-        Err(_) => SessionExit {
+        Some(status) => exit_of(status),
+        None => SessionExit {
             code: None,
             signal: None,
         },
@@ -741,14 +1054,45 @@ fn signal_name(number: i32) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
+        cell::Cell,
         fs,
-        os::unix::fs::PermissionsExt,
         sync::atomic::{AtomicU64, Ordering},
     };
     use tokio::time::{advance, timeout};
+
+    // These tests and their session actors share one runtime thread per test.
+    thread_local! {
+        pub(super) static FAIL_WAIT: Cell<bool> = const { Cell::new(false) };
+        pub(super) static FAIL_TRY_WAIT: Cell<bool> = const { Cell::new(false) };
+        pub(super) static WAITID_ERROR: Cell<Option<Errno>> = const { Cell::new(None) };
+    }
+
+    // Another process writes the file: a writable descriptor here would be copied into a child
+    // that a parallel test forks, and until that child execs, running the script fails with
+    // "text file busy".
+    pub(crate) fn write_script(path: &std::path::Path, script: &str) {
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "umask 077 && cat >\"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut writer.stdin.take().unwrap(), script.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
+    }
+
+    /// Waits in real time for what a child process does. It only yields, so a paused clock
+    /// stands still meanwhile.
+    pub(crate) async fn until(what: &str, mut check: impl FnMut() -> bool) {
+        let limit = std::time::Instant::now() + Duration::from_secs(30);
+        while !check() {
+            assert!(std::time::Instant::now() < limit, "no {what}");
+            tokio::task::yield_now().await;
+        }
+    }
 
     struct Fixture(PathBuf);
 
@@ -762,13 +1106,10 @@ mod tests {
             ));
             fs::create_dir(&path).unwrap();
             let fixture = Self(path);
-            let shell = fixture.0.join("shell");
-            fs::write(
-                &shell,
-                format!("#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = -l ] || exit 99\n{script}\n"),
-            )
-            .unwrap();
-            fs::set_permissions(shell, fs::Permissions::from_mode(0o700)).unwrap();
+            write_script(
+                &fixture.0.join("shell"),
+                &format!("#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = -l ] || exit 99\n{script}\n"),
+            );
             fixture
         }
 
@@ -781,6 +1122,7 @@ mod tests {
                 rows: 47,
                 restore_ring: Vec::new(),
                 ring_capacity: 1024 * 1024,
+                restore_command: None,
             }
         }
     }
@@ -796,6 +1138,16 @@ mod tests {
         mpsc::Receiver<SessionEvent>,
         oneshot::Receiver<()>,
     ) {
+        receiver_paused_by(watch::channel(false).1)
+    }
+
+    fn receiver_paused_by(
+        paused: watch::Receiver<bool>,
+    ) -> (
+        SessionSink,
+        mpsc::Receiver<SessionEvent>,
+        oneshot::Receiver<()>,
+    ) {
         let (tx, rx) = mpsc::channel(256);
         let (rejected, rejection) = oneshot::channel();
         (
@@ -804,6 +1156,7 @@ mod tests {
                 move || {
                     let _ = rejected.send(());
                 },
+                paused,
             ),
             rx,
             rejection,
@@ -873,6 +1226,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restore_command_that_cannot_be_queued_fails_at_start() {
+        let fixture = Fixture::new("exit 0");
+        let mut options = fixture.options();
+        options.restore_command = Some("x".repeat(INPUT_BYTES - ENTRY_BYTES));
+        assert!(matches!(
+            start(options, None),
+            Err(SpawnError::RestoreCommandTooLong)
+        ));
+    }
+
+    #[tokio::test]
+    async fn queued_input_is_not_written_once_a_close_was_requested() {
+        let (master, slave) = open_pty(geometry(80, 24)).unwrap();
+        let space = InputSpace {
+            bytes: Arc::new(Semaphore::new(INPUT_BYTES)),
+            dropping: AtomicBool::new(false),
+            read_eio: tokio::sync::Notify::new(),
+        };
+        let line = space.charge(b"queued\n".to_vec()).unwrap();
+        space.close();
+        assert!(
+            write_master(&master, Some(&line), &space, &mut None)
+                .await
+                .is_err()
+        );
+        assert_eq!(rustix::io::ioctl_fionread(&slave).unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn invalid_shell_fails_at_start() {
         let fixture = Fixture::new("exit 0");
         let mut options = fixture.options();
@@ -930,7 +1312,7 @@ mod tests {
         assert!(rejection.await.is_err());
         assert!(session.control.barrier(12, || true).await.unwrap());
         assert!(matches!(next(&mut live).await, SessionEvent::Barrier(12)));
-        session.control.input(b"second\n".to_vec()).await.unwrap();
+        session.control.input(b"second\n".to_vec()).unwrap();
         let (bytes, exit) = collect_exit(&mut live).await;
         assert_eq!(bytes, b"second\r\n");
         assert_eq!(exit.code, Some(0));
@@ -941,6 +1323,48 @@ mod tests {
                 .await,
             Err(ControlError::NotLive)
         ));
+    }
+
+    #[tokio::test]
+    async fn failed_wait_keeps_live_io_and_falls_back_to_real_exit_status() {
+        let fixture = Fixture::new(
+            "/usr/bin/stty -echo; printf 'ready\\n'; read -r line; printf 'got %s\\n' \"$line\"; exit 23",
+        );
+        let (sink, mut rx, _rejected) = receiver();
+        // Keep readiness broken through the real exit, and fail the first fallback poll.
+        FAIL_WAIT.set(true);
+        FAIL_TRY_WAIT.set(true);
+        let session = start(fixture.options(), Some(sink)).unwrap();
+        assert_eq!(output_until(&mut rx, b"ready\r\n").await, b"ready\r\n");
+        session.control.resize(81, 26).await.unwrap();
+        session.control.input(b"hello\n".to_vec()).unwrap();
+        let (bytes, exit) = collect_exit(&mut rx).await;
+        assert_eq!(bytes, b"got hello\r\n");
+        assert_eq!(exit.code, Some(23));
+    }
+
+    #[tokio::test]
+    async fn failed_rename_liveness_check_refuses_only_that_barrier() {
+        let fixture = Fixture::new(
+            "/usr/bin/stty -echo; printf 'ready\\n'; read -r line; printf 'tail\\n'; exit 24",
+        );
+        let (sink, mut rx, _rejected) = receiver();
+        let session = start(fixture.options(), Some(sink)).unwrap();
+        output_until(&mut rx, b"ready\r\n").await;
+        FAIL_TRY_WAIT.set(true);
+        assert!(matches!(
+            session
+                .control
+                .barrier(12, || panic!("uncertain liveness must not commit"))
+                .await,
+            Err(ControlError::NotLive)
+        ));
+        assert!(session.control.barrier(13, || true).await.unwrap());
+        assert!(matches!(next(&mut rx).await, SessionEvent::Barrier(13)));
+        session.control.input(b"go\n".to_vec()).unwrap();
+        let (bytes, exit) = collect_exit(&mut rx).await;
+        assert_eq!(bytes, b"tail\r\n");
+        assert_eq!(exit.code, Some(24));
     }
 
     #[tokio::test]
@@ -955,7 +1379,7 @@ mod tests {
             *b"\x1b]2;title\x07"
         );
         assert!(matches!(next(&mut rx).await, SessionEvent::Title(title) if title == "title"));
-        session.control.input(b"go\n".to_vec()).await.unwrap();
+        session.control.input(b"go\n".to_vec()).unwrap();
         let (bytes, _) = collect_exit(&mut rx).await;
         assert!(bytes.ends_with(b"\x1b]2;title\x07"));
         let snapshot = session.control.snapshot(None).await.unwrap();
@@ -973,13 +1397,14 @@ mod tests {
             move || {
                 let _ = rejected.send(());
             },
+            watch::channel(false).1,
         );
         let session = start(fixture.options(), Some(sink)).unwrap();
         timeout(Duration::from_secs(5), rejection)
             .await
             .unwrap()
             .unwrap();
-        session.control.input(b"go\n".to_vec()).await.unwrap();
+        session.control.input(b"go\n".to_vec()).unwrap();
         let (sink, mut rx, _rejected) = receiver();
         let snapshot = session.control.snapshot(Some(sink)).await.unwrap();
         let mut bytes = replay(&snapshot);
@@ -987,6 +1412,105 @@ mod tests {
             bytes.extend(collect_exit(&mut rx).await.0);
         }
         assert_eq!(bytes, b"ready\r\ntail\r\n");
+    }
+
+    /// Enough turns for a session to read what its PTY already holds.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paused_session_serves_every_request_without_reading() {
+        let fixture = Fixture::new(
+            r#"/usr/bin/stty -echo; printf READY; read -r line; printf 'got:%s' "$line"; /usr/bin/stty size >size; : >printed; read -r line"#,
+        );
+        let (pause, paused) = watch::channel(false);
+        let (sink, mut held, _rejected) = receiver_paused_by(paused);
+        let session = start(fixture.options(), Some(sink)).unwrap();
+        output_until(&mut held, b"READY").await;
+        pause.send_replace(true);
+        session.control.resize(81, 26).await.unwrap();
+        session.control.input(b"typed\n".to_vec()).unwrap();
+        until("answer to the input", || fixture.0.join("printed").exists()).await;
+        settle().await;
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("size")).unwrap(),
+            "26 81\n"
+        );
+        assert!(session.control.barrier(7, || true).await.unwrap());
+        assert!(matches!(next(&mut held).await, SessionEvent::Barrier(7)));
+        assert!(held.try_recv().is_err(), "a paused session read its PTY");
+        // The next connection is served although the paused one never resumed.
+        let (sink, mut live, _rejected) = receiver();
+        let snapshot = session.control.snapshot(Some(sink)).await.unwrap();
+        assert_eq!(replay(&snapshot), b"READY");
+        assert_eq!(output_until(&mut live, b"typed").await, b"got:typed");
+    }
+
+    #[tokio::test]
+    async fn a_session_already_waiting_for_its_pty_stays_paused_until_released() {
+        let fixture = Fixture::new(
+            "printf READY; while [ ! -e go ]; do /usr/bin/sleep 0.01; done; printf LATE; : >printed; read -r line",
+        );
+        let (pause, paused) = watch::channel(false);
+        let (sink, mut rx, _rejected) = receiver_paused_by(paused);
+        let _session = start(fixture.options(), Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        settle().await;
+        // Another session filled the queue while this one waits for its PTY.
+        pause.send_replace(true);
+        fs::write(fixture.0.join("go"), []).unwrap();
+        until("late output", || fixture.0.join("printed").exists()).await;
+        settle().await;
+        assert!(rx.try_recv().is_err(), "a paused session read its PTY");
+        pause.send_replace(false);
+        assert_eq!(output_until(&mut rx, b"LATE").await, b"LATE");
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_exits_while_paused_delivers_its_output_before_the_exit() {
+        // More than one read, and no more than the kernel holds for a program nobody reads.
+        const TAIL: usize = 8000;
+        let fixture = Fixture::new(&format!(
+            "printf READY; while [ ! -e go ]; do /usr/bin/sleep 0.01; done; /usr/bin/head -c {TAIL} /dev/zero; exit 23",
+        ));
+        let (pause, paused) = watch::channel(false);
+        let (sink, mut rx, _rejected) = receiver_paused_by(paused);
+        let _session = start(fixture.options(), Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        pause.send_replace(true);
+        fs::write(fixture.0.join("go"), []).unwrap();
+        // All of it is still in the PTY when the shell ends: the session reads it only then.
+        let (bytes, exit) = collect_exit(&mut rx).await;
+        assert_eq!(bytes, [0; TAIL]);
+        assert_eq!(exit.code, Some(23));
+        assert!(*pause.borrow());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_session_is_hung_up_and_killed_on_time() {
+        let fixture = Fixture::new(
+            "trap 'printf HUP; : >hup' HUP; printf READY; while :; do read -r line; done",
+        );
+        let (pause, paused) = watch::channel(false);
+        let (sink, mut rx, _rejected) = receiver_paused_by(paused);
+        let _clock = hold_clock();
+        let session = start(fixture.options(), Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        pause.send_replace(true);
+        session.control.close().await.unwrap();
+        until("hangup", || fixture.0.join("hup").exists()).await;
+        advance(CLOSE_GRACE - Duration::from_millis(1)).await;
+        settle().await;
+        assert!(rx.try_recv().is_err(), "a paused session read its PTY");
+        advance(Duration::from_millis(1)).await;
+        let deadline = Instant::now();
+        let (bytes, exit) = collect_exit(&mut rx).await;
+        assert_eq!(Instant::now(), deadline, "exit required extra virtual time");
+        assert_eq!(bytes, b"HUP");
+        assert_eq!(exit.signal.as_deref(), Some("SIGKILL"));
     }
 
     #[tokio::test]
@@ -998,40 +1522,240 @@ mod tests {
         assert_eq!(output_until(&mut rx, b"READY").await, b"READY");
         let first = vec![b'a'; 262_144];
         let second = vec![b'b'; 262_144];
-        session.control.input(first.clone()).await.unwrap();
-        session.control.input(second.clone()).await.unwrap();
+        session.control.input(first.clone()).unwrap();
+        session.control.input(second.clone()).unwrap();
         let (bytes, exit) = collect_exit(&mut rx).await;
         assert_eq!(exit.code, Some(0));
         assert_eq!(bytes, [first, second].concat());
     }
 
     #[tokio::test]
-    async fn stalled_input_does_not_block_control_or_pty_output() {
+    async fn a_live_shell_can_close_and_reopen_all_its_slave_descriptors() {
         let fixture = Fixture::new(
-            "/usr/bin/stty -echo; trap 'printf HUP; exit 0' HUP; printf READY; while :; do :; done",
+            r#"tty=$(/usr/bin/tty) || exit 1
+/usr/bin/stty -echo
+exec 0<&- 1>&- 2>&-
+read -r go <gate || exit 1
+exec 0<>"$tty" 1>&0 2>&0
+read -r first
+printf 'first=%s\n' "$first"
+read -r second
+printf 'second=%s\n' "$second""#,
+        );
+        let gate = fixture.0.join("gate");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &gate, Mode::RUSR | Mode::WUSR).unwrap();
+        let session = start(fixture.options(), None).unwrap();
+        let limit = Duration::from_secs(5);
+        // A nonblocking writer can open only once the shell has closed all three fds.
+        let writer = timeout(limit, async {
+            loop {
+                match rustix::fs::open(&gate, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+                    Err(Errno::NXIO) => tokio::task::yield_now().await,
+                    result => break result.unwrap(),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        timeout(limit, session.control.input_space.read_eio.notified())
+            .await
+            .expect("PTY master read did not return EIO");
+        let (sink, mut live, _rejected) = receiver();
+        let snapshot = timeout(limit, async {
+            session
+                .control
+                .input(b"one\n".to_vec())
+                .expect("input closed after EIO");
+            // The snapshot reply confirms that the actor dequeued the input.
+            session.control.snapshot(Some(sink)).await.unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(snapshot.exit.is_none());
+        rustix::io::write(&writer, b"go\n").unwrap();
+        // Require live output before the second input lets the shell exit.
+        assert_eq!(output_until(&mut live, b"one\r\n").await, b"first=one\r\n");
+        session.control.input(b"two\n".to_vec()).unwrap();
+        let (bytes, exit) = collect_exit(&mut live).await;
+        assert_eq!(bytes, b"second=two\r\n");
+        assert_eq!(exit.code, Some(0));
+    }
+
+    // A pending blocking task keeps virtual time from advancing on its own while a real child
+    // is between kernel events. Dropping the sender releases it.
+    fn hold_clock() -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        });
+        release
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_command_is_typed_once_400_ms_after_the_start() {
+        let fixture = Fixture::new(
+            r#"/usr/bin/stty -echo; printf READY; while read -r line; do printf 'got:%s\n' "$line"; done"#,
+        );
+        let mut options = fixture.options();
+        options.restore_command = Some("tmux attach".into());
+        let (sink, mut rx, _rejected) = receiver();
+        let _clock = hold_clock();
+        let session = start(options, Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        advance(Duration::from_millis(399)).await;
+        // Typed first, so the shell reads it first: the command is not there yet.
+        session.control.input(b"early\n".to_vec()).unwrap();
+        assert_eq!(output_until(&mut rx, b"\n").await, b"got:early\r\n");
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(output_until(&mut rx, b"\n").await, b"got:tmux attach\r\n");
+        advance(Duration::from_secs(1)).await;
+        session.control.input(b"last\n".to_vec()).unwrap();
+        assert_eq!(output_until(&mut rx, b"\n").await, b"got:last\r\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_command_is_dropped_by_close() {
+        // The tty echoes what is written to it, whether or not the program reads.
+        let fixture = Fixture::new("trap '' HUP; printf READY; while read -r line; do :; done");
+        let mut options = fixture.options();
+        options.restore_command = Some("never-typed".into());
+        let (sink, mut rx, _rejected) = receiver();
+        let _clock = hold_clock();
+        let session = start(options, Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        session.control.close().await.unwrap();
+        advance(Duration::from_millis(400)).await;
+        // One more actor turn, so a command wrongly queued at the deadline is written.
+        session.control.snapshot(None).await.unwrap();
+        let (sink, mut after, _rejected) = receiver();
+        session.control.snapshot(Some(sink)).await.unwrap();
+        advance(CLOSE_GRACE).await;
+        let (bytes, _) = collect_exit(&mut after).await;
+        let ring = replay(&session.control.snapshot(None).await.unwrap());
+        for seen in [bytes, ring] {
+            assert!(!seen.windows(11).any(|window| window == b"never-typed"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_requested_as_the_restore_command_falls_due_still_drops_it() {
+        // The session picks among its ready events at random, so one round proves little.
+        for _ in 0..32 {
+            let fixture = Fixture::new("trap '' HUP; printf READY; while read -r line; do :; done");
+            let mut options = fixture.options();
+            options.restore_command = Some("never-typed".into());
+            let (sink, mut rx, _rejected) = receiver();
+            let _clock = hold_clock();
+            let session = start(options, Some(sink)).unwrap();
+            output_until(&mut rx, b"READY").await;
+            // This task runs before the session it wakes, so the session finds both.
+            advance(RESTORE_DELAY).await;
+            session.control.close().await.unwrap();
+            session.control.snapshot(None).await.unwrap();
+            advance(CLOSE_GRACE).await;
+            while session.control.snapshot(None).await.unwrap().exit.is_none() {
+                tokio::task::yield_now().await;
+            }
+            let ring = replay(&session.control.snapshot(None).await.unwrap());
+            assert_eq!(ring, b"READY");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_command_is_charged_to_the_input_budget_until_it_is_written_or_dropped() {
+        const LINE: &str = "tmux attach";
+        let fixture = Fixture::new(
+            r#"/usr/bin/stty -echo; printf READY; while read -r line; do printf 'got:%s\n' "$line"; [ "$line" = quit ] && exit; done"#,
+        );
+        let free = |session: &StartedSession| session.control.input_space.bytes.available_permits();
+        let charged = INPUT_BYTES - (LINE.len() + 1 + ENTRY_BYTES);
+        for ending in ["written", "closed", "exited"] {
+            let mut options = fixture.options();
+            options.restore_command = Some(LINE.into());
+            let (sink, mut rx, _rejected) = receiver();
+            let _clock = hold_clock();
+            let session = start(options, Some(sink)).unwrap();
+            assert_eq!(free(&session), charged, "{ending}");
+            output_until(&mut rx, b"READY").await;
+            match ending {
+                "written" => {
+                    advance(RESTORE_DELAY).await;
+                    assert_eq!(output_until(&mut rx, b"\n").await, b"got:tmux attach\r\n");
+                }
+                "closed" => session.control.close().await.unwrap(),
+                _ => {
+                    session.control.input(b"quit\n".to_vec()).unwrap();
+                    collect_exit(&mut rx).await;
+                }
+            }
+            assert_eq!(free(&session), INPUT_BYTES, "{ending}");
+        }
+    }
+
+    #[tokio::test]
+    async fn input_past_a_stuck_sessions_budget_is_dropped_whole_without_waiting() {
+        let fixture = Fixture::new(
+            "/usr/bin/stty raw -echo; trap 'printf HUP; exit 0' HUP; printf READY; while :; do :; done",
         );
         let (sink, mut rx, _rejected) = receiver();
         let session = start(fixture.options(), Some(sink)).unwrap();
         output_until(&mut rx, b"READY").await;
+        // More than the kernel buffers, so it stays at the head of the queue.
+        let head = 1024 * 1024;
+        session.control.input(vec![b'x'; head]).unwrap();
+        for _ in 0..10_000 {
+            session.control.input(vec![b'y']).unwrap();
+        }
+        // Each frame costs its length plus the entry charge.
+        let room = INPUT_BYTES - (head + ENTRY_BYTES) - 10_000 * (1 + ENTRY_BYTES);
+        assert!(matches!(
+            session.control.input(vec![b'z'; room - ENTRY_BYTES + 1]),
+            Err(ControlError::InputDropped { first: true })
+        ));
         session
             .control
-            .input(vec![b'x'; INPUT_BYTES])
-            .await
+            .input(vec![b'z'; room - ENTRY_BYTES])
             .unwrap();
-        let mut blocked = Box::pin(session.control.input(vec![b'y']));
         assert!(matches!(
-            std::future::poll_fn(|cx| {
-                use std::{future::Future, task::Poll};
-                Poll::Ready(blocked.as_mut().poll(cx))
-            })
-            .await,
-            std::task::Poll::Pending
+            session.control.input(vec![b'z']),
+            Err(ControlError::InputDropped { first: false })
         ));
-        session.control.close().await.unwrap();
-        assert!(matches!(blocked.await, Err(ControlError::Closed)));
+        timeout(Duration::from_secs(1), session.control.close())
+            .await
+            .expect("close waited behind input")
+            .unwrap();
+        assert!(matches!(
+            session.control.input(vec![b'q']),
+            Err(ControlError::Closed)
+        ));
         let (bytes, exit) = collect_exit(&mut rx).await;
         assert!(bytes.ends_with(b"HUP"));
         assert_eq!(exit.code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_drop_after_the_shell_caught_up_starts_a_new_episode() {
+        const HELD: usize = 1024 * 1024;
+        let fixture = Fixture::new(&format!(
+            "/usr/bin/stty raw -echo; printf READY; while [ ! -e go ]; do /usr/bin/sleep 0.01; done; /usr/bin/head -c {HELD} >/dev/null; printf DRAINED; while :; do /usr/bin/sleep 1; done",
+        ));
+        let (sink, mut rx, _rejected) = receiver();
+        let session = start(fixture.options(), Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        session.control.input(vec![b'x'; HELD]).unwrap();
+        for first in [true, false] {
+            assert!(matches!(
+                session.control.input(vec![b'y'; INPUT_BYTES - HELD]),
+                Err(ControlError::InputDropped { first: actual }) if actual == first
+            ));
+        }
+        fs::write(fixture.0.join("go"), []).unwrap();
+        output_until(&mut rx, b"DRAINED").await;
+        // This frame never fits, so the queue's state alone decides the flag.
+        assert!(matches!(
+            session.control.input(vec![b'y'; INPUT_BYTES]),
+            Err(ControlError::InputDropped { first: true })
+        ));
     }
 
     #[tokio::test]
@@ -1044,15 +1768,50 @@ mod tests {
             .stdin(Stdio::from(slave.try_clone().unwrap()));
         set_controlling_terminal(&mut command, slave);
         let mut child = command.as_std_mut().spawn().unwrap();
-        assert_eq!(
-            termios::tcgetsid(master.get_ref()).unwrap().as_raw_pid() as u32,
-            child.id()
-        );
+        let pid = termios::tcgetsid(master.get_ref()).unwrap();
+        assert_eq!(pid.as_raw_pid() as u32, child.id());
+        WAITID_ERROR.set(Some(Errno::PERM));
         reap_failed_spawn(master.get_ref());
-        assert_eq!(
-            child.try_wait().unwrap_err().raw_os_error(),
-            Some(Errno::CHILD.raw_os_error())
-        );
+        let observe = || {
+            process::waitid(
+                process::WaitId::Pid(pid),
+                process::WaitIdOptions::EXITED
+                    | process::WaitIdOptions::NOHANG
+                    | process::WaitIdOptions::NOWAIT,
+            )
+        };
+        // The current-thread runtime has not polled the cleanup task yet.
+        assert!(observe().is_ok(), "failed spawn waited synchronously");
+        let result = timeout(Duration::from_secs(2), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                match observe() {
+                    Err(Errno::CHILD) => break,
+                    Ok(_) => {
+                        tick.tick().await;
+                    }
+                    Err(error) => panic!("could not observe failed-spawn child: {error}"),
+                }
+            }
+        })
+        .await;
+        // No other waiter runs between this check and the cleanup signal.
+        if result.is_err() && matches!(observe(), Ok(None)) {
+            child.kill().unwrap();
+        }
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Err(error) if Errno::from_io_error(&error) == Some(Errno::CHILD) => break,
+                    Ok(None) => sleep(CHILD_RETRY_DELAY).await,
+                    Err(error) => panic!("fixture cleanup failed: {error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        result.expect("failed-spawn child was not reaped");
     }
 
     #[tokio::test]
@@ -1131,6 +1890,105 @@ mod tests {
             session.control.snapshot(None).await.unwrap().exit,
             Some(exit)
         );
+    }
+
+    #[rstest::rstest]
+    #[case::live(false)]
+    #[case::interrupted(true)]
+    #[tokio::test]
+    async fn escalation_survives_waitid_failure(#[case] interrupted: bool) {
+        let fixture =
+            Fixture::new("trap 'printf HUP' HUP; printf READY; while :; do read -r line; done");
+        let (sink, mut rx, _rejected) = receiver();
+        let session = start(fixture.options(), Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        let closing = Instant::now();
+        session.control.close().await.unwrap();
+        output_until(&mut rx, b"HUP").await;
+        WAITID_ERROR.set(Some(Errno::PERM));
+        FAIL_TRY_WAIT.set(interrupted);
+        let event = timeout(CLOSE_GRACE + Duration::from_secs(2), rx.recv()).await;
+        let elapsed = closing.elapsed();
+        WAITID_ERROR.set(None);
+        if event.is_err() {
+            // Clean up even when this regression leaves the shell running. The
+            // actor cannot reap between these syscalls on the current thread.
+            let pid = Pid::from_raw(session.pid as i32).unwrap();
+            if matches!(probe_child(pid), Ok(None)) {
+                process::kill_process(pid, Signal::KILL).unwrap();
+            }
+            collect_exit(&mut rx).await;
+        }
+        assert!(matches!(
+            event.expect("escalation did not end the session"),
+            Some(SessionEvent::Exit(SessionExit { code: None, signal: Some(signal) }))
+                if signal == "SIGKILL"
+        ));
+        assert!(!FAIL_TRY_WAIT.get());
+        let retry = if interrupted {
+            CHILD_RETRY_DELAY
+        } else {
+            Duration::ZERO
+        };
+        assert!(elapsed >= CLOSE_GRACE + retry);
+    }
+
+    #[rstest::rstest]
+    #[case::reaped_by_fallback(Errno::PERM, Some(23))]
+    #[case::lost(Errno::CHILD, None)]
+    #[tokio::test]
+    async fn escalation_does_not_signal_a_reused_id(
+        #[case] error: Errno,
+        #[case] code: Option<i32>,
+    ) {
+        let fixture = Fixture::new("exit 23");
+        let options = fixture.options();
+        let (master, slave) = open_pty(geometry(80, 24)).unwrap();
+        let (child, pid) =
+            spawn_shell(&master, slave, &options.shell, &options.cwd, &options.env).unwrap();
+        let mut child = OwnedChild::new(child, pid);
+        timeout(Duration::from_secs(5), async {
+            while probe_child(pid).unwrap().is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let sentinel = Fixture::new("printf READY; read -r line; exit 42");
+        let (sink, mut rx, _rejected) = receiver();
+        let session = start(sentinel.options(), Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        // Substitute a second, owned fixture for the numeric ID. Any signal sent
+        // after losing ownership or reaping would reach that fixture instead.
+        child.pid = Pid::from_raw(session.pid as i32).unwrap();
+        WAITID_ERROR.set(Some(error));
+        let retry = child.signal_group(Signal::KILL);
+        WAITID_ERROR.set(None);
+        child.pid = pid;
+        let status = child.wait().await;
+        if error == Errno::CHILD {
+            // The injected error did not actually reap the original fixture.
+            child.child.wait().await.unwrap();
+        }
+        session.control.input(b"go\n".to_vec()).unwrap();
+        assert_eq!(collect_exit(&mut rx).await.1.code, Some(42));
+        assert_eq!(status.and_then(|status| status.code()), code);
+        assert!(!retry);
+    }
+
+    #[test]
+    fn a_restore_seed_is_dropped_in_chunks_not_as_one_block() {
+        const CHUNK: usize = 64 * 1024;
+        let seed: Vec<u8> = (0..8 * CHUNK).map(|n| (n / CHUNK) as u8).collect();
+        let mut ring = Ring::new(seed.len(), &seed);
+        assert!(!ring.trimmed);
+        assert!(ring.chunks.iter().all(|chunk| chunk.len() <= CHUNK));
+        ring.push(Arc::from(&b"!"[..]));
+        assert_eq!(ring.bytes, 7 * CHUNK + 1);
+        assert!(ring.trimmed);
+        let kept: Vec<u8> = ring.chunks.iter().flat_map(|c| c.iter().copied()).collect();
+        assert_eq!(kept, [&seed[CHUNK..], b"!"].concat());
     }
 
     #[test]

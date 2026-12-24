@@ -53,8 +53,11 @@ export interface ThemeBrowserControls {
   activeSlot: ThemeSlot;
   /** The name of each slot's current pick, for the note under the slot picker. */
   slotNames: Record<ThemeSlot, string>;
-  /** Import a theme from a URL/name/command. Omit to hide the Import section. */
-  onImport?: ((source: string) => void) | undefined;
+  /**
+   * Import a theme from a URL/name/command, or from the pasted text of a theme file, which arrives
+   * as `content` with an empty `source`. Omit to hide the Import section.
+   */
+  onImport?: ((source: string, content?: string) => void) | undefined;
   /** True while an import is in flight. */
   importing?: boolean | undefined;
 }
@@ -167,7 +170,7 @@ const ThemeImport = ({
   onImport,
   busy,
 }: {
-  onImport: (source: string) => void;
+  onImport: (source: string, content?: string) => void;
   busy: boolean | undefined;
 }) => {
   const labelId = useId();
@@ -194,6 +197,16 @@ const ThemeImport = ({
           autoCapitalize="off"
           autoCorrect="off"
           onChange={(e) => setSource(e.target.value)}
+          // A theme file is many lines, and a single-line input would drop the breaks: it is taken
+          // here, whole. A one-line paste, with or without a trailing newline, stays in the field.
+          onPaste={(e) => {
+            const text = e.clipboardData.getData('text/plain');
+            if (!/[\r\n]/.test(text.trim())) return;
+            e.preventDefault();
+            if (busy) return;
+            onImport('', text);
+            setSource('');
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') submit();
           }}

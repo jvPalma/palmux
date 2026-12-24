@@ -678,7 +678,7 @@ describe('theme sub-view', () => {
 // happy-dom neither lays out nor cascades, so these read the real stylesheets
 // (PostCSS, so a comment or a string cannot desynchronise the read) the way
 // ui.test.tsx and press-consumers.test.tsx do. What they cannot prove — that the
-// controls MEASURE 28px at 1440 and 36px at 390, that a click draws no ring —
+// controls MEASURE 24px at 1440 and 36px at 390, that a click draws no ring —
 // is a browser's to check.
 const SRC = join(__dirname, '..');
 const cssText = (rel: string): string => readFileSync(join(SRC, rel), 'utf8');
@@ -774,7 +774,7 @@ function px(decl: Decl | null, ctl: number): number {
 }
 
 describe.each([
-  ['desktop', undefined, 28],
+  ['desktop', undefined, 24],
   ['mobile', 'true', 36],
 ] as const)('control height on %s', (_, mobile, expected) => {
   beforeEach(() => {
@@ -796,7 +796,7 @@ describe.each([
 
   // `--ctl-h` is read off the stylesheet the way the cascade resolves it for
   // :root, so a mobile value that stopped reaching the root would fail here
-  // rather than leaving every assertion below comparing 28 to 28.
+  // rather than leaving every assertion below comparing 24 to 24.
   it('resolves --ctl-h from the stylesheet', () => {
     expect(px(winnerOn(document.documentElement, '--ctl-h'), 0)).toBe(expected);
   });
@@ -1014,7 +1014,7 @@ describe('icons', () => {
 
 // ── Rows: what the stylesheet promises about their geometry ───────────────────
 //
-// happy-dom lays nothing out, so a row's 44px, its fixed control column and its
+// happy-dom lays nothing out, so a row's 40px, its fixed control column and its
 // vertical centring cannot be MEASURED here (a browser does that: 1440px and
 // 390px, every control sharing both edges). What can be pinned is the rules that
 // produce them, read from the real sheets, and the markup they hang on.
@@ -1051,7 +1051,7 @@ describe('row geometry', () => {
         order: 0,
         conditional: false,
       },
-      28,
+      24,
     );
 
   it('lays a row out as a flexible label column and one fixed control column, centred', () => {
@@ -1067,17 +1067,24 @@ describe('row geometry', () => {
     expect(rule('index.css', '.drawer-settings-body .settings-form')['--set-control']).toBe('55%');
   });
 
-  // 28px of control and two 8px paddings is exactly the 44px floor, so a row with
+  // 24px of control and two 8px paddings is exactly the 40px floor, so a row with
   // no hint and a row with one both meet it with the control centred in either.
-  it('floors a row at the control height plus its own padding: 44px on desktop', () => {
+  it('floors a row at the control height plus its own padding: 40px on desktop', () => {
     const row = rule(VIEW, '.settings-view .srow');
     const [vertical] = (row['padding'] ?? '').split(' ');
     expect(lengthOf(vertical ?? '')).toBe(8);
-    expect(lengthOf(row['min-height'] ?? '')).toBe(28 + 2 * lengthOf(vertical ?? ''));
+    expect(lengthOf(row['min-height'] ?? '')).toBe(24 + 2 * lengthOf(vertical ?? ''));
+  });
+
+  // A Switch is 24px on every device, so its row sits on the floor. Compact is the
+  // desktop's: a phone keeps the 44px touch floor.
+  it('keeps a 44px floor on a phone, where no compact row is wanted', () => {
+    const row = rule(VIEW, ":root[data-mobile='true'] .settings-view .srow");
+    expect(row['min-height']).toBe('44px');
   });
 
   // A border is height: without taking its pixel back from the padding, every row
-  // after the first would be 45px beside a first row of 44.
+  // after the first would be 41px beside a first row of 40.
   it('takes the hairline’s pixel back from the padding, so every row is the same height', () => {
     const first = rule(VIEW, '.settings-view .srow');
     const next = rule(VIEW, '.settings-view .srow + .srow');
@@ -1170,7 +1177,7 @@ describe('section titles', () => {
     const triggers = document.querySelectorAll('.settings-section > .ui-collapsible-trigger');
     expect(triggers.length).toBeGreaterThan(0);
     for (const trigger of triggers) {
-      expect(px(winnerOn(trigger, 'min-height'), 28), trigger.textContent ?? '').toBe(28);
+      expect(px(winnerOn(trigger, 'min-height'), 24), trigger.textContent ?? '').toBe(24);
     }
   });
 });

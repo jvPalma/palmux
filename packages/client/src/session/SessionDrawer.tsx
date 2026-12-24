@@ -8,7 +8,8 @@
 // button: the scrim strip, a swipe and every action that leaves the drawer close
 // it, and Escape does for a keyboard or assistive tech that has focus in here.
 // Lists every workspace tab as a colour dot, a title and a subdued number; a
-// non-terminal tab adds its kind icon. A row is compact (`--drawer-row-h`, 28px
+// non-terminal tab adds its kind icon, and a terminal that wants a look adds the
+// attention mark before its number. A row is compact (`--drawer-row-h`, 28px
 // under the mobile class) so more of them fit above the footer.
 //
 // Reach order, bottom → top: the footer, the bottom-anchored session list, and at
@@ -112,6 +113,7 @@ import { ICONS as DOCK_ICONS, type IconName } from './DockPanel';
 import { SettingsFields, type SettingsSubView } from '../settings/SettingsFields';
 import { ErrorBoundary, IconButton, Segmented, type SegmentedOption } from '../ui';
 import { Icon } from '../ui/icons';
+import { AttentionMark } from '../ui/AttentionMark';
 import { useLeavingItems, type TrackedRow } from '../ui/useLeavingItems';
 import { consumeGesture, press, pressClick, pressMove } from '../panes/press';
 import type { ClientSettings, ThemeTarget } from '../settings/settings';
@@ -198,7 +200,7 @@ interface SessionDrawerProps {
   /** Keybindings stay a modal — the editor needs the room. */
   onOpenKeybindings?: (() => void) | undefined;
   onOpenTips?: (() => void) | undefined;
-  onImportTheme?: ((source: string, target: ThemeTarget) => void) | undefined;
+  onImportTheme?: ((source: string, target: ThemeTarget, content?: string) => void) | undefined;
   importingTheme?: boolean | undefined;
   /** Server build the client last saw, shown next to the reload control. */
   appVersion?: string | undefined;
@@ -958,6 +960,7 @@ export const SessionDrawer = ({
             </span>
           )}
           <span className="drawer-session-title">{displayTitle(tab)}</span>
+          <AttentionMark attention={tab.attention} />
           {/* The tab number: the id is what the URL used to carry, so it is still
               how you name a tab. Secondary text — it is not what the row is about. */}
           <span className="drawer-num" data-testid={`drawer-num-${tab.id}`}>

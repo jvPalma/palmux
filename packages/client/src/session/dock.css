@@ -120,8 +120,8 @@
 
 .dock-rail-btn {
   position: relative;
-  width: 28px;
-  height: 28px;
+  width: var(--ctl-h);
+  height: var(--ctl-h);
   display: flex;
   align-items: center;
   justify-content: center;

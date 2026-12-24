@@ -55,8 +55,21 @@ palmux_serving() {
     curl -sf -o /dev/null "http://127.0.0.1:${PALMUX_PORT}/ping" 2>/dev/null
 }
 
+# These paths travel through command substitutions. Check the producer's exit
+# status and reject newlines before a substitution can strip them.
+palmux_read_path() {
+  local path fd reader rc=0
+  exec {fd}< <("$@" 2>/dev/null) || return 2
+  reader=$!
+  IFS= read -r -d '' -u "$fd" path || rc=2
+  exec {fd}<&-
+  wait "$reader" || return 2
+  [[ $rc == 0 && $path == /* && $path != *$'\n'* ]] || return 2
+  printf '%s\n' "$path"
+}
+
 palmux_cfg_dir() {
-  realpath -m -- "${PALMUX_CONFIG_DIR:-$HOME/.config/palmux}"
+  palmux_read_path realpath -zm -- "${PALMUX_CONFIG_DIR:-$HOME/.config/palmux}"
 }
 
 palmux_reap_patterns() {
@@ -68,12 +81,29 @@ palmux_valid_pid() {
   [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 <= 2147483647 ))
 }
 
+# Compare decimal strings: Bash arithmetic cannot represent all u64 values.
+palmux_valid_starttime() {
+  local LC_ALL=C max=18446744073709551615
+  [[ $1 =~ ^(0|[1-9][0-9]{0,19})$ ]] &&
+    { (( ${#1} < ${#max} )) || [[ ! x$1 > x$max ]]; }
+}
+
+# A missing /proc entry is not proof of death (for example with hidepid).
+palmux_pid_missing() {
+  local error
+  [[ ! -d /proc/$1 ]] || return 1
+  if error=$(LC_ALL=C builtin kill -0 -- "$1" 2>&1); then return 1; fi
+  [[ $error == *": ($1) - No such process" ]]
+}
+
+# A process that ended is a miss even before its parent reaps it, which a
+# container's PID 1 may never do.
 palmux_starttime() {
   local stat tail
   local -a fields
-  palmux_valid_pid "$1" || return 2
+  palmux_valid_pid "$1" && [[ /proc/self -ef /proc/$BASHPID ]] || return 2
   if ! stat=$(cat -- "/proc/$1/stat" 2>/dev/null); then
-    [[ ! -d /proc/$1 ]] && return 1
+    palmux_pid_missing "$1" && return 1
     return 2
   fi
   # comm can contain spaces, newlines and parentheses. The fields after
@@ -81,7 +111,10 @@ palmux_starttime() {
   tail=${stat##*) }
   [[ $tail != "$stat" && $stat == "$1 ("* ]] || return 2
   IFS=' ' read -r -a fields <<< "$tail"
-  [[ ${fields[19]-} =~ ^[0-9]+$ ]] || return 2
+  palmux_valid_starttime "${fields[19]-}" || return 2
+  # A zombie leader stays in the thread count (field 20) while its siblings
+  # run. Only a leader left alone proves that the whole process ended.
+  [[ ${fields[0]} != [ZX] || ${fields[17]} != 1 ]] || return 1
   printf '%s\n' "${fields[19]}"
 }
 
@@ -101,7 +134,8 @@ palmux_read_argv() {
   mapfile -d '' -t -u "$fd" argv_out
   exec {fd}<&-
   if ! wait "$reader" || (( ${#argv_out[@]} == 0 )); then
-    [[ ! -d /proc/$pid ]] && return 1
+    # A zombie has an empty argv too.
+    palmux_starttime "$pid" >/dev/null || (( $? != 1 )) || return 1
     return 2
   fi
 }
@@ -111,6 +145,7 @@ palmux_is_pty_host() {
   local i cfg='' found=0
   palmux_valid_pid "$1" || return 2
   palmux_read_argv "$1" argv || return "$?"
+  [[ -n ${argv[0]} ]] || return 2
   [[ ${argv[0]##*/} == palmux-pty-host ]] || return 1
   for ((i=1; i<${#argv[@]}; i++)); do
     if [[ ${argv[i]} == --config-dir ]]; then
@@ -163,7 +198,7 @@ palmux_file_stamp() {
 
 palmux_host_files() {
   local stamp ext
-  for ext in pid token sock; do
+  for ext in sock token pid; do
     stamp=$(palmux_file_stamp "$1.$ext") || return 1
     printf '%s\n' "$stamp"
   done
@@ -176,9 +211,33 @@ palmux_host_matches() {
   palmux_same_pid "$1" "$2"
 }
 
+# Run in a subshell so every return closes the fd and releases the lock.
+palmux_clean_host_record() (
+  local base=$1 snapshot=$2 run=${1%/*} fd pinned current i
+  local -a before after remaining=() extensions=(sock token pid)
+  [[ ! -L $run ]] || return 1
+  exec {fd}<"$run/." || return 1
+  pinned=/proc/self/fd/$fd
+  # Rust takes this same lock for both publication and Drop. Never hold it
+  # while signalling or waiting for the host to exit.
+  flock -x -w 2 "$fd" || return 1
+  [[ ! -L $run && $run -ef $pinned ]] || return 1
+  base=$pinned/${base##*/}
+  current=$(palmux_host_files "$base") || return 1
+  # The host may have unlinked its own files. Refuse the whole set if any
+  # remaining file has changed, and unlink only the original survivors.
+  mapfile -t before <<< "$snapshot"
+  mapfile -t after <<< "$current"
+  for i in "${!extensions[@]}"; do
+    [[ ${after[i]} != absent ]] || continue
+    [[ ${after[i]} == "${before[i]}" ]] || return 1
+    remaining+=("$base.${extensions[i]}")
+  done
+  if (( ${#remaining[@]} )); then rm -f -- "${remaining[@]}" || return 1; fi
+)
+
 palmux_stop_host_record() {
-  local base=$1 cfg=$2 snapshot current record pid start rc i
-  local -a before after
+  local base=$1 cfg=$2 snapshot current record pid start rc
   snapshot=$(palmux_host_files "$base") || return 1
   [[ -f $base.pid && ! -L $base.pid ]] || return 1
   record=$(LC_ALL=C awk '
@@ -187,7 +246,7 @@ palmux_stop_host_record() {
     END { if (!NR) exit 1 }
   ' "$base.pid" 2>/dev/null) || return 1
   IFS=' ' read -r pid start <<< "$record"
-  palmux_valid_pid "$pid" || return 1
+  palmux_valid_pid "$pid" && palmux_valid_starttime "$start" || return 1
 
   current=$(palmux_host_files "$base") && [[ $current == "$snapshot" ]] || return 1
   if palmux_host_matches "$pid" "$start" "$cfg"; then
@@ -211,15 +270,7 @@ palmux_stop_host_record() {
     [[ $? == 1 ]] || return 1
   fi
 
-  current=$(palmux_host_files "$base") || return 1
-  # A host may unlink its own files while exiting. Only remove the remaining
-  # original files, and leave the entire set alone if anything was replaced.
-  mapfile -t before <<< "$snapshot"
-  mapfile -t after <<< "$current"
-  for i in 0 1 2; do
-    [[ ${after[i]} == absent || ${after[i]} == "${before[i]}" ]] || return 1
-  done
-  rm -f -- "$base.token" "$base.sock" "$base.pid"
+  palmux_clean_host_record "$base" "$snapshot"
 }
 
 palmux_stop_pty_host() {
@@ -248,10 +299,10 @@ palmux_proc_path() {
   local cwd path=$2
   if [[ $path != /* ]]; then
     # -e also rejects a deleted or otherwise inaccessible cwd.
-    cwd=$(realpath -e -- "/proc/$1/cwd" 2>/dev/null) || return 2
+    cwd=$(palmux_read_path realpath -ze -- "/proc/$1/cwd") || return 2
     path=$cwd/$path
   fi
-  realpath -m -- "$path" 2>/dev/null || return 2
+  palmux_read_path realpath -zm -- "$path"
 }
 
 palmux_proc_config() {
@@ -288,6 +339,11 @@ palmux_proc_config() {
   palmux_proc_path "$pid" "$cfg"
 }
 
+# PALMUX_NODE may name a versioned binary, such as /opt/node24.
+palmux_is_node() {
+  [[ $1 =~ ^node(js|[0-9]+)?$ ]]
+}
+
 # Recognize the operand, not simply an argv entry that contains a repo path.
 # run.sh uses sh; the service/supervisor use the bundle or tsx CLI, and tsx
 # spawns Node with a preflight require and its loader before the entry point.
@@ -303,13 +359,14 @@ palmux_server_kind() {
       script=${argv[1]-}
       kind=supervisor
       ;;
-    node|nodejs)
+    node*)
+      palmux_is_node "$program" || return 1
       script=${argv[1]-}
       kind=worker
       if [[ $script == "$tsx/cli.mjs" ]]; then
         script=${argv[2]-}
       elif [[ $script == --import && ${argv[2]-} == tsx ]]; then
-        script=${argv[3-]}
+        script=${argv[3]-}
       elif [[ $script == --require && ${argv[2]-} == "$tsx/preflight.cjs" &&
               ( ${argv[3]-} == --import || ${argv[3]-} == --loader ) &&
               ${argv[4]-} == file://*/tsx/dist/loader.mjs ]]; then
@@ -327,12 +384,13 @@ palmux_server_kind() {
     "supervisor:$REPO/scripts/run.sh"|"worker:$REPO/packages/server/src/index.ts"|"worker:$REPO/bin/palmux.mjs") ;;
     *) return 1 ;;
   esac
-  exe=$(readlink -- "/proc/$pid/exe" 2>/dev/null) || return 2
+  exe=$(palmux_read_path readlink -z -- "/proc/$pid/exe") || return 2
   case $kind:${exe##*/} in
-    supervisor:sh|supervisor:dash|supervisor:bash|supervisor:ash|supervisor:busybox|worker:node|worker:nodejs)
-      printf '%s\n' "$kind" ;;
+    supervisor:sh|supervisor:dash|supervisor:bash|supervisor:ash|supervisor:busybox) ;;
+    worker:node*) palmux_is_node "${exe##*/}" || return 1 ;;
     *) return 1 ;;
   esac
+  printf '%s\n' "$kind"
 }
 
 palmux_server_matches() {
@@ -345,26 +403,46 @@ palmux_server_matches() {
   [[ $actual == "$cfg" ]]
 }
 
+# A failed systemctl query alone cannot rule out a live user manager.
+palmux_no_local_user_transport() {
+  local runtime endpoint error
+  [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} ]] || return 1
+  for runtime in "/run/user/$EUID" "${XDG_RUNTIME_DIR:-}"; do
+    [[ -n $runtime ]] || continue
+    [[ $runtime == /* ]] || return 1
+    for endpoint in systemd/private bus; do
+      # Unlike a shell file test, stat distinguishes ENOENT from an
+      # inaccessible parent. Any entry (even a stale socket) is ambiguous.
+      if error=$(LC_ALL=C stat -- "$runtime/$endpoint" 2>&1); then return 1; fi
+      [[ $error == 'stat: cannot stat'*': No such file or directory' ]] || return 1
+    done
+  done
+}
+
 # Stop-only routing. In particular, do not change palmux_systemd_managed's
 # answer for start/restart. A live unit's checkout alone is not its identity.
 palmux_stop_unit_pid() {
-  local wd pid state
+  local wd pid state wd_failed=0 load_failed=0
   command -v systemctl >/dev/null 2>&1 || return 1
-  if ! wd=$(systemctl --user show palmux.service -p WorkingDirectory --value 2>/dev/null); then
-    # An unavailable user bus is normal on a supervised install. If we can
-    # see a loaded or enabled unit despite the failed query, do not guess.
-    if state=$(systemctl --user show palmux.service -p LoadState --value 2>/dev/null); then
-      [[ $state == not-found ]] && return 1
-      return 2
-    fi
-    systemctl --user is-enabled --quiet palmux.service 2>/dev/null && return 2
-    return 1
+  # Keep the property's trailing newlines distinct from the output delimiter.
+  if wd=$(systemctl --user show palmux.service -p WorkingDirectory --value 2>/dev/null && printf '.'); then
+    wd=${wd%.}
+    wd=${wd%$'\n'}
+  else
+    wd=''
+    wd_failed=1
   fi
   if [[ -z $wd ]]; then
-    state=$(systemctl --user show palmux.service -p LoadState --value 2>/dev/null) || return 2
+    # A missing unit can make show exit nonzero. Otherwise require both
+    # queries to fail and rule out the local transports before falling back.
+    state=$(systemctl --user show palmux.service -p LoadState --value 2>/dev/null) || load_failed=1
     [[ $state == not-found ]] && return 1
+    if (( wd_failed && load_failed )) && [[ -z $state ]] && palmux_no_local_user_transport; then
+      return 1
+    fi
     return 2
   fi
+  [[ $wd == /* ]] || return 2
   [[ $wd == "$REPO/packages/server" || $wd == "$REPO" ]] || return 1
   pid=$(systemctl --user show palmux.service -p MainPID --value 2>/dev/null) || return 2
   if [[ $pid == 0 ]]; then
@@ -378,12 +456,16 @@ palmux_stop_unit_pid() {
 
 palmux_stop_unit() {
   local cfg=$1 pid start unit_cfg
+  local -a candidates
   pid=$(palmux_stop_unit_pid) || return "$?"
   start=$(palmux_starttime "$pid") || return 2
   [[ $(palmux_server_kind "$pid") == worker ]] || return 2
   unit_cfg=$(palmux_proc_config "$pid") || return 2
   palmux_same_pid "$pid" "$start" || return 2
   [[ $unit_cfg == "$cfg" ]] || return 1
+  # Check that enumeration works before stopping the unit. Reap from a fresh
+  # listing afterwards; the unit stop can change which processes remain.
+  palmux_list_pids candidates || return 2
   [[ $(palmux_stop_unit_pid) == "$pid" ]] || return 2
   palmux_server_matches "$pid" "$start" "$cfg" worker || return 2
   echo "palmux: stopping systemd unit"
@@ -391,9 +473,31 @@ palmux_stop_unit() {
   palmux_wait_gone "$pid" "$start" 5 || return 2
 }
 
+# A glob cannot distinguish an unreadable /proc from an empty match. Refuse
+# mounts that can hide processes and check both the listing status and our PID.
+palmux_list_pids() {
+  local listing
+  [[ /proc/self -ef /proc/$BASHPID ]] || return 1
+  # Read the kernel's mount table without requiring findmnt for plain stop.
+  LC_ALL=C awk '
+    $5 == "/proc" {
+      mounts++
+      for (i = 7; i <= NF && $i != "-"; i++) {}
+      if (i + 3 != NF || $(i + 1) != "proc") { bad = 1; next }
+      n = split($6 "," $(i + 3), opts, ",")
+      for (j = 1; j <= n; j++)
+        if (opts[j] ~ /^hidepid=/ && opts[j] != "hidepid=0" && opts[j] != "hidepid=off") bad = 1
+    }
+    END { exit (mounts != 1 || bad) }
+  ' /proc/self/mountinfo 2>/dev/null || return 1
+  listing=$(find /proc -mindepth 1 -maxdepth 1 -name '[0-9]*' -printf '%f\n' 2>/dev/null) || return 1
+  [[ $'\n'$listing$'\n' == *$'\n'"$BASHPID"$'\n'* ]] || return 1
+  mapfile -t "$1" <<< "$listing"
+}
+
 palmux_stop_servers() {
-  local cfg=$1 phase proc pid start actual rc record='' recorded='' current
-  local -a patterns pids starts
+  local cfg=$1 phase pid start actual rc record='' recorded='' current
+  local -a patterns candidates pids starts
   local pidfile="$REPO/palmux.pid"
   mapfile -t patterns < <(palmux_reap_patterns)
   if [[ -f $pidfile && ! -L $pidfile ]]; then
@@ -405,12 +509,19 @@ palmux_stop_servers() {
   # again; a surviving supervisor could otherwise relaunch a stopped worker.
   for phase in supervisor worker; do
     pids=() starts=()
-    for proc in /proc/[0-9]*; do
-      pid=${proc##*/}
-      if [[ $pid != "$recorded" ]] && ! LC_ALL=C grep -azFq \
-        -e "${patterns[0]}" -e "${patterns[1]}" -e "${patterns[2]}" \
-        -e 'run.sh' -e 'index.ts' -e 'palmux.mjs' -- "$proc/cmdline" 2>/dev/null; then
-        continue
+    palmux_list_pids candidates || return 1
+    for pid in "${candidates[@]}"; do
+      palmux_valid_pid "$pid" || return 1
+      if [[ $pid != "$recorded" ]]; then
+        if LC_ALL=C grep -azFq \
+          -e "${patterns[0]}" -e "${patterns[1]}" -e "${patterns[2]}" \
+          -e 'run.sh' -e 'index.ts' -e 'palmux.mjs' -- "/proc/$pid/cmdline" 2>/dev/null; then
+          :
+        else
+          rc=$?
+          if (( rc == 1 )) || palmux_pid_missing "$pid"; then continue; fi
+          return 1
+        fi
       fi
       if start=$(palmux_starttime "$pid"); then
         if palmux_server_matches "$pid" "$start" "$cfg" "$phase"; then

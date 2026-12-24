@@ -25,6 +25,10 @@ interface TabSheetProps {
   onCloseTab: (id: string) => void;
   /** Keep a preview tab open (pin it). */
   onPin?: ((id: string) => void) | undefined;
+  /** Whether this terminal is shown as its agent's chat. */
+  chatOn?: boolean | undefined;
+  /** Swap a terminal between the chat and the terminal. Absent: the sheet has no row. */
+  onToggleChat?: ((id: string) => void) | undefined;
   onDismiss: () => void;
 }
 
@@ -40,6 +44,8 @@ export const TabSheet = ({
   onRemoveFromGroup,
   onCloseTab,
   onPin,
+  chatOn,
+  onToggleChat,
   onDismiss,
 }: TabSheetProps) => {
   const [name, setName] = useState(tab.name ?? '');
@@ -67,6 +73,19 @@ export const TabSheet = ({
             })}
           >
             <Icon name="pin" size={14} /> Keep open
+          </button>
+        )}
+        {onToggleChat && tab.kind === 'terminal' && (
+          <button
+            className="sheet-btn"
+            data-testid="tab-sheet-chat"
+            {...pressClick(() => {
+              onToggleChat(tab.id);
+              onDismiss();
+            })}
+          >
+            <Icon name={chatOn ? 'terminal' : 'comment'} size={14} />{' '}
+            {chatOn ? 'Show terminal' : 'Show as chat'}
           </button>
         )}
         <input

@@ -36,15 +36,21 @@ export function parseHexColor(input: string): number | null {
 /**
  * Parse a key/value color theme. Handles `:` (Xresources), `=` (Termux/Ghostty),
  * and whitespace (Kitty) as the key/value separator; `colorN` / `color N` keys;
- * and Ghostty's `palette = N=#hex` lines. Requires foreground + background.
+ * and Ghostty's `palette = N=#hex` and `cursor-color` lines. Requires foreground + background.
+ * A `# palmux-name:` line names the theme; a Ghostty file has no name of its own.
  */
 export function parseKeyValueTheme(text: string, id: string, name: string): ColorProfile | null {
   let fg: number | null = null;
   let bg: number | null = null;
+  let cursor: number | null = null;
+  let title = '';
   const ansi: (number | null)[] = Array.from({ length: 16 }, () => null);
 
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
+    // Read before the comment skip: the line is a comment to every other reader of the file.
+    const named = /^#\s*palmux-name:(.*)$/.exec(line);
+    if (named) title ||= named[1]!.trim();
     if (!line || line.startsWith('!') || line.startsWith('#') || line.startsWith('//')) continue;
 
     // Ghostty: `palette = 0=#1d2021`
@@ -71,11 +77,14 @@ export function parseKeyValueTheme(text: string, id: string, name: string): Colo
     }
     if (/(?:^|[.*])foreground$/i.test(key)) fg = val;
     else if (/(?:^|[.*])background$/i.test(key)) bg = val;
+    else if (/(?:^|[.*])cursor-color$/i.test(key)) cursor = val;
   }
 
   if (fg === null || bg === null) return null;
   const ansi16 = ansi.map((c) => (c === null ? fg! : c));
-  return { id, name, fg, bg, ansi16 };
+  const profile: ColorProfile = { id, name: title || name, fg, bg, ansi16 };
+  if (cursor !== null) profile.cursor = cursor;
+  return profile;
 }
 
 // The eight standard ANSI color names, in slot order (0–7 normal, 8–15 bright).

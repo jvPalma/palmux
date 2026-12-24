@@ -56,19 +56,32 @@ const RESTORE_DELAY_MS = 400;
 // emulator must present a clean, un-nested environment, like a native terminal.
 const MULTIPLEXER_VARS = ['TMUX', 'TMUX_PANE', 'STY', 'WINDOW'] as const;
 
-/** The child shell's environment: inherited, minus multiplexer context, with TERM forced. */
+/**
+ * The child shell's environment: inherited, minus multiplexer context, with TERM forced. `tabId` and
+ * `gen` tell a program that has no terminal on any of its streams which one it runs in; an
+ * inherited pair names the terminal this server was started from, so it never goes through.
+ */
 export function buildShellEnv(
   base: NodeJS.ProcessEnv = process.env,
   hintDir?: string,
+  tabId?: string,
+  gen?: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   for (const key of MULTIPLEXER_VARS) delete env[key];
+  delete env['PALMUX_TAB_ID'];
+  delete env['PALMUX_TAB_GEN'];
   env['TERM'] = 'xterm-256color';
   env['COLORTERM'] = 'truecolor';
   env['TERM_PROGRAM'] = 'palmux';
   if (hintDir) env['PALMUX_RESTORE_HINT_DIR'] = hintDir;
+  if (tabId) env['PALMUX_TAB_ID'] = tabId;
+  if (gen) env['PALMUX_TAB_GEN'] = gen;
   return env;
 }
+
+/** The ring drops whole chunks, so a seeded ring is cut no coarser than this. */
+const SEED_CHUNK_BYTES = 64 * 1024;
 
 // Alt-screen enter/leave. The restored ring is replayed as SCROLLBACK into a
 // fresh terminal, so it must not switch buffers: a `?1049h` mid-replay would put
@@ -78,17 +91,27 @@ export function buildShellEnv(
 // repaints over it immediately, and the alternative is a blank terminal.
 const ALT_SCREEN_RE = /\x1b\[\?(?:1049|1047|47)[hl]/g;
 
-/** Prepare a persisted ring for replay into a freshly spawned terminal. */
-export function prepareRestoreRing(ring: Buffer): Buffer {
-  const flat = ring.toString('latin1').replace(ALT_SCREEN_RE, '');
+// The marker is real text, so it is encoded as utf8, unlike the ring: through
+// latin1 each box-drawing char would be truncated to one byte and emit mojibake.
+const RESTORED_MARKER = Buffer.from('\x1b[0m\r\n\x1b[2m── restored ──\x1b[0m\r\n', 'utf8');
+
+/**
+ * Prepare a persisted ring for replay into a freshly spawned terminal, in at most
+ * `maxBytes`: the ring that stores the result drops whatever is over its own size.
+ */
+export function prepareRestoreRing(ring: Buffer, maxBytes = Infinity): Buffer {
+  let newest = ring;
+  const room = maxBytes - RESTORED_MARKER.length;
+  if (ring.length > room) {
+    const start = ring.length - Math.max(0, room);
+    // Searched from one byte early, so a line that starts at the cut is kept.
+    const nl = ring.indexOf(0x0a, start - 1);
+    newest = ring.subarray(nl === -1 ? start : nl + 1);
+  }
+  // The ring is RAW BYTES, so it round-trips through latin1.
+  const flat = newest.toString('latin1').replace(ALT_SCREEN_RE, '');
   if (!flat.trim()) return Buffer.alloc(0);
-  // The ring is RAW BYTES, so it round-trips through latin1; the marker is real
-  // text and has to be encoded as utf8 — sending it through latin1 too would
-  // truncate each box-drawing char to one byte and emit mojibake.
-  return Buffer.concat([
-    Buffer.from(flat, 'latin1'),
-    Buffer.from('\x1b[0m\r\n\x1b[2m── restored ──\x1b[0m\r\n', 'utf8'),
-  ]);
+  return Buffer.concat([Buffer.from(flat, 'latin1'), RESTORED_MARKER]);
 }
 
 export function spawnSession(opts: PtyOptions & { env: NodeJS.ProcessEnv }): PtySession {
@@ -137,6 +160,18 @@ const MODE_RE = /\x1b\[\?([\d;]+)([hl])/g;
 const DA1_RE = /(?:\x1b\[|\u009b)0?c/g;
 const DA1_REPLY = '\x1b[?62;4;9;22c';
 
+// A mode set/reset or a title that the end of a chunk cut short. Text that is
+// already complete never matches, so it is not applied twice. The optional last
+// ESC is the first half of a title's ST terminator.
+const UNFINISHED_SEQUENCE_RE = /\x1b(?:\](?:[02](?:;[^\x07\x1b]*\x1b?)?)?|\[(?:\?[\d;]*)?)?$/;
+const SCAN_TAIL_BYTES = 256;
+
+/** What of `output` the next chunk may still complete. */
+function unfinishedSequence(output: string): string {
+  const tail = UNFINISHED_SEQUENCE_RE.exec(output.slice(-SCAN_TAIL_BYTES))?.[0] ?? '';
+  return Buffer.byteLength(tail) > SCAN_TAIL_BYTES ? '' : tail;
+}
+
 export class PtySession {
   private readonly pty: PtyTransport;
   // The ONE client currently owning this session (see `attach`). Output goes
@@ -159,6 +194,12 @@ export class PtySession {
   private readonly maxBufferedBytes: number;
   private trimmed: boolean;
   private da1Tail = '';
+  // Carried into the next chunk's title and mode scan.
+  private scanTail = '';
+  private readonly detachTransport: () => void;
+  private disposed = false;
+  /** How the shell ended, for a client that attaches after it did. */
+  private ended: { exitCode: number; signal: number | null } | null = null;
 
   cols: number;
   rows: number;
@@ -182,8 +223,15 @@ export class PtySession {
     this.trimmed = init.trimmed ?? false;
     this.title = init.title ?? '';
     if (init.ring?.length) {
-      this.chunks.push(init.ring);
-      this.bufferedBytes = init.ring.length;
+      const start = Math.max(0, init.ring.length - this.maxBufferedBytes);
+      if (start > 0) this.trimmed = true;
+      for (let at = start; at < init.ring.length; at += SEED_CHUNK_BYTES) {
+        // Copied, because a view would keep the whole seed in memory after its part of
+        // the ring is dropped.
+        this.chunks.push(Buffer.from(init.ring.subarray(at, at + SEED_CHUNK_BYTES)));
+      }
+      this.bufferedBytes = init.ring.length - start;
+      this.scanTail = unfinishedSequence(init.ring.subarray(-SCAN_TAIL_BYTES).toString('utf8'));
     }
     for (const [mode, on] of init.modes ?? []) this.modeState.set(mode, on);
     const { restoreCommand, answerDa1 = false } = init;
@@ -193,20 +241,26 @@ export class PtySession {
         if (this.alive) this.write(`${restoreCommand}\r`);
       }, RESTORE_DELAY_MS);
     }
-    this.pty.onData((data) => {
+    const offData = this.pty.onData((data) => {
       const bytes = this.remember(data);
-      this.scanTitle(data);
-      this.scanModes(data);
+      this.scan(data);
+      if (this.disposed) return;
       if (answerDa1) this.replyToDa1(data);
       this.attachment?.onData(data, bytes);
     });
-    this.pty.onExit((exitCode, signal) => {
+    const offExit = this.pty.onExit((exitCode, signal) => {
       this.alive = false;
-      if (this.restoreTimer) clearTimeout(this.restoreTimer);
-      this.restoreTimer = null;
+      this.ended = { exitCode, signal };
+      this.cancelRestore();
       this.attachment?.onExit(exitCode, signal);
       for (const l of this.exitListeners) l(exitCode, signal);
     });
+    const offTitle = this.pty.onTitle?.((title) => this.applyTitle(title));
+    this.detachTransport = () => {
+      offData();
+      offExit();
+      offTitle?.();
+    };
   }
 
   /** The child shell's pid — what session-restore inspects via /proc. */
@@ -219,10 +273,9 @@ export class PtySession {
     return Buffer.concat(this.chunks);
   }
 
-  /** Everything a successor process needs to adopt this live PTY across a restart. */
+  /** Everything needed to show this shell again without its transport. */
   exportState(): {
     pid: number;
-    fd: number;
     cols: number;
     rows: number;
     ring: string;
@@ -231,7 +284,6 @@ export class PtySession {
   } {
     return {
       pid: this.pty.pid,
-      fd: this.pty.fd,
       cols: this.cols,
       rows: this.rows,
       ring: Buffer.concat(this.chunks).toString('base64'),
@@ -251,14 +303,31 @@ export class PtySession {
     }
   }
 
+  private cancelRestore(): void {
+    if (this.restoreTimer) clearTimeout(this.restoreTimer);
+    this.restoreTimer = null;
+  }
+
+  private scan(data: string): void {
+    const output = this.scanTail + data;
+    this.scanTail = unfinishedSequence(output);
+    this.scanModes(output);
+    // A host that reports titles parses them by its own rules, so reading them here as well
+    // would announce one title under two spellings. Last, because a listener may dispose.
+    if (!this.pty.onTitle) this.scanTitle(output);
+  }
+
+  private applyTitle(title: string): void {
+    if (title === this.title) return;
+    this.title = title;
+    for (const l of this.titleListeners) l(title);
+  }
+
   private scanTitle(data: string): void {
     if (!data.includes('\x1b]')) return;
     let last: string | null = null;
     for (const m of data.matchAll(TITLE_RE)) last = m[1] ?? null;
-    if (last !== null && last !== this.title) {
-      this.title = last;
-      for (const l of this.titleListeners) l(last);
-    }
+    if (last !== null) this.applyTitle(last);
   }
 
   private scanModes(data: string): void {
@@ -332,6 +401,7 @@ export class PtySession {
     // not a rival taking the session. Still evict — the old socket is spent —
     // but tell the caller, so it can go quietly instead of crying takeover.
     if (evicted) evicted.onEvict(evicted.clientKey !== '' && evicted.clientKey === clientKey);
+    if (this.ended) onExit(this.ended.exitCode, this.ended.signal);
     return () => {
       if (this.attachment?.client !== client) return; // already superseded
       this.attachment = null;
@@ -392,5 +462,15 @@ export class PtySession {
     } catch {
       // already dead
     }
+  }
+
+  /** Drop this mirror: it stops following its transport, and the shell runs on. */
+  dispose(): void {
+    this.disposed = true;
+    this.detachTransport();
+    this.cancelRestore();
+    // A listener may be what disposes: clearing ends the round that called it.
+    this.titleListeners.clear();
+    this.exitListeners.clear();
   }
 }

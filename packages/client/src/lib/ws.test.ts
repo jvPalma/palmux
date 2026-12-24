@@ -21,7 +21,7 @@ class MockWS {
   binaryType = '';
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: unknown }) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((ev?: { code: number }) => void) | null = null;
   onerror: (() => void) | null = null;
   readonly sent: unknown[] = [];
 
@@ -164,6 +164,48 @@ describe('WsClient window messages', () => {
     expect(c.sendMoveToWindow(['1'], null)).toBe(false);
     expect(c.sendWindowClosing()).toBe(false);
     expect(MockWS.last!.sent).toEqual([]);
+    c.destroy();
+  });
+});
+
+describe('WsClient reconnecting', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    MockWS.last = null;
+    MockWS.count = 0;
+    vi.stubGlobal('WebSocket', MockWS);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** The server ends the connection; the client's backoff then runs out. */
+  const serverCloses = (code: number) => {
+    const ws = MockWS.last!;
+    ws.readyState = MockWS.CLOSED;
+    ws.onclose?.({ code });
+    vi.advanceTimersByTime(5000);
+  };
+
+  // 1012 is a restarting server, 1013 one that is not ready yet: both come back.
+  it.each([1012, 1013])('reconnects after a close with code %i', (code) => {
+    const c = openClient();
+    serverCloses(code);
+    expect(MockWS.count).toBe(2);
+    c.destroy();
+  });
+
+  it.each([
+    ['&tmux=my%20notes', 'a named session'],
+    ['&tmux=', 'a new session'],
+  ])('asks no more for %s once the target is dropped (%s)', (tmux) => {
+    const c = new WsClient(`ws://x/ws?session=1&kind=terminal&client=k${tmux}&window=wabc`);
+    c.connect();
+    MockWS.last!.accept();
+    c.dropTmuxTarget();
+    serverCloses(1012);
+    expect(MockWS.last!.url).toBe('ws://x/ws?session=1&kind=terminal&client=k&window=wabc');
     c.destroy();
   });
 });

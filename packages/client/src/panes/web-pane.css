@@ -1,0 +1,23 @@
+/* A pane narrower than the phone width scrolls sideways to the rest of the page. The box is there
+ * at every width, because a frame that changes its parent loads its page again. */
+.web-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+/* Phone width: the page lays out at 390px, in a narrower pane too, while the frame stays the same
+ * element, so it keeps its state. Two class-level selectors, so this outranks index.css's
+ * `.pane-iframe` width whichever sheet is emitted first. */
+.pane-iframe[data-phone='true'] {
+  flex: none;
+  width: 390px;
+  margin: 0 auto;
+}
+
+.pane-btn[aria-pressed='true'] {
+  border-color: var(--t-accent);
+  color: var(--t-accent);
+}

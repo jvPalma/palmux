@@ -1,0 +1,15 @@
+/* ── Command palette: a file row ──────────────────────────────────────────────
+   The name is what you typed for, so a long folder gives way first. The palette
+   itself is in index.css. */
+.palette-file > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.palette-file > span:first-child {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+.palette-file > .palette-hint {
+  min-width: 0;
+}

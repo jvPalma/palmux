@@ -123,7 +123,7 @@ describe('control field domains', () => {
       closing: false,
       ...fields,
     };
-    return { type: 'welcome', protocol: 1, sessions: [session] };
+    return { type: 'welcome', protocol: 1, scrollbackBytes: 0, sessions: [session] };
   }
 
   const fields: [string, number, number, (n: number) => ControlMsg[]][] = [
@@ -142,6 +142,12 @@ describe('control field domains', () => {
       0,
       Number.MAX_SAFE_INTEGER,
       (restoreRingBytes) => [{ ...spawn, restoreRingBytes }],
+    ],
+    [
+      'scrollbackBytes',
+      0,
+      Number.MAX_SAFE_INTEGER,
+      (scrollbackBytes) => [{ type: 'welcome', protocol: 1, scrollbackBytes, sessions: [] }],
     ],
     [
       'code',
@@ -201,6 +207,46 @@ describe('control field domains', () => {
   ])('rejects signal %j in exit and welcome on encode and decode', (signal) => {
     expectRejected({ type: 'exit', ...key, code: null, signal }, 'exit status');
     expectRejected(welcome({ exit: { code: null, signal } }), 'exit status');
+  });
+
+  const hello = {
+    type: 'hello',
+    token: 'test',
+    protocol: 1,
+    owner: '0123456789abcdef',
+    reconnect: true,
+  } as const;
+
+  it('needs owner and reconnect in this protocol only', () => {
+    roundTrip(hello);
+    roundTrip({ type: 'hello', token: 'test', protocol: 2 });
+    expectRejected({ type: 'hello', token: 'test', protocol: 1 }, 'owner');
+    expectRejected({ type: 'hello', token: 'test', protocol: 1, owner: hello.owner }, 'reconnect');
+  });
+
+  it.each([
+    '',
+    '0123456789abcde',
+    '0123456789abcdef0',
+    '0123456789ABCDEF',
+    '0123456789abcdeg',
+    '0123456789abcdef\n',
+    null,
+  ])('rejects the owner %j, in a foreign hello too', (owner) => {
+    for (const protocol of [1, 2]) {
+      expectRejected({ ...hello, protocol, owner } as ControlMsg, 'owner');
+    }
+  });
+
+  it.each(['\x00', '\t', '\n', '\r', '\x1b', '\x7f'])(
+    'refuses a restore command holding %j',
+    (char) => {
+      expectRejected({ ...spawn, restoreCommand: `tmux${char}` }, 'restoreCommand');
+    },
+  );
+
+  it('keeps any other text in a restore command', () => {
+    roundTrip({ ...spawn, restoreCommand: "vim 'my notes' café \u0085" });
   });
 });
 
@@ -294,7 +340,7 @@ describe('session identity and raw ring bytes', () => {
 
   it('validates identities inside welcome inventory entries', () => {
     const payload = Buffer.from(
-      '{"type":"welcome","protocol":1,"sessions":[{"id":"a","gen":"0123abcZ"}]}',
+      '{"type":"welcome","protocol":1,"scrollbackBytes":0,"sessions":[{"id":"a","gen":"0123abcZ"}]}',
     );
     expect(() => decodeControl(payload)).toThrow('generation');
   });

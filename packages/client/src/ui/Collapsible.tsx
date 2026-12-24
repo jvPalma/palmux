@@ -37,7 +37,7 @@ export interface CollapsibleProps {
   storageKey?: string | undefined;
   defaultOpen?: boolean | undefined;
   /**
-   * `sm` is Button's small step (`--ctl-h` less `--sp-1`: 24px on a desktop) and `xs` one below
+   * `sm` is Button's small step (`--ctl-h` less `--sp-1`: 20px on a desktop) and `xs` one below
    * it (`--ctl-h` less `--sp-3`: 24px on a phone), for a header that heads rows as short as
    * itself. Only a dense list opts in; `md` is `--ctl-h`.
    */

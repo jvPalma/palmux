@@ -13,6 +13,7 @@ pub const PTY_HOST_PROTOCOL: u32 = 1;
 pub const MAX_RING_CHUNK: usize = 1024 * 1024;
 const MAX_FRAME_LENGTH: usize = 8 * 1024 * 1024;
 const GEN_LENGTH: usize = 8;
+const OWNER_LENGTH: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum FrameError {
@@ -30,6 +31,13 @@ pub enum FrameError {
     BadId,
     #[error("generation must contain eight lowercase ASCII hex bytes")]
     BadGen,
+    #[error("owner must contain sixteen lowercase ASCII hex bytes")]
+    BadOwner,
+    #[error("this protocol requires the field {0}")]
+    MissingField(&'static str),
+    /// Carries the pair, so the host can refuse this spawn instead of dropping the peer.
+    #[error("restore command contains a control character")]
+    ControlInRestoreCommand(SessionKey),
     #[error("invalid UTF-8: {0}")]
     InvalidUtf8(#[from] str::Utf8Error),
     #[error("ring chunk exceeds 1 MiB")]
@@ -208,16 +216,39 @@ impl TryFrom<String> for Gen {
     type Error = FrameError;
 
     fn try_from(generation: String) -> Result<Self, Self::Error> {
-        if generation.len() == GEN_LENGTH
-            && generation
-                .bytes()
-                .all(|n| matches!(n, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if is_lower_hex(&generation, GEN_LENGTH) {
             Ok(Self(generation))
         } else {
             Err(FrameError::BadGen)
         }
     }
+}
+
+/// The server process behind a connection, so a displaced one cannot take the host back.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Owner(String);
+
+impl Owner {
+    pub fn new(owner: impl Into<String>) -> Result<Self, FrameError> {
+        Self::try_from(owner.into())
+    }
+}
+
+impl TryFrom<String> for Owner {
+    type Error = FrameError;
+
+    fn try_from(owner: String) -> Result<Self, Self::Error> {
+        if is_lower_hex(&owner, OWNER_LENGTH) {
+            Ok(Self(owner))
+        } else {
+            Err(FrameError::BadOwner)
+        }
+    }
+}
+
+fn is_lower_hex(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|n| matches!(n, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -277,6 +308,19 @@ pub enum ServerMsg {
         token: String,
         /// Use `as_f64` to compare numerically with the supported protocol.
         protocol: Number,
+        /// Required by this protocol; a foreign hello still decodes without it.
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        owner: Option<Owner>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        reconnect: Option<bool>,
     },
     Spawn {
         #[serde(flatten)]
@@ -287,6 +331,13 @@ pub enum ServerMsg {
         cols: u16,
         rows: u16,
         restore_ring_bytes: usize,
+        /// Typed once into the new shell.
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        restore_command: Option<String>,
     },
     Resize {
         #[serde(flatten)]
@@ -320,6 +371,13 @@ pub enum HostMsg {
     Welcome {
         /// Use `as_f64` to compare numerically with the supported protocol.
         protocol: Number,
+        /// The host's own setting. Required by this protocol.
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        scrollback_bytes: Option<usize>,
         sessions: Vec<HostSession>,
     },
     RingEnd {
@@ -530,22 +588,79 @@ fn decode_control<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> 
 
 /// Encode a server-to-host control frame, including the frame header.
 pub fn encode_server(message: &ServerMsg) -> Result<Vec<u8>, FrameError> {
+    check_server(message)?;
     encode_control(message)
+}
+
+// An explicit null is not an absent field, as on the TypeScript side.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+fn is_current(protocol: &Number) -> bool {
+    protocol.as_f64() == Some(f64::from(PTY_HOST_PROTOCOL))
+}
+
+// The types admit more than this protocol does, so neither side of the wire may skip these.
+fn check_server(message: &ServerMsg) -> Result<(), FrameError> {
+    match message {
+        ServerMsg::Hello {
+            protocol,
+            owner,
+            reconnect,
+            ..
+        } if is_current(protocol) => {
+            if owner.is_none() {
+                return Err(FrameError::MissingField("owner"));
+            }
+            if reconnect.is_none() {
+                return Err(FrameError::MissingField("reconnect"));
+            }
+        }
+        // It is typed into a shell, where a control character ends or rewrites the line.
+        ServerMsg::Spawn {
+            key,
+            restore_command: Some(command),
+            ..
+        } if command.bytes().any(|byte| byte.is_ascii_control()) => {
+            return Err(FrameError::ControlInRestoreCommand(key.clone()));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Decode the JSON payload of a server-to-host control frame.
 pub fn decode_server(payload: &[u8]) -> Result<ServerMsg, FrameError> {
-    decode_control(payload)
+    let message = decode_control(payload)?;
+    check_server(&message)?;
+    Ok(message)
 }
 
 /// Encode a host-to-server control frame, including the frame header.
 pub fn encode_host(message: &HostMsg) -> Result<Vec<u8>, FrameError> {
+    check_host(message)?;
     encode_control(message)
+}
+
+fn check_host(message: &HostMsg) -> Result<(), FrameError> {
+    if let HostMsg::Welcome {
+        protocol,
+        scrollback_bytes: None,
+        ..
+    } = message
+        && is_current(protocol)
+    {
+        return Err(FrameError::MissingField("scrollbackBytes"));
+    }
+    Ok(())
 }
 
 /// Decode the JSON payload of a host-to-server control frame.
 pub fn decode_host(payload: &[u8]) -> Result<HostMsg, FrameError> {
-    decode_control(payload)
+    let message = decode_control(payload)?;
+    check_host(&message)?;
+    Ok(message)
 }
 
 #[cfg(test)]
@@ -782,7 +897,9 @@ mod tests {
                 message,
                 ServerMsg::Hello {
                     token: "test".into(),
-                    protocol: value.as_number().unwrap().clone()
+                    protocol: value.as_number().unwrap().clone(),
+                    owner: None,
+                    reconnect: None,
                 }
             );
             let input = json!({"type": "welcome", "sessions": [], "protocol": value});
@@ -790,6 +907,7 @@ mod tests {
                 decode_host(input.to_string().as_bytes()).unwrap(),
                 HostMsg::Welcome {
                     protocol: value.as_number().unwrap().clone(),
+                    scrollback_bytes: None,
                     sessions: vec![],
                 }
             );
@@ -805,6 +923,92 @@ mod tests {
             .unwrap()
             .replace(r#""Z":"z","A":"a""#, r#""A":"a","Z":"z""#);
         assert_eq!(frame.payload, expected.as_bytes());
+    }
+
+    #[rstest]
+    #[case::owner(r#""owner":null,"reconnect":false"#)]
+    #[case::reconnect(r#""owner":"0123456789abcdef","reconnect":null"#)]
+    fn a_null_field_is_not_an_absent_one(#[case] fields: &str) {
+        let payload = format!(r#"{{"type":"hello","token":"t","protocol":2,{fields}}}"#);
+        assert!(decode_server(payload.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_control_character_in_the_restore_command_names_its_pair() {
+        for command in ["a\\u0000", "a\\r", "a\\u001b", "a\\u007f"] {
+            let payload = format!(
+                r#"{{"type":"spawn","id":"x","gen":"0123abcd","shell":"sh","cwd":"/","env":{{}},"cols":1,"rows":1,"restoreRingBytes":0,"restoreCommand":"{command}"}}"#
+            );
+            assert!(
+                matches!(
+                    decode_server(payload.as_bytes()),
+                    Err(FrameError::ControlInRestoreCommand(key)) if key.id.as_str() == "x"
+                ),
+                "{command}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::owner(None, Some(false), "owner")]
+    #[case::reconnect(Some("0123456789abcdef"), None, "reconnect")]
+    fn a_current_hello_is_not_encoded_without_its_fields(
+        #[case] owner: Option<&str>,
+        #[case] reconnect: Option<bool>,
+        #[case] missing: &str,
+    ) {
+        let hello = |protocol: u32| ServerMsg::Hello {
+            token: "t".into(),
+            protocol: protocol.into(),
+            owner: owner.map(|owner| Owner::new(owner).unwrap()),
+            reconnect,
+        };
+        assert!(matches!(
+            encode_server(&hello(PTY_HOST_PROTOCOL)),
+            Err(FrameError::MissingField(field)) if field == missing
+        ));
+        assert!(encode_server(&hello(PTY_HOST_PROTOCOL + 1)).is_ok());
+    }
+
+    #[test]
+    fn a_current_welcome_is_not_encoded_without_its_scrollback() {
+        let welcome = |protocol: u32| HostMsg::Welcome {
+            protocol: protocol.into(),
+            scrollback_bytes: None,
+            sessions: vec![],
+        };
+        assert!(matches!(
+            encode_host(&welcome(PTY_HOST_PROTOCOL)),
+            Err(FrameError::MissingField("scrollbackBytes"))
+        ));
+        assert!(encode_host(&welcome(PTY_HOST_PROTOCOL + 1)).is_ok());
+    }
+
+    #[test]
+    fn a_control_character_in_the_restore_command_is_not_encoded() {
+        let spawn = |command: &str| ServerMsg::Spawn {
+            key: SessionKey {
+                id: SessionId::new("x").unwrap(),
+                generation: Gen::new("0123abcd").unwrap(),
+            },
+            shell: "sh".into(),
+            cwd: "/".into(),
+            env: BTreeMap::new(),
+            cols: 1,
+            rows: 1,
+            restore_ring_bytes: 0,
+            restore_command: Some(command.into()),
+        };
+        for command in ["a\0", "a\nb", "a\x1b", "a\x7f"] {
+            assert!(
+                matches!(
+                    encode_server(&spawn(command)),
+                    Err(FrameError::ControlInRestoreCommand(key)) if key.id.as_str() == "x"
+                ),
+                "{command:?}"
+            );
+        }
+        assert!(encode_server(&spawn("tmux attach")).is_ok());
     }
 
     #[test]
@@ -860,9 +1064,9 @@ mod tests {
     #[case(br#"{"type":"exit","id":"x","gen":"0123abcd","signal":null}"#)]
     #[case(br#"{"type":"exit","id":"x","gen":"0123abcd","code":7}"#)]
     #[case(br#"{"type":"spawned","id":"x","gen":"0123abcd","pid":-1,"cwdFallback":false}"#)]
-    #[case(br#"{"type":"welcome","protocol":1,"sessions":[{"id":"x","gen":"0123abcd","pid":7,"cols":80,"rows":24,"ringBytes":0,"trimmed":false,"modes":[],"title":"","closing":false,"exit":{"code":null,"signal":"SIGUNKNOWN"}}]}"#)]
-    #[case(br#"{"type":"welcome","protocol":1,"sessions":[{"id":"x","gen":"0123abcd","pid":7,"cols":80,"rows":24,"ringBytes":0,"trimmed":false,"modes":[],"title":"","closing":false,"exit":null}]}"#)]
-    #[case(br#"{"type":"welcome","protocol":1,"sessions":[{"id":"x","gen":"0123abcd","pid":7,"cols":80,"rows":24,"ringBytes":0,"trimmed":false,"modes":[],"title":"","closing":false,"exit":[7,null]}]}"#)]
+    #[case(br#"{"type":"welcome","protocol":1,"scrollbackBytes":0,"sessions":[{"id":"x","gen":"0123abcd","pid":7,"cols":80,"rows":24,"ringBytes":0,"trimmed":false,"modes":[],"title":"","closing":false,"exit":{"code":null,"signal":"SIGUNKNOWN"}}]}"#)]
+    #[case(br#"{"type":"welcome","protocol":1,"scrollbackBytes":0,"sessions":[{"id":"x","gen":"0123abcd","pid":7,"cols":80,"rows":24,"ringBytes":0,"trimmed":false,"modes":[],"title":"","closing":false,"exit":null}]}"#)]
+    #[case(br#"{"type":"welcome","protocol":1,"scrollbackBytes":0,"sessions":[{"id":"x","gen":"0123abcd","pid":7,"cols":80,"rows":24,"ringBytes":0,"trimmed":false,"modes":[],"title":"","closing":false,"exit":[7,null]}]}"#)]
     fn refuses_wrong_host_field_shapes(#[case] payload: &[u8]) {
         assert!(decode_host(payload).is_err());
     }

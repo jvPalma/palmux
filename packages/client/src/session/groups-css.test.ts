@@ -86,9 +86,20 @@ describe('the pane strip height token', () => {
     const stripMin = valueOf(bodyOf('.session-tabs'), 'min-height')!;
     const border = valueOf(bodyOf('.group-strip'), 'border-bottom')!;
     const borderPx = parseFloat(/(\d+(?:\.\d+)?)px/.exec(border)![1]!);
-    for (const ctl of [28, 36]) {
+    for (const ctl of [24, 36]) {
       const vars = { '--ctl-h': ctl, '--cluster-pad': 2 };
       expect(px(token, vars), `--ctl-h ${ctl}`).toBe(px(stripMin, vars) + borderPx);
+    }
+  });
+
+  it('is 31px tall on a desktop (24px pills) and 43px on a phone (36px pills)', () => {
+    const token = valueOf(bodyOf('.content-area'), '--group-strip-h')!;
+    for (const [selector, height] of [
+      [':root', 31],
+      [":root[data-mobile='true']", 43],
+    ] as const) {
+      const ctl = parseFloat(valueOf(bodyOf(selector), '--ctl-h')!);
+      expect(px(token, { '--ctl-h': ctl, '--cluster-pad': 2 }), selector).toBe(height);
     }
   });
 

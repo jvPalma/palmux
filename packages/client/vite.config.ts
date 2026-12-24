@@ -48,6 +48,10 @@ export default defineConfig({
       '/pane-file': backend,
       '/artifacts': backend,
       '/fonts': backend,
+      // The agent routes and the two agent documents, anchored so none claims a neighbour.
+      '^/agent/': backend,
+      '^/palmux-skill-and-mcp\\.txt(\\?.*)?$': backend,
+      '^/llms\\.txt(\\?.*)?$': backend,
     },
   },
   build: {

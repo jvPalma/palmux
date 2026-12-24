@@ -3,7 +3,8 @@
 // One strip per pane of the editor-groups grid (GroupsView draws the box around it), listing the
 // tabs that pane holds. Every tab is a bordered pill: the active one is raised and ringed, a kind icon
 // shows for non-terminal kinds only, a coloured tab shows a dot (colour never
-// marks the active one), ✕ on the active/hovered pill, + at the end.
+// marks the active one), a terminal that wants a look shows the attention mark,
+// ✕ on the active/hovered pill, + at the end.
 // Interactions: click switches (on the active pill it focuses its pane — closing is
 // ONLY the ✕), double-click renames inline, right-click opens
 // rename/color/split/group/close. A tab GROUP renders as one framed cluster: a
@@ -31,6 +32,7 @@ import {
 import { buildStrip, NO_COLLAPSED, type GroupEdge, type StripItem } from './tab-groups';
 import { tabsExcept, tabsToTheRight } from './close-many';
 import { Icon } from '../ui/icons';
+import { AttentionMark } from '../ui/AttentionMark';
 
 /** Custom drag type so file drags (which carry `Files`) never show a pane's drop overlay. */
 export const TAB_DND_TYPE = 'application/x-palmux-tab';
@@ -74,6 +76,10 @@ interface SessionTabsProps {
   onPopout?: ((id: string) => void) | undefined;
   /** Detached windows only: hand this tab back to the main window. */
   onMoveToMain?: ((id: string) => void) | undefined;
+  /** Ids of the terminals shown as their agent's chat. It names the menu item of each. */
+  chatOn?: ReadonlySet<string> | undefined;
+  /** Swap a terminal between the chat and the terminal. Absent: the menu has no item. */
+  onToggleChat?: ((id: string) => void) | undefined;
   /** Desktop drag-to-pane: fired with the dragged tab id on start, null on end. */
   onDrag?: ((id: string | null) => void) | undefined;
   /**
@@ -207,6 +213,8 @@ export const SessionTabs = memo(function SessionTabs({
   onSplit,
   onPopout,
   onMoveToMain,
+  chatOn,
+  onToggleChat,
   onDrag,
   dragTabId,
   externalDrag,
@@ -765,6 +773,7 @@ export const SessionTabs = memo(function SessionTabs({
         ) : (
           <span className="ctab-title">{displayTitle(tab)}</span>
         )}
+        <AttentionMark attention={tab.attention} />
         <button
           className={`ctab-kill${isDirty ? ' dirty' : ''}`}
           aria-label={`Close tab ${tab.id}`}
@@ -831,8 +840,8 @@ export const SessionTabs = memo(function SessionTabs({
         <Icon name="plus" size={14} />
       </button>
 
-      {/* Three groups, a hairline between each: EDIT (rename), LAYOUT (split,
-          group, colour, pop out) and CLOSE, which is always last so the one
+      {/* Three groups, a hairline between each: EDIT (rename), LAYOUT (chat view,
+          split, group, colour, pop out) and CLOSE, which is always last so the one
           destructive item is never in the middle of the others. Every group is
           non-empty (rename, the swatches and close always render), so both
           separators always have something on each side. */}
@@ -865,6 +874,19 @@ export const SessionTabs = memo(function SessionTabs({
             Rename
           </button>
           <div className="tab-menu-sep" role="separator" data-testid="tab-menu-sep" />
+          {onToggleChat && menuTab.kind === 'terminal' && (
+            <button
+              className="tab-menu-item"
+              data-testid="menu-chat"
+              onClick={() => {
+                setMenu(null);
+                onToggleChat(menuTab.id);
+              }}
+            >
+              <Icon name={chatOn?.has(menuTab.id) ? 'terminal' : 'comment'} />
+              {chatOn?.has(menuTab.id) ? 'Show terminal' : 'Show as chat'}
+            </button>
+          )}
           {onSplit && (
             <>
               <button

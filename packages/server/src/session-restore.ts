@@ -1,9 +1,9 @@
 // ── Terminal restore across a COLD start ──────────────────────────────────────
 //
-// `handoff.ts` keeps shells alive across a restart by passing their pty master
-// fds to a successor — but it refuses to run under systemd (see
-// handoffBlockedReason), and nothing at all survives a reboot. Both of those end
-// in a cold start, where the old shells are gone for good: a process whose pty
+// The PTY host keeps shells alive across a restart of the server, but a server
+// without the host binary owns its shells itself, a host can die, and nothing at
+// all survives a reboot. Each of those ends in a cold start, where the old
+// shells are gone for good: a process whose pty
 // master died cannot be reattached, by us or by anyone. So a cold start has to
 // REBUILD the terminal, from three things captured while it was alive:
 //
@@ -43,8 +43,11 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { configDir } from './config';
+import { isGen } from './tabs-store';
 
 export interface SessionSnapshot {
+  /** The terminal this was captured from: ids are recycled, a gen never. */
+  gen?: string;
   /** Working directory to respawn the shell in. */
   cwd?: string;
   /**
@@ -180,16 +183,18 @@ function cwdOf(pid: number, procRoot = '/proc'): string | null {
 /**
  * What to remember about a live terminal: where it is, and what is running in
  * it. Falls back to the shell's own cwd when nothing is in the foreground.
+ * `gone` means no working directory could be read, because the process ended or
+ * /proc refuses: such a capture must not replace an earlier one.
  */
 export function captureProcess(
   shellPid: number,
   procRoot = '/proc',
-): { cwd?: string; argv?: string[] } {
+): { cwd?: string; argv?: string[]; gone?: true } {
   const fg = foregroundPid(shellPid, procRoot);
   const cwd = (fg === null ? null : cwdOf(fg, procRoot)) ?? cwdOf(shellPid, procRoot);
   const argv = fg === null ? null : argvOf(fg, procRoot);
   return {
-    ...(cwd ? { cwd } : {}),
+    ...(cwd ? { cwd } : { gone: true as const }),
     ...(argv ? { argv } : {}),
   };
 }
@@ -335,7 +340,10 @@ export function memoryRestoreStore(seed: Record<string, SessionSnapshot> = {}): 
   const map = new Map(Object.entries(seed));
   return {
     load: (id) => map.get(id) ?? null,
-    save: (id, snap) => void map.set(id, snap),
+    save: (id, snap) => {
+      map.set(id, snap);
+      return true;
+    },
     forget: (id) => void map.delete(id),
     ids: () => [...map.keys()],
   };
@@ -343,7 +351,8 @@ export function memoryRestoreStore(seed: Record<string, SessionSnapshot> = {}): 
 
 export interface RestoreStore {
   load(id: string): SessionSnapshot | null;
-  save(id: string, snap: SessionSnapshot): void;
+  /** True when the snapshot landed. */
+  save(id: string, snap: SessionSnapshot): boolean;
   forget(id: string): void;
   /** Ids that currently have a snapshot on disk. */
   ids(): string[];
@@ -363,6 +372,7 @@ function parseSnapshot(raw: unknown, now = Date.now()): SessionSnapshot | null {
   const command = typeof rec['command'] === 'string' ? rec['command'].trim() : '';
   return {
     at,
+    ...(isGen(rec['gen']) ? { gen: rec['gen'] } : {}),
     ...(cwd ? { cwd } : {}),
     ...(argvIsTypable(rec['argv']) ? { argv: rec['argv'] } : {}),
     ...(command && command.length <= MAX_COMMAND && !CONTROL_RE.test(command)
@@ -395,8 +405,9 @@ export function createRestoreStore(dir = restoreDir()): RestoreStore {
         const tmp = `${path(id)}.tmp`;
         writeFileSync(tmp, JSON.stringify(snap), { mode: 0o600 });
         renameSync(tmp, path(id));
+        return true;
       } catch {
-        /* an unwritable snapshot must never break the server */
+        return false; // an unwritable snapshot must never break the server
       }
     },
     forget(id) {

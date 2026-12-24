@@ -2993,7 +2993,7 @@ describe('the drawer stylesheet', () => {
 });
 
 describe('kit controls hosted in the drawer', () => {
-  // The kit sizes its controls off --ctl-h itself (28px on desktop, 36px under the
+  // The kit sizes its controls off --ctl-h itself (24px on desktop, 36px under the
   // mobile class), so a Button, Input, Select or IconButton the drawer hosts is
   // already the drawer's control height. The drawer used to restate that in rules
   // of its own, because the kit read --mbtn-h (30px, off the scale); with the kit
@@ -5342,5 +5342,39 @@ describe('rows entering and leaving', () => {
       view.rerender(<SessionDrawer {...p} tabs={[...TABS, { id: '2', kind: 'terminal' }]} />);
       expect(leaf('2')).toHaveAttribute('data-phase', 'present');
     });
+  });
+});
+
+describe('attention mark', () => {
+  const MARKED: TabMeta[] = [
+    {
+      id: '0',
+      kind: 'terminal',
+      title: 'claude',
+      attention: { state: 'waiting', message: 'Permission: Bash' },
+    },
+    { id: '1', kind: 'terminal', title: 'build', color: 'red', attention: { state: 'bell' } },
+    { id: '2', kind: 'terminal', title: 'tests', attention: { state: 'working' } },
+    { id: '3', kind: 'terminal', title: 'idle' },
+  ];
+  const row = (id: string) => screen.getByTestId(`drawer-session-${id}`);
+  const markIn = (id: string) => row(id).querySelector('[data-testid="attention-mark"]');
+
+  it('marks the rows that need a look, with a label that includes the message', () => {
+    renderDrawer({ tabs: MARKED });
+    expect(markIn('0')).toHaveAccessibleName('Waiting: Permission: Bash');
+    expect(markIn('1')).toHaveAccessibleName('Bell');
+    expect(markIn('2')).toBeNull();
+    expect(markIn('3')).toBeNull();
+    expect(row('0')).toHaveAccessibleName(/Permission: Bash/);
+  });
+
+  it('sits before the number, apart from the dot that carries the tab colour', () => {
+    renderDrawer({ tabs: MARKED });
+    const mark = markIn('1')!;
+    expect(mark).not.toHaveClass('drawer-dot');
+    expect(row('1').querySelector('.drawer-dot')).not.toBeNull();
+    const number = screen.getByTestId('drawer-num-1');
+    expect(mark.compareDocumentPosition(number) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });

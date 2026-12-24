@@ -21,6 +21,7 @@ import { isEmbeddableUrl, isSameOriginUrl, normalizeUrl } from './normalize-url'
 import { isProxiedUrl, proxiedFrameUrl } from './webproxy-url';
 import { Icon } from '../ui/icons';
 import { forwardKeydown } from '../keybindings/useKeybindings';
+import './web-pane.css';
 
 interface WebPaneProps {
   tab: TabMeta;
@@ -44,6 +45,31 @@ const listenForShortcuts = (frame: HTMLIFrameElement) => {
   }
 };
 
+/**
+ * The frames this device shows at phone width, as `<id>|<url>`. The url is in the key because tab
+ * ids are recycled: a new web tab must not come up narrow because an older one with its id was.
+ */
+const PHONE_KEY = 'palmux-web-phone';
+
+const readPhone = (): string[] => {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(PHONE_KEY) ?? '[]');
+    return Array.isArray(value) ? value.filter((e): e is string => typeof e === 'string') : [];
+  } catch {
+    return [];
+  }
+};
+
+/** One change applied to what is stored now: other web panes write the same list. */
+const writePhone = (entry: string, on: boolean): void => {
+  const others = readPhone().filter((e) => e !== entry);
+  try {
+    localStorage.setItem(PHONE_KEY, JSON.stringify(on ? [...others, entry] : others));
+  } catch {
+    // Storage that refuses the write leaves the toggle working until the pane unmounts.
+  }
+};
+
 export const WebPane = ({ tab, onChangeUrl, onMenu, visible = true }: WebPaneProps) => {
   const [reloadNonce, setReloadNonce] = useState(0);
   const [draft, setDraft] = useState<string | null>(null);
@@ -56,6 +82,19 @@ export const WebPane = ({ tab, onChangeUrl, onMenu, visible = true }: WebPanePro
     if (!visible && document.activeElement === frameRef.current) frameRef.current?.blur();
   }, [visible]);
   const url = tab.url ?? '';
+  const phoneEntry = `${tab.id}|${url}`;
+  const [phone, setPhone] = useState(() => ({
+    entry: phoneEntry,
+    on: readPhone().includes(phoneEntry),
+  }));
+  // The pane stays mounted while its url changes, so the answer is read again for the new one.
+  if (phone.entry !== phoneEntry) {
+    setPhone({ entry: phoneEntry, on: readPhone().includes(phoneEntry) });
+  }
+  const togglePhone = () => {
+    writePhone(phoneEntry, !phone.on);
+    setPhone({ entry: phoneEntry, on: !phone.on });
+  };
   // Defense in depth: the server already rejects non-embeddable urls, but never
   // hand a `javascript:`/`data:` url to an iframe src (it would run in our
   // authenticated origin). A bad value renders a blank frame instead.
@@ -160,6 +199,16 @@ export const WebPane = ({ tab, onChangeUrl, onMenu, visible = true }: WebPanePro
         </button>
         <button
           className="pane-btn"
+          title="Phone width"
+          aria-label="Phone width"
+          aria-pressed={phone.on}
+          data-testid="web-phone"
+          onClick={togglePhone}
+        >
+          <Icon name="phone" />
+        </button>
+        <button
+          className="pane-btn"
           title="Open in browser tab (for sites that refuse embedding)"
           aria-label="Open externally"
           data-testid="pane-external"
@@ -176,17 +225,20 @@ export const WebPane = ({ tab, onChangeUrl, onMenu, visible = true }: WebPanePro
           every url-bar commit, pruning the pane's session-history entries and
           leaving ← nothing to walk back to. A plain `src` change navigates the
           surviving context, which is what pushes the history entry. */}
-      <iframe
-        key={`${sandbox}#${reloadNonce}`}
-        ref={frameRef}
-        className="pane-iframe"
-        src={frameUrl}
-        title={tab.name ?? url}
-        sandbox={sandbox}
-        // Every load is a new document with a new window, so the listener goes on again.
-        onLoad={(e) => listenForShortcuts(e.currentTarget)}
-        data-testid={`pane-iframe-${tab.id}`}
-      />
+      <div className="web-scroll">
+        <iframe
+          key={`${sandbox}#${reloadNonce}`}
+          ref={frameRef}
+          className="pane-iframe"
+          data-phone={phone.on ? 'true' : undefined}
+          src={frameUrl}
+          title={tab.name ?? url}
+          sandbox={sandbox}
+          // Every load is a new document with a new window, so the listener goes on again.
+          onLoad={(e) => listenForShortcuts(e.currentTarget)}
+          data-testid={`pane-iframe-${tab.id}`}
+        />
+      </div>
     </div>
   );
 };

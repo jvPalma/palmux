@@ -187,3 +187,82 @@ describe('config.json size limits', () => {
     }
   });
 });
+
+describe('notify.ntfy and publicUrl', () => {
+  const ENV = ['PALMUX_NTFY_URL', 'PALMUX_NTFY_TOPIC', 'PALMUX_NTFY_TOKEN', 'PALMUX_PUBLIC_URL'];
+  afterEach(() => {
+    for (const name of ENV) delete process.env[name];
+    vi.restoreAllMocks();
+  });
+
+  const file = { url: 'https://ntfy.example', topic: 'palmux' };
+
+  it('is off by default', async () => {
+    const cfg = await resolveWith('ntfy-none', {});
+    expect(cfg.notify).toEqual({});
+    expect(cfg.publicUrl).toBe('');
+  });
+
+  it('merges per field, so a token from the env keeps the url and topic of the file', async () => {
+    process.env['PALMUX_NTFY_TOKEN'] = 'tk_env';
+    const cfg = await resolveWith('ntfy-merge', { notify: { ntfy: file } });
+    expect(cfg.notify.ntfy).toEqual({ ...file, token: 'tk_env' });
+  });
+
+  it('lets the env override the file and the CLI override the env', async () => {
+    process.env['PALMUX_NTFY_URL'] = 'https://env.example';
+    process.env['PALMUX_NTFY_TOPIC'] = 'env';
+    process.env['PALMUX_PUBLIC_URL'] = 'https://env-public.example';
+    const cfg = await resolveWith('ntfy-env', {
+      notify: { ntfy: { ...file, token: 'tk_file' } },
+      publicUrl: 'https://file-public.example',
+    });
+    expect(cfg.notify.ntfy).toEqual({ url: 'https://env.example', topic: 'env', token: 'tk_file' });
+    expect(cfg.publicUrl).toBe('https://env-public.example');
+
+    const mod = await import('./app-config');
+    const cli = mod.resolveAppConfig({
+      notify: { ntfy: { url: 'https://cli.example', topic: 'cli' } },
+    });
+    expect(cli.notify.ntfy).toEqual({ url: 'https://cli.example', topic: 'cli', token: 'tk_file' });
+  });
+
+  it('reads publicUrl from the file', async () => {
+    const cfg = await resolveWith('public', { publicUrl: ' https://palmux.example ' });
+    expect(cfg.publicUrl).toBe('https://palmux.example');
+  });
+
+  it('stays off without both a url and a topic', async () => {
+    const cfg = await resolveWith('ntfy-half', { notify: { ntfy: { url: file.url, topic: ' ' } } });
+    expect(cfg.notify).toEqual({});
+  });
+
+  it('reports a value of the wrong type without printing it', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const cfg = await resolveWith('ntfy-bad', { notify: { ntfy: { ...file, token: 987654 } } });
+    expect(cfg.notify.ntfy).toEqual(file);
+    expect(error).toHaveBeenCalledWith(
+      'palmux config: ignoring invalid notify.ntfy.token (expected a string)',
+    );
+    await resolveWith('ntfy-shape', { notify: { ntfy: 'palmux' } });
+    await resolveWith('notify-shape', { notify: true });
+    expect(error.mock.calls.flat()).toEqual([
+      'palmux config: ignoring invalid notify.ntfy.token (expected a string)',
+      'palmux config: ignoring invalid notify.ntfy (expected an object)',
+      'palmux config: ignoring invalid notify (expected an object)',
+    ]);
+  });
+
+  // `--print-config` serialises the whole resolved config.
+  it('keeps the token out of the serialised config', async () => {
+    const cfg = await resolveWith('ntfy-print', {
+      notify: { ntfy: { ...file, token: 'tk_secret' } },
+    });
+    expect(cfg.notify.ntfy?.token).toBe('tk_secret');
+    const printed = JSON.stringify(cfg);
+    expect(printed).not.toContain('tk_secret');
+    expect(printed).toContain(
+      '"ntfy":{"url":"https://ntfy.example","topic":"palmux","token":"***"}',
+    );
+  });
+});

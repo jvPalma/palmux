@@ -209,6 +209,28 @@ describe('config .gitignore', () => {
     }
   });
 
+  it('keeps the PTY host run files out, on a line of their own', async () => {
+    const { dir, mod } = await freshConfig('gitignore-run');
+    mod.ensureConfigGitignore();
+    const runLines = () =>
+      readFileSync(join(dir, '.gitignore'), 'utf8')
+        .split('\n')
+        .filter((line) => line === 'run/');
+    expect(runLines()).toHaveLength(1);
+    // The boot-time line for older installs finds it and appends nothing.
+    mod.ensureGitignoreLine('run/');
+    expect(runLines()).toHaveLength(1);
+  });
+
+  it('adds run/ once to a file from before the list had it', async () => {
+    const { dir, mod } = await freshConfig('gitignore-run-existing');
+    mod.ensureConfigDir();
+    writeFileSync(join(dir, '.gitignore'), 'mine\n');
+    mod.ensureGitignoreLine('run/');
+    mod.ensureGitignoreLine('run/');
+    expect(readFileSync(join(dir, '.gitignore'), 'utf8')).toBe('mine\n\nrun/\n');
+  });
+
   it('never overwrites one the user has edited', async () => {
     const { dir, mod } = await freshConfig('gitignore-keep');
     mod.ensureConfigGitignore();

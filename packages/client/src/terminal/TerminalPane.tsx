@@ -35,6 +35,13 @@ import { onTabFocusRequest, takeTabFocus } from '../session/tab-focus';
 /** How long a pane evicted by a move waits for the broadcast that moves its tab away before it
  *  offers Take back: App's hold on an unconfirmed move (`OPTIMISTIC_MOVE_MS`) has the same bound. */
 const MOVED_TAKEOVER_MS = 2000;
+/** A spawn error can be one long path, which would otherwise widen past the exit card. */
+const WRAP_ANYWHERE: CSSProperties = { overflowWrap: 'anywhere' };
+
+/** Reads the tmux session a freshly chosen terminal should open in. App owns the pending map.
+ *  `'peek'` reads the target and leaves it pending, so that a spawn that fails can be tried again
+ *  with it; without `'peek'` the target is taken, once the shell has shown that it started. */
+export type TakeSpawnTmux = (id: string, peek?: 'peek') => string | null | undefined;
 
 interface TerminalPaneProps {
   /** The pane's id; the registry and the pane's key are both this. */
@@ -65,9 +72,7 @@ interface TerminalPaneProps {
   onCliWeb: (url: string) => CliResultEntry;
   /** Tap/click focuses this slot. */
   onFocusRequest: (slot: string) => void;
-  /** Read-and-clear the tmux session a freshly chosen terminal should open in.
-   *  App owns the pending map; the pane consumes it as it opens the socket. */
-  takeSpawnTmux?: ((id: string) => string | null | undefined) | undefined;
+  takeSpawnTmux?: TakeSpawnTmux | undefined;
   /** The detached window this pane lives in, named on its data socket so a terminal that attach
    *  creates is born there. Absent in the main window. */
   window?: string | undefined;
@@ -129,6 +134,7 @@ export const TerminalPane = ({
   onCliWebRef.current = onCliWeb;
   const [exited, setExited] = useState(false);
   const [detached, setDetached] = useState(false);
+  const [spawnError, setSpawnError] = useState<string | null>(null);
   const [reconnectNonce, setReconnectNonce] = useState(0);
   // Focus target for the exit overlay. xterm keeps DOM focus when the socket
   // dies, so without this the only actionable control in the app is behind an
@@ -141,11 +147,35 @@ export const TerminalPane = ({
     globalThis.crypto?.randomUUID?.() ?? `c${Math.random().toString(36).slice(2)}`,
   );
 
+  // One card at a time. A failed spawn outranks the others: a server that drops what it built for a
+  // shell that never started may end or evict this socket too, and the reason is what matters.
+  const endCard =
+    spawnError !== null
+      ? {
+          message: `Could not start the shell: ${spawnError}`,
+          hint: 'The tab keeps what it was running. Reconnecting tries again.',
+          action: 'Reconnect',
+        }
+      : detached
+        ? {
+            message: 'Opened somewhere else.',
+            hint: 'Another view attached to this terminal and took it over.',
+            action: 'Take back',
+          }
+        : exited
+          ? {
+              message: 'Session ended.',
+              hint: 'The shell exited. Reconnecting starts a new one.',
+              action: 'Reconnect',
+            }
+          : null;
+  const ended = endCard !== null;
+
   // Move focus onto the overlay's action as it appears — and only then, so a
   // healthy pane never has focus stolen from the terminal.
   useEffect(() => {
-    if (exited || detached) exitButtonRef.current?.focus();
-  }, [exited, detached]);
+    if (ended) exitButtonRef.current?.focus();
+  }, [ended]);
 
   const sendInput = useCallback((t: string) => wsRef.current?.sendInput(t) ?? false, []);
   // During a divider drag, fit locally but defer the PTY resize to settle.
@@ -272,13 +302,13 @@ export const TerminalPane = ({
   // this pane keeps the same xterm, so nothing else would move focus off the pill that was clicked.
   // The exit overlay's button keeps focus while it is up: it is the only way out of that state.
   useEffect(() => {
-    if (!instance || exited || detached) return;
+    if (!instance || ended) return;
     const take = () => {
       if (takeTabFocus(sessionId)) instance.focus();
     };
     take();
     return onTabFocusRequest(take);
-  }, [instance, sessionId, exited, detached]);
+  }, [instance, sessionId, ended]);
 
   const onUploaded = useCallback(() => {
     if (!resolveMobileMode(settingsRef.current.mobileMode)) instanceRef.current?.focus();
@@ -352,34 +382,54 @@ export const TerminalPane = ({
     mouseGateRef.current?.dispose();
     setExited(false);
     setDetached(false);
+    setSpawnError(null);
     // `reset()` keeps xterm's parser state, and a replay can stop inside an unfinished escape
     // sequence. Without this the new session's first BEL would complete the old session's OSC 52 and
     // copy its text. CAN aborts any control string and does nothing in the ground state; it goes
     // through the write queue so it lands after whatever the old session still has queued.
-    //
+    const abortSequence = () => instance.write('\x18');
     // The reset waits for it too. Run at once, it cleared the screen BEFORE the old session's queued
     // bytes were parsed, and they were then drawn on the new session's screen (and their OSC 8 links
     // registered under its cells). The callback runs after the CAN is parsed and before the next
     // write, which is the new session's first; a later swap makes its own, so this one stands down.
-    instance.write('\x18', () => {
-      if (wsGenRef.current !== gen) return;
-      instance.reset();
-      // A reset restarts absolute buffer coordinates, and the OSC 8 ranges and the
-      // OSC 133 output range are keyed by them — without this a link from the
-      // previous tab survives and attaches to whatever the new session draws in the
-      // same cells, and its last command's output is read from the new rows.
-      clearLinks();
-      clearOutputZone();
-    });
+    //
+    // It is the callback of a write of its own because xterm parses the first write after a key press
+    // at once: on the CAN, the reset would run then and the blank screen could be painted before the
+    // replay queued behind it is parsed.
+    const queueReset = () => {
+      abortSequence();
+      instance.write('', () => {
+        if (wsGenRef.current !== gen) return;
+        instance.reset();
+        // A reset restarts absolute buffer coordinates, and the OSC 8 ranges and the
+        // OSC 133 output range are keyed by them — without this a link from the
+        // previous tab survives and attaches to whatever the new session draws in the
+        // same cells, and its last command's output is read from the new rows.
+        clearLinks();
+        clearOutputZone();
+      });
+    };
+    queueReset();
 
-    // Consumed HERE, not at mount: the pane is keyed by slot, so one instance
+    // Read HERE, not at mount: the pane is keyed by slot, so one instance
     // serves many tabs. Baking it into the socket URL (rather than sending it
     // after connect) is what makes it race-free — this attach is what spawns the
     // shell, so there is no window in which the shell exists without it.
-    const tmux = takeSpawnTmuxRef.current?.(sessionId);
+    const tmux = takeSpawnTmuxRef.current?.(sessionId, 'peek');
     const ws = new WsClient(wsUrlFor(sessionId, 'terminal', clientKeyRef.current, tmux, windowId));
     wsRef.current = ws;
+    // The target stays pending until this shell prints or exits: before that a spawn may still fail,
+    // and the Reconnect button, or a dropped socket's retry, has to ask for the session again.
+    let targetPending = tmux !== undefined;
+    const spendTarget = () => {
+      if (!targetPending) return;
+      targetPending = false;
+      takeSpawnTmuxRef.current?.(sessionId);
+      ws.dropTmuxTarget();
+    };
     let exitTimer: ReturnType<typeof setTimeout> | undefined;
+    // Which replay the input gate waits for: a reconnect can queue one while the last is unparsed.
+    let lastReplay = 0;
 
     // Server bytes pass through the trzsz bridge, which is a no-op memcpy until a
     // handshake shows up. Latin-1 keeps the round-trip byte-identical.
@@ -396,10 +446,17 @@ export const TerminalPane = ({
     trzszRef.current = bridge;
 
     ws.onBinary((buf) => {
+      spendTarget();
       try {
         if (replayPendingRef.current) {
           replayPendingRef.current = false;
           suppressInputRef.current = true;
+          const thisReplay = ++lastReplay;
+          // A replay is the whole terminal, not an addition to it, and an automatic reconnect gets
+          // one while this xterm still shows what the last connection drew. The reset is queued here
+          // and not when the socket closes, so the old screen stays until its replacement is parsed,
+          // and stays for good when the server has nothing to replay.
+          queueReset();
           // Replay must clear the suppression flag on completion, so it bypasses
           // the bridge — a handshake can't be mid-replay anyway (it is history).
           //
@@ -417,7 +474,9 @@ export const TerminalPane = ({
           });
           instance.write(new Uint8Array(buf), () => {
             replayDepthRef.current -= 1;
-            if (wsGenRef.current === gen) suppressInputRef.current = false;
+            if (wsGenRef.current === gen && thisReplay === lastReplay) {
+              suppressInputRef.current = false;
+            }
           });
         } else {
           bridge.processOutput(latin1Decode(new Uint8Array(buf)));
@@ -430,11 +489,19 @@ export const TerminalPane = ({
       if (msg.type === 'snapshot') replayPendingRef.current = true;
       else if (msg.type === 'exit') {
         ws.stopReconnect();
+        spendTarget();
         // A closed ACTIVE tab navigates to its strip neighbor within a frame or
         // two (App's sessions handler) and unmounts this pane — delaying the
         // overlay means the user never sees a Reconnect flash mid-navigation.
         // A pane that STAYS (a no-neighbor race) still gets it.
         exitTimer = setTimeout(() => setExited(true), 250);
+      } else if (msg.type === 'spawnFailed') {
+        // Nothing is coming from a shell that never started, and reconnecting by itself would try
+        // the same spawn in a loop. No delay: the tab stays, so nothing navigates away from it.
+        ws.stopReconnect();
+        // The target is for the retry: whatever else this socket still delivers must not spend it.
+        targetPending = false;
+        setSpawnError(msg.error);
       } else if (msg.type === 'detached') {
         // Another client took the session over. The shell is fine — we just
         // don't own it. Suppress the auto-reconnect (it would fight the new
@@ -485,8 +552,13 @@ export const TerminalPane = ({
       // too (broadcasts go to every socket) but are the control socket's job.
     });
     ws.onOpen(() => {
+      // What the last connection left half-received ended with it: a marker whose replay never came
+      // would take this connection's live output for one, and an escape sequence would swallow it.
+      replayPendingRef.current = false;
+      abortSequence();
       setExited(false);
       setDetached(false);
+      setSpawnError(null);
       ws.sendResize(instance.cols, instance.rows);
     });
     ws.connect();
@@ -590,7 +662,7 @@ export const TerminalPane = ({
         />
       )}
       {settings.latencyOverlay && <LatencyOverlay recorder={latencyRef.current} />}
-      {(exited || detached) && (
+      {endCard && (
         // A real dialog, not a decorated div. The pane behind it is a frozen
         // last frame and this button is the only way out, so a keyboard user
         // must not have to discover it by tabbing past a terminal that still
@@ -604,13 +676,11 @@ export const TerminalPane = ({
             aria-labelledby={`exit-msg-${sessionId}`}
             aria-describedby={`exit-hint-${sessionId}`}
           >
-            <p className="exit-card-msg" id={`exit-msg-${sessionId}`}>
-              {detached ? 'Opened somewhere else.' : 'Session ended.'}
+            <p className="exit-card-msg" id={`exit-msg-${sessionId}`} style={WRAP_ANYWHERE}>
+              {endCard.message}
             </p>
             <p className="exit-card-hint" id={`exit-hint-${sessionId}`}>
-              {detached
-                ? 'Another view attached to this terminal and took it over.'
-                : 'The shell exited. Reconnecting starts a new one.'}
+              {endCard.hint}
             </p>
             <Button
               ref={exitButtonRef}
@@ -618,7 +688,7 @@ export const TerminalPane = ({
               data-testid="exit-reconnect"
               onClick={() => setReconnectNonce((n) => n + 1)}
             >
-              {detached ? 'Take back' : 'Reconnect'}
+              {endCard.action}
             </Button>
           </div>
         </div>

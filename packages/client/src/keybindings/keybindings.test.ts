@@ -223,6 +223,38 @@ describe('a chord a review action shares with a global one', () => {
   });
 });
 
+describe('the sidebar, chat and Quick Open keys', () => {
+  const expected: [Action, Chord, string][] = [
+    ['toggleSidebar', { key: 'b', ctrl: true, alt: true }, 'Ctrl+Alt+B'],
+    ['toggleChat', { key: 'a', ctrl: true, alt: true }, 'Ctrl+Alt+A'],
+    ['quickOpen', { key: 'p', ctrl: true, alt: true }, 'Ctrl+Alt+P'],
+  ];
+
+  it.each(expected)('%s is a real action with a label, bound to %o', (action, chord, text) => {
+    expect(ACTIONS).toContain(action);
+    expect(ACTION_LABELS[action]).toBeTruthy();
+    expect(DEFAULT_BINDINGS[action]).toEqual(chord);
+    expect(formatChord(DEFAULT_BINDINGS[action])).toBe(text);
+    expect(matchAction(DEFAULT_BINDINGS, kd(chord.key, { ctrlKey: true, altKey: true }))).toBe(
+      action,
+    );
+  });
+
+  // They act whatever tab is active, so a clash with a global action would be a dead chord.
+  it('are global actions that conflict with nothing', () => {
+    for (const [action, chord] of expected) {
+      expect(REVIEW_ACTIONS.has(action), action).toBe(false);
+      expect(findConflict(DEFAULT_BINDINGS, action, chord), action).toBeNull();
+    }
+  });
+
+  it('leaves Ctrl+Shift+P to the command palette', () => {
+    expect(matchAction(DEFAULT_BINDINGS, kd('P', { ctrlKey: true, shiftKey: true }))).toBe(
+      'commandPalette',
+    );
+  });
+});
+
 describe('the review keys', () => {
   const expected: [Action, Chord, string][] = [
     ['openSourceControl', { key: 'g', ctrl: true, alt: true }, 'Ctrl+Alt+G'],

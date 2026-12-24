@@ -6,7 +6,7 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createRef, useEffect, type ComponentProps } from 'react';
+import { createRef, useEffect, type ComponentProps, type ReactElement } from 'react';
 import { flushSync } from 'react-dom';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -18,6 +18,7 @@ import { GROUP_DND_TYPE, TAB_DIRTY_DND_TYPE, TAB_DND_TYPE } from './session/Sess
 import { resetTabFocus, takeTabFocus } from './session/tab-focus';
 import type { SessionDrawer as SessionDrawerComponent } from './session/SessionDrawer';
 import type { DrawerDrop } from './session/drawer-tree';
+import type { CreateSpec } from './panes/DashboardBody';
 import type { PaneApi, SlotId, SplitRegistry } from './session/SplitFocusContext';
 import { registerReview, resetReviewRegistry, type ReviewApi } from './review/review-registry';
 import { commentsStore } from './review/use-comments';
@@ -72,6 +73,8 @@ const { sockets } = vi.hoisted(() => ({
     updates: Array<Record<string, unknown>>;
     /** Every `replaceTab` this client sent, in order. */
     replaced: Array<{ id: string; kind: string; url: string }>;
+    /** False plays a socket that is down: a kill is not sent. */
+    open: boolean;
   }>,
 }));
 
@@ -91,6 +94,7 @@ vi.mock('./lib/ws', () => ({
     imports: string[] = [];
     updates: Array<Record<string, unknown>> = [];
     replaced: Array<{ id: string; kind: string; url: string }> = [];
+    open = true;
     constructor(url: string) {
       this.url = url;
       sockets.push(this);
@@ -120,8 +124,8 @@ vi.mock('./lib/ws', () => ({
       return true;
     }
     sendKill(id: string) {
-      this.killed.push(id);
-      return true;
+      if (this.open) this.killed.push(id);
+      return this.open;
     }
     sendCreateTab(spec: unknown) {
       this.created.push(spec);
@@ -232,6 +236,11 @@ const cliPane = vi.hoisted(() => ({
   } | null,
 }));
 
+// The pending tmux targets, through the callback the latest rendered terminal pane was handed.
+const tmuxPane = vi.hoisted(() => ({
+  take: null as ((id: string, peek?: 'peek') => string | null | undefined) | null,
+}));
+
 // TerminalPane stub: enough surface for the layout/focus assertions, plus the
 // real pane's mousedown→onFocusRequest wiring (a click inside a pane focuses it).
 vi.mock('./terminal/TerminalPane', () => ({
@@ -248,7 +257,9 @@ vi.mock('./terminal/TerminalPane', () => ({
     onCliOpen: (paths: string[], goto?: CliGoto[]) => CliResultEntry[];
     onCliGit: (repo: string) => { results: CliResultEntry[]; note?: string };
     onCliWeb: (url: string) => CliResultEntry;
+    takeSpawnTmux?: (id: string, peek?: 'peek') => string | null | undefined;
   }) => {
+    tmuxPane.take = p.takeSpawnTmux ?? null;
     // What the real pane calls when its data socket delivers `cliOpen` / `cliGit` / `cliWeb`.
     cliPane.props = { onCliOpen: p.onCliOpen, onCliGit: p.onCliGit, onCliWeb: p.onCliWeb };
     return (
@@ -10646,5 +10657,133 @@ describe('a chosen tab takes the keyboard', () => {
     broadcast(['0']);
     send({ type: 'tabCreated', id: '2' });
     expect(takeTabFocus('2')).toBe(false);
+  });
+});
+
+// A terminal chosen "open in tmux <name>": App holds the name until the pane says the shell started,
+// because a spawn that fails is tried again by the pane's Reconnect (see `TerminalPane.spawn.test`).
+describe('the tmux target of a new terminal', () => {
+  const peek = (id: string) => tmuxPane.take!(id, 'peek');
+  beforeEach(() => {
+    tmuxPane.take = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => ({
+        ok: url === '/tmux-sessions',
+        status: url === '/tmux-sessions' ? 200 : 404,
+        json: async () => ({ available: true, sessions: [{ name: 'build', attached: false }] }),
+      })),
+    );
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** `+` in the strip, then the tmux session in the chooser. */
+  const chooseTmux = async () => {
+    fireEvent.pointerDown(stripOf('p0').getByTestId('session-new'), { button: 0 });
+    tapPress(await screen.findByTestId('dash-tmux-build'));
+  };
+
+  it('is held while the terminal is unlisted and listed, until the pane takes it', async () => {
+    setup(['0']);
+    await chooseTmux();
+    expect(active()).toBe('1');
+    broadcast(['0']); // a title change, before the attach has created the terminal
+    broadcast(['0', '1']);
+    expect(peek('1')).toBe('build');
+    expect(peek('1')).toBe('build');
+    expect(tmuxPane.take!('1')).toBe('build');
+    expect(peek('1')).toBeUndefined();
+  });
+
+  // A close in another window and a shell's exit end the same way.
+  it('goes with the tab when it leaves the list', async () => {
+    setup(['0']);
+    await chooseTmux();
+    broadcast(['0', '1']);
+    broadcast(['0']);
+    expect(peek('1')).toBeUndefined();
+  });
+
+  // No broadcast is needed: the one that shows the id again can be of another terminal already.
+  describe('when this window closes the tab', () => {
+    let confirm: MockInstance<typeof window.confirm>;
+    beforeEach(async () => {
+      confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+      setup(['0']);
+      await chooseTmux();
+      // Listed in a group of one, so that the group's Close all closes this tab alone.
+      sendGroups([{ id: '0' }, { id: '1', groupId: 'gaa111' }], [{ id: 'gaa111', color: 'blue' }]);
+    });
+    afterEach(() => confirm.mockRestore());
+
+    const closeOne = () => fireEvent.pointerDown(screen.getByTestId('tab-close-1'), { button: 0 });
+    const closeOthers = () => {
+      fireEvent.contextMenu(screen.getByTestId('session-tab-0'));
+      fireEvent.click(screen.getByTestId('menu-close-others'));
+    };
+    const closeGroup = () => {
+      fireEvent.contextMenu(screen.getByTestId('group-chip-gaa111'));
+      fireEvent.click(screen.getByTestId('group-menu-close-all'));
+    };
+
+    it.each([
+      ['alone', closeOne],
+      ['with others', closeOthers],
+      ['with its group', closeGroup],
+    ])('goes at once with a tab closed %s', (_label, close) => {
+      close();
+      expect(server().killed).toEqual(['1']);
+      expect(peek('1')).toBeUndefined();
+      // Another terminal has the id before this window hears a list without it.
+      broadcast(['0', '1']);
+      expect(peek('1')).toBeUndefined();
+    });
+
+    // A server that is reconnecting to its shells refuses the close by ending the connection.
+    it('is back once the connection was lost, unless the tab has left the list', () => {
+      closeOne();
+      const reopen = () => act(() => server().openHandler!());
+      reopen();
+      expect(peek('1')).toBe('build');
+      closeOne();
+      expect(peek('1')).toBeUndefined();
+      broadcast(['0']);
+      reopen();
+      expect(peek('1')).toBeUndefined();
+    });
+
+    it.each([
+      ['alone', closeOne],
+      ['with others', closeOthers],
+      ['with its group', closeGroup],
+    ])('stays with a tab whose close %s was cancelled or never sent', (_label, close) => {
+      confirm.mockReturnValueOnce(false);
+      close();
+      expect(server().killed).toEqual([]);
+      expect(peek('1')).toBe('build');
+      server().open = false;
+      close();
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(peek('1')).toBe('build');
+    });
+  });
+
+  // Only the phone can free the id of a terminal the server never listed: it keeps no pane for a
+  // tab it does not show.
+  it('does not pass to a plain terminal that takes the same id', () => {
+    localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode: 'on' }));
+    setup(['0']);
+    const create = (spec: CreateSpec) => {
+      act(() => drawer().onCreate());
+      const chooser = drawer().newTabContent as ReactElement<{ onCreate: (s: CreateSpec) => void }>;
+      act(() => chooser.props.onCreate(spec));
+    };
+    create({ kind: 'terminal', tmux: 'build' });
+    expect(active()).toBe('1');
+    expect(peek('1')).toBe('build');
+    act(() => drawer().onSwitch('0'));
+    create({ kind: 'terminal' });
+    expect(active()).toBe('1');
+    expect(peek('1')).toBeUndefined();
   });
 });

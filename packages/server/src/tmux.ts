@@ -92,7 +92,7 @@ const TMUX_FALLBACKS = [
 /** Resolved once per process — a binary does not move while we run. */
 let resolvedTmux: string | null | undefined;
 
-function tmuxBinary(): string | null {
+export function tmuxBinary(): string | null {
   if (resolvedTmux !== undefined) return resolvedTmux;
   resolvedTmux = TMUX_FALLBACKS.find((p) => existsSync(p)) ?? null;
   return resolvedTmux;

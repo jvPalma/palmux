@@ -16,10 +16,16 @@
 // the themes dir, so the filename is derived from the parsed theme, never from
 // the URL.
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parseGoghTheme, parseWindowsTerminalScheme, type ColorProfile } from '@palmux/shared';
+import {
+  parseGoghTheme,
+  parseKeyValueTheme,
+  parseWindowsTerminalScheme,
+  type ColorProfile,
+} from '@palmux/shared';
 import { configDir } from './config';
+import { userThemeId } from './theme-files';
 
 /** Max theme payload — a colour scheme is ~1 KB; anything larger is not one. */
 const MAX_BYTES = 256 * 1024;
@@ -91,23 +97,93 @@ export function resolveThemeUrl(input: string): string | null {
   return null;
 }
 
-/** Parse fetched text by shape: JSON → Windows-Terminal scheme, else Gogh. */
+/**
+ * A theme's format by shape, which is also the extension it is saved under: discovery picks its
+ * parser by extension, so a file saved as the wrong one is listed wrong or not at all.
+ */
+function themeFormat(text: string): 'json' | 'conf' | 'yml' {
+  if (text.trimStart().startsWith('{')) return 'json';
+  // Ghostty's numbered palette lines.
+  return /^\s*palette\s*=\s*\d+\s*=/m.test(text) ? 'conf' : 'yml';
+}
+
+/** Parse a theme by shape: a Windows-Terminal JSON scheme, a Ghostty file, else Gogh. */
 export function parseImportedTheme(text: string, fallbackName: string): ColorProfile | null {
-  const trimmed = text.trimStart();
-  if (trimmed.startsWith('{')) {
-    try {
-      return parseWindowsTerminalScheme(JSON.parse(text), `user:${slug(fallbackName)}`);
-    } catch {
-      return null;
-    }
+  const id = `user:${slug(fallbackName)}`;
+  switch (themeFormat(text)) {
+    case 'json':
+      try {
+        return parseWindowsTerminalScheme(JSON.parse(text), id);
+      } catch {
+        return null;
+      }
+    case 'conf':
+      return parseKeyValueTheme(text, id, fallbackName);
+    case 'yml':
+      return parseGoghTheme(text, id, fallbackName);
   }
-  return parseGoghTheme(text, `user:${slug(fallbackName)}`, fallbackName);
 }
 
 export type ImportResult = { ok: true; id: string; name: string } | { ok: false; error: string };
 
-/** Fetch, parse and save a theme. Returns the profile so the caller can report it. */
-export async function importTheme(input: string): Promise<ImportResult> {
+/** A fetched file's own name, on one line and without its extension. */
+function fileNameOf(url: string): string {
+  let name = url.split(/[?#]/)[0]!.split('/').pop() ?? '';
+  try {
+    name = decodeURIComponent(name);
+  } catch {
+    // A stray `%` is part of the name.
+  }
+  return name
+    .replace(/\.(yml|yaml|sh|json|conf)$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * The file a theme is saved as. Importing it again in the same format replaces it. Another file that
+ * already has its id, in another format or put there by hand, is kept, and this one takes a number:
+ * two files with one id would list two themes that cannot be told apart.
+ */
+function themeFile(present: readonly string[], stem: string, format: string): string {
+  for (let n = 1; ; n += 1) {
+    const file = `${n === 1 ? stem : `${stem}-${n}`}.${format}`;
+    const id = userThemeId(file);
+    if (!present.some((other) => other !== file && userThemeId(other) === id)) return file;
+  }
+}
+
+/** Parse a theme's text and write it into the themes folder; `fileName` is '' for pasted text. */
+function saveTheme(text: string, fileName: string): ImportResult {
+  const format = themeFormat(text);
+  const unnamed = format === 'conf' ? 'Ghostty import' : 'Imported theme';
+  const profile = parseImportedTheme(text, fileName || unnamed);
+  if (!profile) return { ok: false, error: 'No foreground/background colours found' };
+
+  // A Ghostty file holds no name, and the listing would otherwise call it by its file name.
+  const body = format === 'conf' ? `# palmux-name: ${profile.name}\n${text}` : text;
+  let file: string;
+  try {
+    const dir = join(configDir(), 'themes');
+    mkdirSync(dir, { recursive: true });
+    // Name the file after the theme, not the URL — the URL is untrusted input and
+    // the parsed name is what the picker will show anyway.
+    file = themeFile(readdirSync(dir), slug(profile.name), format);
+    writeFileSync(join(dir, file), body, { encoding: 'utf8', mode: 0o644 });
+  } catch {
+    return { ok: false, error: 'Could not write to the themes folder' };
+  }
+  // discoverThemes() derives the id from the FILENAME, so mirror it here — the
+  // client uses this to select the theme it just imported.
+  return { ok: true, id: userThemeId(file), name: profile.name };
+}
+
+/**
+ * Save a theme, from a pasted file's `content` or else fetched from what `input` names.
+ * Returns the theme's id and name so the caller can report it.
+ */
+export async function importTheme(input: string, content?: string): Promise<ImportResult> {
+  if (content !== undefined) return saveTheme(content, '');
   const url = resolveThemeUrl(input);
   if (!url) return { ok: false, error: 'Not a theme name or URL' };
 
@@ -128,22 +204,5 @@ export async function importTheme(input: string): Promise<ImportResult> {
     return { ok: false, error: 'Could not reach that URL' };
   }
 
-  // Name the file after the theme, not the URL — the URL is untrusted input and
-  // the parsed name is what the picker will show anyway.
-  const guess = decodeURIComponent(url.split('/').pop() ?? 'theme').replace(/\.(yml|yaml|sh|json|conf)$/i, ''); // prettier-ignore
-  const profile = parseImportedTheme(text, guess);
-  if (!profile) return { ok: false, error: 'No foreground/background colours found' };
-
-  const ext = text.trimStart().startsWith('{') ? 'json' : 'yml';
-  const file = `${slug(profile.name)}.${ext}`;
-  try {
-    const dir = join(configDir(), 'themes');
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, file), text, { encoding: 'utf8', mode: 0o644 });
-  } catch {
-    return { ok: false, error: 'Could not write to the themes folder' };
-  }
-  // discoverThemes() derives the id from the FILENAME, so mirror it here — the
-  // client uses this to select the theme it just imported.
-  return { ok: true, id: `user:${slug(profile.name)}`, name: profile.name };
+  return saveTheme(text, fileNameOf(url));
 }

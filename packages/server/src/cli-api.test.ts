@@ -7,11 +7,13 @@ import { WebSocket } from 'ws';
 import type { FastifyInstance } from 'fastify';
 import type { CliResultEntry, ScmCommentInput, ServerMessage } from '@palmux/shared';
 import { DEFAULT_APP_CONFIG, type AppConfig } from './app-config';
+import type { PtyHostClient } from './pty-host-client';
+import { localPtyHost } from './pty-host-local';
 import { createComment } from './scm-comments';
 import { scmCacheStats } from './scm-snapshot';
 import { createServer, createSessionRegistry, type SessionRegistry } from './server';
 import { ttyOf } from './session-restore';
-import { memoryTabsStore } from './tabs-store';
+import { memoryGroupsStore, memoryTabsStore } from './tabs-store';
 
 let app: FastifyInstance;
 let registry: SessionRegistry;
@@ -675,7 +677,41 @@ describe('POST /cli status', () => {
     const gone = await postJson({ cmd: 'status', tty: shellTty });
     expect(gone.body['terminal']).toEqual({ id: '0', window: null, attached: false });
   });
+
+  it('names the process that owns the shells, or says that it is the server itself', async () => {
+    const own = await postJson({ cmd: 'status' });
+    expect(own.body['ptyHost']).toEqual({ mode: 'in-process' });
+
+    const process: PtyHostClient = { ...localPtyHost(), mode: { type: 'process', pid: 4711 } };
+    await serverOver(process, async (_registry, ask) => {
+      expect((await ask({ cmd: 'status' }))['ptyHost']).toEqual({ mode: 'process', pid: 4711 });
+    });
+    await serverOver(null, async (_registry, ask) => {
+      expect(await ask({ cmd: 'status' })).not.toHaveProperty('ptyHost');
+    });
+  });
 });
+
+/** Runs `check` against a server of its own whose shells are on `host`. */
+async function serverOver(
+  host: PtyHostClient | null,
+  check: (
+    registry: SessionRegistry,
+    ask: (payload: object) => Promise<Record<string, unknown>>,
+  ) => Promise<void>,
+): Promise<void> {
+  const cfg: AppConfig = { ...DEFAULT_APP_CONFIG, fontDirs: [], auth: false };
+  const own = createSessionRegistry(cfg, memoryTabsStore(), memoryGroupsStore(), host);
+  const server = await createServer(cfg, 'a'.repeat(64), own, { cliWaitMs: WAIT_MS });
+  try {
+    await check(own, async (payload) => {
+      const answer = await server.inject({ method: 'POST', url: '/cli', payload });
+      return answer.json<Record<string, unknown>>();
+    });
+  } finally {
+    await server.close();
+  }
+}
 
 describe('POST /cli wait', () => {
   const editorOn = (name: string) => {
@@ -742,6 +778,16 @@ describe('POST /cli wait', () => {
       rmSync(elsewhere, { recursive: true, force: true });
     }
   });
+
+  // A server that has just started knows no tab until it knows its shells.
+  it('counts every file as open until the server knows its tabs', () =>
+    serverOver(null, async (own, ask) => {
+      const request = { cmd: 'wait', paths: ['/nowhere.txt'], appear: true };
+      expect((await ask(request))['open']).toEqual(['/nowhere.txt']);
+      const pending = ask({ cmd: 'wait', paths: ['/nowhere.txt'] });
+      own.adopt(localPtyHost());
+      expect((await pending)['open']).toEqual([]);
+    }));
 
   it('refuses a request with no absolute paths', async () => {
     for (const paths of [[], ['relative.txt'], 'x']) {

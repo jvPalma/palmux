@@ -304,8 +304,11 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
       const tty = deps.tty();
       const reply = await request(deps, cmd, tty ? { cmd, tty } : { cmd });
       if (!reply.ok) return 1;
-      const { version, terminal } = reply.body as unknown as CliStatusResult;
+      const { version, terminal, ptyHost } = reply.body as unknown as CliStatusResult;
       deps.out(`server  ${version} at ${deps.address}`);
+      if (ptyHost) {
+        deps.out(`pty-host  ${ptyHost.mode === 'process' ? `pid ${ptyHost.pid}` : ptyHost.mode}`);
+      }
       deps.out(
         tty
           ? `tty     ${tty}: ${describeTerminal(terminal)}`

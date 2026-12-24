@@ -245,6 +245,120 @@ describe('createUpdater', () => {
     expect(restore).toHaveBeenCalledTimes(1);
   });
 
+  it('calls onStaged once for a boot check that stages', async () => {
+    const { deps } = makeDeps();
+    const onStaged = vi.fn();
+    const updater = createUpdater(makeConfig(), deps, { entry: BUNDLE_ENTRY, onStaged });
+    await expect(updater.checkNow()).resolves.toBe('staged');
+    expect(onStaged).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls onStaged once for a scheduled check that stages after an up-to-date boot', async () => {
+    vi.useFakeTimers();
+    try {
+      const { deps } = makeDeps();
+      deps.now.mockImplementation(() => Date.now());
+      deps.fetchLatestRelease.mockResolvedValueOnce(makeRelease({ tag: 'v0.0.1' }));
+      const onStaged = vi.fn();
+      const cfg = makeConfig({ intervalHours: 1 });
+      const updater = createUpdater(cfg, deps, { entry: BUNDLE_ENTRY, onStaged });
+
+      await expect(updater.checkNow()).resolves.toBe('up-to-date');
+      updater.start();
+      expect(onStaged).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(clampIntervalMs(1));
+      await vi.waitFor(() => expect(onStaged).toHaveBeenCalledTimes(1));
+      expect(deps.stage).toHaveBeenCalledTimes(1);
+      updater.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['stage', 'healthCheck'] as const)(
+    'leaves the bundle alone at the polls that find %s pending',
+    async (step) => {
+      vi.useFakeTimers();
+      try {
+        const { deps, restore } = makeDeps({ health: async () => '1.2.3' });
+        deps.now.mockImplementation(() => Date.now());
+        let finish = (): void => {};
+        const held = new Promise<void>((done) => {
+          finish = done;
+        });
+        if (step === 'stage')
+          deps.stage.mockImplementationOnce(() => held.then(() => ({ restore })));
+        else deps.healthCheck.mockImplementationOnce(() => held.then(() => '1.2.3'));
+        const cfg = makeConfig({ intervalHours: 1 });
+        const updater = createUpdater(cfg, deps, { entry: BUNDLE_ENTRY });
+
+        const boot = updater.checkNow();
+        updater.start();
+        await vi.waitFor(() => expect(deps[step]).toHaveBeenCalledTimes(1));
+        await vi.advanceTimersByTimeAsync(2 * clampIntervalMs(1));
+        await expect(updater.checkNow()).resolves.toBe('in-progress');
+        expect(deps.fetchLatestRelease).toHaveBeenCalledTimes(1);
+        expect(deps.stage).toHaveBeenCalledTimes(1);
+        expect(restore).not.toHaveBeenCalled();
+
+        finish();
+        await expect(boot).resolves.toBe('rolled-back');
+        await vi.advanceTimersByTimeAsync(clampIntervalMs(1));
+        expect(deps.stage).toHaveBeenCalledTimes(2);
+        updater.stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('leaves onStaged alone when nothing was staged', async () => {
+    const onStaged = vi.fn();
+    const run = (opts: FakeOpts) =>
+      createUpdater(makeConfig(), makeDeps(opts).deps, {
+        entry: BUNDLE_ENTRY,
+        onStaged,
+      }).checkNow();
+    await expect(run({ release: null })).resolves.toBe('no-release');
+    await expect(run({ sha256: 'aa'.repeat(32) })).resolves.toBe('rejected-checksum');
+    await expect(run({ health: async () => '1.2.3' })).resolves.toBe('rolled-back');
+    expect(onStaged).not.toHaveBeenCalled();
+  });
+
+  it('does not report a fault in onStaged as a failed update', async () => {
+    const { deps } = makeDeps();
+    const onStaged = vi.fn(() => {
+      throw new Error('shutdown path broke');
+    });
+    const updater = createUpdater(makeConfig(), deps, { entry: BUNDLE_ENTRY, onStaged });
+    await expect(updater.checkNow()).rejects.toThrow('shutdown path broke');
+    expect(stages(deps)).toEqual(['downloading', 'staging', 'restarting']);
+  });
+
+  it('logs a fault in onStaged from a scheduled check, which nobody awaits', async () => {
+    vi.useFakeTimers();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { deps } = makeDeps();
+      deps.now.mockImplementation(() => Date.now());
+      const onStaged = vi.fn(() => {
+        throw new Error('shutdown path broke');
+      });
+      const cfg = makeConfig({ intervalHours: 1 });
+      const updater = createUpdater(cfg, deps, { entry: BUNDLE_ENTRY, onStaged });
+      updater.start();
+      await vi.advanceTimersByTimeAsync(clampIntervalMs(1));
+      await vi.waitFor(() =>
+        expect(error).toHaveBeenCalledWith(expect.stringContaining('shutdown path broke')),
+      );
+      updater.stop();
+    } finally {
+      error.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('surfaces a transport failure as error', async () => {
     const { deps } = makeDeps();
     deps.download.mockRejectedValueOnce(new Error('connection reset'));

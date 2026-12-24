@@ -7,6 +7,10 @@ use std::{
     time::Duration,
 };
 
+use rustix::{
+    io::Errno,
+    net::{self, RecvFlags, SendFlags, Shutdown},
+};
 use thiserror::Error;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -15,14 +19,25 @@ use tokio::{
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
     sync::{Notify, watch},
-    time::{Instant, sleep_until},
+    time::{Instant, sleep_until, timeout},
 };
 
 use crate::proto::{Frame, FrameDecoder, FrameError, HostMsg, encode_host};
 
 const LIVE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+/// Past this charge no session starts another PTY read, until the charge is under the low mark.
+pub const OUTPUT_HIGH_WATER: usize = 4 * 1024 * 1024;
+const OUTPUT_LOW_WATER: usize = 1024 * 1024;
+/// How long the socket may take nothing while sessions wait for it.
+pub const OUTPUT_STALL_MS: u64 = 5_000;
 const MIN_ENTRY_BYTES: usize = 64;
 const TAKEOVER_GRACE: Duration = Duration::from_millis(100);
+
+#[cfg(test)]
+thread_local! {
+    /// The largest charge any queue of this test reached. Only an enqueue raises a charge.
+    pub static PEAK_CHARGE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Split the peer; neither the outbox nor its subscriber clones own a socket half.
 pub fn split(stream: UnixStream) -> (FrameReader, FrameWriter, Outbox) {
@@ -30,6 +45,7 @@ pub fn split(stream: UnixStream) -> (FrameReader, FrameWriter, Outbox) {
     let shared = Arc::new(Shared {
         queue: Mutex::default(),
         mode: watch::Sender::new(Mode::Open),
+        paused: watch::Sender::new(false),
         work: Notify::new(),
     });
     (
@@ -42,6 +58,7 @@ pub fn split(stream: UnixStream) -> (FrameReader, FrameWriter, Outbox) {
         },
         FrameWriter {
             fd: write,
+            paused: shared.paused.subscribe(),
             shared: Arc::clone(&shared),
         },
         Outbox { shared },
@@ -163,10 +180,21 @@ impl Outbox {
             return Err(EnqueueError::Overflow);
         }
         queue.charged += charge;
+        #[cfg(test)]
+        PEAK_CHARGE.set(PEAK_CHARGE.get().max(queue.charged));
+        if queue.charged > OUTPUT_HIGH_WATER {
+            self.shared.set_paused(true);
+        }
         queue.frames.push_back(wire);
         drop(queue);
         self.shared.work.notify_one();
         Ok(())
+    }
+
+    /// True while the queue is too full for a session to read more from its PTY. Never true
+    /// once the peer stopped accepting frames, so nothing waits for a connection that ended.
+    pub fn paused(&self) -> watch::Receiver<bool> {
+        self.shared.paused.subscribe()
     }
 
     /// Cancel immediately, including any active replay or takeover.
@@ -174,10 +202,11 @@ impl Outbox {
         self.shared.close();
     }
 
-    /// Stop accepting frames and discard unsent output. The writer has 100 ms
-    /// from this request to complete its current frame and write `superseded`.
-    /// Returns false if the peer is already closing. Keep polling the writer;
-    /// the reader can be dropped, and `cancelled()` signals terminal closure.
+    /// Stop accepting frames and discard unsent output. The writer may wait up
+    /// to 100 ms from this request for space, but still tries `superseded` at
+    /// a frame boundary if scheduled late. Returns false if already closing.
+    /// Keep polling the writer; the reader can be dropped, and `cancelled()`
+    /// signals terminal closure.
     pub fn supersede(&self) -> bool {
         let mut queue = self.shared.lock();
         if self.shared.current() != Mode::Open {
@@ -201,6 +230,7 @@ impl Outbox {
 /// The sole owner of the peer's write half. Dropping it shuts down writes.
 pub struct FrameWriter {
     fd: OwnedWriteHalf,
+    paused: watch::Receiver<bool>,
     shared: Arc<Shared>,
 }
 
@@ -209,8 +239,9 @@ impl FrameWriter {
     /// Replay is not charged to the queue. Dropping this future closes the write
     /// half; a partially written frame can never be followed by a new frame.
     ///
-    /// Explicit cancellation ends the loop successfully. Socket/encoding errors
-    /// and a stalled takeover return an error and also close the write half.
+    /// Explicit cancellation ends the loop successfully. Socket/encoding errors,
+    /// a stalled takeover, and a peer that takes nothing while output is paused
+    /// return an error and also close the write half.
     pub async fn run(
         mut self,
         replay: impl IntoIterator<Item = Result<Vec<u8>, FrameError>>,
@@ -233,12 +264,14 @@ impl FrameWriter {
                 Output::Live(wire) => {
                     let result = self.write(&wire, &mut mode, false).await;
                     drop(wire);
-                    self.shared.lock().release_in_flight();
+                    self.shared.release_in_flight();
                     result?;
                 }
                 Output::Superseded => {
                     let wire = encode_host(&HostMsg::Superseded).map_err(invalid_frame)?;
-                    self.write(&wire, &mut mode, true).await?;
+                    if self.write(&wire, &mut mode, true).await? {
+                        self.discard_unread()?;
+                    }
                     return Ok(());
                 }
                 Output::Closed => return Ok(()),
@@ -252,17 +285,62 @@ impl FrameWriter {
         mode: &mut watch::Receiver<Mode>,
         final_frame: bool,
     ) -> io::Result<bool> {
-        match *mode.borrow() {
-            Mode::Closed => return Ok(false),
-            Mode::Takeover(_) if !final_frame => return Ok(false),
-            Mode::Open | Mode::Takeover(_) => {}
+        let current = *mode.borrow();
+        let mut remaining = match current {
+            Mode::Open => wire,
+            Mode::Takeover(_) if final_frame => {
+                // At a frame boundary, try once even if the deadline passed.
+                // Tokio's cached readiness may not reflect space just freed.
+                let sent = match net::send(
+                    self.fd.as_ref(),
+                    wire,
+                    SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+                ) {
+                    Ok(n) => n,
+                    Err(Errno::AGAIN | Errno::INTR) => 0,
+                    Err(err) => return Err(err.into()),
+                };
+                if sent == wire.len() {
+                    return Ok(true);
+                }
+                &wire[sent..]
+            }
+            Mode::Takeover(_) | Mode::Closed => return Ok(false),
+        };
+        // Go on with this frame if takeover begins in the middle of it: stop_write
+        // resolves only on hard close or at the takeover deadline.
+        while !remaining.is_empty() {
+            let sent = tokio::select! {
+                biased;
+                result = stop_write(mode) => return result.map(|()| false),
+                result = self.fd.write(remaining) => result?,
+                () = stalled(&mut self.paused) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "PTY peer stopped reading",
+                    ));
+                }
+            };
+            if sent == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            remaining = &remaining[sent..];
         }
-        // Keep this write_all future intact if takeover begins mid-frame. The
-        // other branch resolves only on hard close or at the takeover deadline.
-        tokio::select! {
-            biased;
-            result = stop_write(mode) => result.map(|()| false),
-            result = self.fd.write_all(wire) => result.map(|()| true),
+        Ok(true)
+    }
+
+    fn discard_unread(&self) -> io::Result<()> {
+        let socket = self.fd.as_ref();
+        // Linux resets a Unix stream on close if input is still queued. Stop
+        // new input first, then drain the bounded queue without the decoder.
+        net::shutdown(socket, Shutdown::Read)?;
+        let mut buf = [0; 8192];
+        loop {
+            match net::recv(socket, &mut buf[..], RecvFlags::DONTWAIT) {
+                Ok((_, 0)) | Err(Errno::AGAIN) => return Ok(()),
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
     }
 }
@@ -270,7 +348,7 @@ impl FrameWriter {
 impl Drop for FrameWriter {
     fn drop(&mut self) {
         self.shared.close();
-        self.shared.lock().release_in_flight();
+        self.shared.release_in_flight();
     }
 }
 
@@ -288,12 +366,6 @@ struct Queue {
     in_flight: usize,
 }
 
-impl Queue {
-    fn release_in_flight(&mut self) {
-        self.charged -= mem::take(&mut self.in_flight);
-    }
-}
-
 enum Output {
     Live(Vec<u8>),
     Superseded,
@@ -303,6 +375,7 @@ enum Output {
 struct Shared {
     queue: Mutex<Queue>,
     mode: watch::Sender<Mode>,
+    paused: watch::Sender<bool>,
     work: Notify,
 }
 
@@ -317,12 +390,27 @@ impl Shared {
         *self.mode.borrow()
     }
 
+    // Call with the queue locked, so the flag always follows the latest charge.
+    fn set_paused(&self, paused: bool) {
+        self.paused
+            .send_if_modified(|current| mem::replace(current, paused) != paused);
+    }
+
+    fn release_in_flight(&self) {
+        let mut queue = self.lock();
+        queue.charged -= mem::take(&mut queue.in_flight);
+        if queue.charged < OUTPUT_LOW_WATER {
+            self.set_paused(false);
+        }
+    }
+
     // Serialize mode changes with enqueue/dequeue. Detach the backlog inside
     // the lock but deallocate it outside the lock, never awaiting with it held.
     fn transition(&self, queue: &mut Queue, mode: Mode) -> VecDeque<Vec<u8>> {
         let frames = mem::take(&mut queue.frames);
         queue.charged = queue.in_flight;
         self.mode.send_replace(mode);
+        self.set_paused(false);
         self.work.notify_one();
         frames
     }
@@ -362,6 +450,22 @@ async fn wait_closed(mode: &mut watch::Receiver<Mode>) {
     let _ = mode.wait_for(|state| *state == Mode::Closed).await;
 }
 
+/// Resolves once output was paused for the whole stall time, counted from this call at the
+/// earliest. The clock runs through the entire pause and not only above the high mark: a peer
+/// that stops with the charge between the marks holds the shells back just the same.
+async fn stalled(paused: &mut watch::Receiver<bool>) {
+    const STALL: Duration = Duration::from_millis(OUTPUT_STALL_MS);
+    loop {
+        let _ = paused.wait_for(|paused| *paused).await;
+        if timeout(STALL, paused.wait_for(|paused| !paused))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
 async fn stop_write(mode: &mut watch::Receiver<Mode>) -> io::Result<()> {
     loop {
         let current = *mode.borrow_and_update();
@@ -395,13 +499,14 @@ fn invalid_frame(err: FrameError) -> io::Error {
 mod tests {
     use super::*;
     use crate::proto::{
-        FrameKind, Gen, HostSession, MAX_RING_CHUNK, PTY_HOST_PROTOCOL, ServerMsg, SessionId,
-        SessionKey, decode_data, decode_host, decode_server, encode_data, encode_server,
+        FrameKind, Gen, HostSession, MAX_RING_CHUNK, Owner, PTY_HOST_PROTOCOL, ServerMsg,
+        SessionId, SessionKey, decode_data, decode_host, decode_server, encode_data, encode_server,
     };
     use std::{
         future::{Future, poll_fn},
         task::Poll,
     };
+    use tokio::time::sleep;
 
     async fn assert_pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
         poll_fn(|cx| {
@@ -425,6 +530,8 @@ mod tests {
         let hello = ServerMsg::Hello {
             token: "local-test".into(),
             protocol: PTY_HOST_PROTOCOL.into(),
+            owner: Some(Owner::new("0123456789abcdef").unwrap()),
+            reconnect: Some(false),
         };
         let wire = encode_server(&hello).unwrap();
         peer.write_all(&wire[..3]).await.unwrap();
@@ -503,6 +610,7 @@ mod tests {
         outbox.try_enqueue(encode_host(&title).unwrap()).unwrap();
         let welcome = HostMsg::Welcome {
             protocol: PTY_HOST_PROTOCOL.into(),
+            scrollback_bytes: Some(0),
             sessions: vec![HostSession {
                 key: key.clone(),
                 pid: 1,
@@ -551,13 +659,16 @@ mod tests {
         result.unwrap();
     }
 
-    // Saturate an owned socket using readiness rather than assuming a kernel send-buffer size.
+    // Fill the socket without consuming Tokio's writable notification. That lets
+    // the next poll try a write even if the peer frees only one chunk of space.
+    const FILL_CHUNK: usize = 8192;
+
     async fn saturate(writer: &FrameWriter) {
         writer.fd.writable().await.unwrap();
         loop {
-            match writer.fd.try_write(&[0; 8192]) {
+            match rustix::io::write(writer.fd.as_ref(), &[0; FILL_CHUNK]) {
                 Ok(n) => assert_ne!(n, 0),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
+                Err(rustix::io::Errno::AGAIN) => return,
                 Err(err) => panic!("socket fill failed: {err}"),
             }
         }
@@ -585,6 +696,117 @@ mod tests {
             io::ErrorKind::ConnectionAborted
         );
         run.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn output_pauses_past_the_high_mark_until_the_charge_is_under_the_low_mark() {
+        const FRAME: usize = 256 * 1024;
+        const FRAMES: usize = OUTPUT_HIGH_WATER / FRAME;
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        let (_reader, writer, outbox) = split(host);
+        let paused = outbox.paused();
+        for _ in 0..FRAMES {
+            outbox.try_enqueue(vec![0; FRAME]).unwrap();
+        }
+        assert!(!*paused.borrow());
+        outbox.try_enqueue(vec![0; FRAME]).unwrap();
+        assert!(*paused.borrow());
+        let mut run = std::pin::pin!(writer.run(std::iter::empty()));
+        let read_everything = async {
+            let mut still_paused = 0;
+            let mut buf = vec![0; FRAME];
+            for _ in 0..=FRAMES {
+                peer.read_exact(&mut buf).await.unwrap();
+                let charged = outbox.shared.lock().charged;
+                assert_eq!(*paused.borrow(), charged >= OUTPUT_LOW_WATER, "{charged}");
+                still_paused += usize::from(*paused.borrow());
+            }
+            still_paused
+        };
+        tokio::select! {
+            result = run.as_mut() => panic!("the writer ended: {result:?}"),
+            still_paused = read_everything => assert!(still_paused > FRAMES / 2),
+        }
+        assert!(!*paused.borrow());
+    }
+
+    #[rstest::rstest]
+    #[case::closed(|outbox: &Outbox| outbox.close())]
+    #[case::taken_over(|outbox: &Outbox| assert!(outbox.supersede()))]
+    #[tokio::test]
+    async fn the_end_of_a_connection_releases_every_paused_session(#[case] end: fn(&Outbox)) {
+        let (host, _peer) = UnixStream::pair().unwrap();
+        let (_reader, _writer, outbox) = split(host);
+        let (mut first, mut second) = (outbox.paused(), outbox.paused());
+        outbox.try_enqueue(vec![0; OUTPUT_HIGH_WATER + 1]).unwrap();
+        let mut released = std::pin::pin!(async {
+            tokio::join!(first.wait_for(|held| !held), second.wait_for(|held| !held))
+        });
+        assert_pending(released.as_mut()).await;
+        end(&outbox);
+        let (first, second) = released.await;
+        assert!(first.is_ok() && second.is_ok());
+        assert_eq!(outbox.try_enqueue(vec![0]), Err(EnqueueError::Closed));
+        assert!(!*outbox.paused().borrow());
+    }
+
+    #[rstest::rstest]
+    #[case::live(None)]
+    #[case::replay(Some(Ok(vec![0; MAX_RING_CHUNK])))]
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_takes_nothing_is_cut_off_after_the_stall_time(
+        #[case] replay: Option<Result<Vec<u8>, FrameError>>,
+    ) {
+        const STALL: Duration = Duration::from_millis(OUTPUT_STALL_MS);
+        const TICK: Duration = Duration::from_millis(1);
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        let (_reader, writer, outbox) = split(host);
+        let run = tokio::spawn(writer.run(replay));
+        // A full socket alone is no reason to close: nothing is waiting for it.
+        outbox.try_enqueue(vec![0; OUTPUT_HIGH_WATER]).unwrap();
+        sleep(10 * STALL).await;
+        outbox.try_enqueue(vec![0; MIN_ENTRY_BYTES]).unwrap();
+        sleep(STALL - TICK).await;
+        assert!(!run.is_finished());
+        // What the peer takes starts the time over.
+        let unread = rustix::io::ioctl_fionread(&peer).unwrap();
+        tokio::io::copy(&mut (&mut peer).take(unread), &mut tokio::io::sink())
+            .await
+            .unwrap();
+        sleep(STALL - TICK).await;
+        assert!(!run.is_finished());
+        assert!(rustix::io::ioctl_fionread(&peer).unwrap() > 0);
+        sleep(2 * TICK).await;
+        assert!(
+            run.is_finished(),
+            "a peer that takes nothing kept its connection"
+        );
+        assert_eq!(
+            run.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        outbox.cancelled().await;
+        assert!(!*outbox.paused().borrow());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stops_between_the_marks_is_cut_off_too() {
+        const FRAME: usize = OUTPUT_HIGH_WATER / 2;
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        let (_reader, writer, outbox) = split(host);
+        for _ in 0..3 {
+            outbox.try_enqueue(vec![0; FRAME]).unwrap();
+        }
+        let run = tokio::spawn(writer.run(std::iter::empty()));
+        peer.read_exact(&mut vec![0; FRAME + FRAME / 2])
+            .await
+            .unwrap();
+        // The queue is back under the high mark, and the sessions are still paused.
+        assert_eq!(outbox.shared.lock().charged, OUTPUT_HIGH_WATER);
+        assert!(*outbox.paused().borrow());
+        sleep(Duration::from_millis(OUTPUT_STALL_MS + 1)).await;
+        assert!(run.is_finished(), "the sessions stay paused for good");
+        assert!(!*outbox.paused().borrow());
     }
 
     #[tokio::test]
@@ -639,19 +861,66 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn takeover_finishes_a_started_frame_before_the_final_control() {
+    async fn late_idle_writer_still_sends_superseded_then_eof() {
         let (host, peer) = UnixStream::pair().unwrap();
-        let (_reader, writer, outbox) = split(host);
+        let (reader, writer, outbox) = split(host);
         let (mut peer, _peer_writer, _peer_outbox) = split(peer);
+        writer.fd.writable().await.unwrap();
+        let mut run = std::pin::pin!(writer.run(std::iter::empty()));
+        assert_pending(run.as_mut()).await;
+        assert!(outbox.supersede());
+        drop(reader);
+        tokio::time::advance(TAKEOVER_GRACE * 2).await;
+        run.await.unwrap();
+        let frame = peer.next_frame().await.unwrap().unwrap();
+        assert_eq!(decode_host(&frame.payload).unwrap(), HostMsg::Superseded);
+        assert_eq!(peer.next_frame().await.unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takeover_with_unread_input_survives_coordinator_dropping_reader() {
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        let (reader, writer, outbox) = split(host);
+        let mut run = std::pin::pin!(writer.run(std::iter::empty()));
+        assert_pending(run.as_mut()).await;
+        assert!(outbox.supersede());
+        drop(reader);
+        peer.write_all(&encode_data(FrameKind::Live, &key(), &[1; 16_384]).unwrap())
+            .await
+            .unwrap();
+        let start = Instant::now();
+        run.await.unwrap();
+        assert!(start.elapsed() <= TAKEOVER_GRACE + Duration::from_millis(1));
+        let (mut peer, _peer_writer, _peer_outbox) = split(peer);
+        let frame = peer.next_frame().await.unwrap().unwrap();
+        assert_eq!(decode_host(&frame.payload).unwrap(), HostMsg::Superseded);
+        assert_eq!(peer.next_frame().await.unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takeover_finishes_a_started_frame_before_the_final_control() {
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        let (_reader, writer, outbox) = split(host);
         let live_key = key();
         let raw = vec![0x88; 4 * MAX_RING_CHUNK];
         let wire = encode_data(FrameKind::Live, &live_key, &raw).unwrap();
-        writer.fd.writable().await.unwrap();
+        // Free one chunk, not the whole socket. Check the actual prefix written
+        // while the writer stays parked, then strip only the remaining filler.
+        saturate(&writer).await;
+        peer.read_exact(&mut [0; FILL_CHUNK]).await.unwrap();
+        let filler = rustix::io::ioctl_fionread(&peer).unwrap();
+        let frame_len = wire.len() as u64;
         outbox.try_enqueue(wire).unwrap();
         let mut run = std::pin::pin!(writer.run(std::iter::empty()));
         assert_pending(run.as_mut()).await;
+        let sent = rustix::io::ioctl_fionread(&peer).unwrap() - filler;
+        assert!((1..frame_len).contains(&sent));
         assert!(outbox.shared.lock().frames.is_empty());
         assert!(outbox.shared.lock().charged > 0);
+        tokio::io::copy(&mut (&mut peer).take(filler), &mut tokio::io::sink())
+            .await
+            .unwrap();
+        let (mut peer, _peer_writer, _peer_outbox) = split(peer);
         outbox
             .try_enqueue(encode_host(&HostMsg::Ready).unwrap())
             .unwrap();
@@ -669,6 +938,79 @@ mod tests {
         };
         let (result, ()) = tokio::join!(run, receive);
         result.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_idle_writer_does_not_wait_for_a_full_socket() {
+        let (host, _peer) = UnixStream::pair().unwrap();
+        let (reader, writer, outbox) = split(host);
+        saturate(&writer).await;
+        let mut run = std::pin::pin!(writer.run(std::iter::empty()));
+        assert_pending(run.as_mut()).await;
+        assert!(outbox.supersede());
+        drop(reader);
+        tokio::time::advance(TAKEOVER_GRACE * 2).await;
+        let resumed = Instant::now();
+        assert_eq!(run.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(Instant::now(), resumed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_idle_writer_sends_when_tokio_has_not_seen_space_yet() {
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        let (reader, writer, outbox) = split(host);
+        saturate(&writer).await;
+        assert_eq!(
+            writer.fd.try_write(&[0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(outbox.supersede());
+        drop(reader);
+        tokio::time::advance(TAKEOVER_GRACE * 2).await;
+
+        // Free space and poll the writer without letting the reactor see it.
+        assert_eq!(
+            rustix::io::read(&peer, &mut [0; FILL_CHUNK]).unwrap(),
+            FILL_CHUNK
+        );
+        assert_eq!(
+            writer.fd.try_write(&[]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let filler = rustix::io::ioctl_fionread(&peer).unwrap();
+        writer.run(std::iter::empty()).await.unwrap();
+
+        let mut contents = Vec::new();
+        peer.read_to_end(&mut contents).await.unwrap();
+        assert_eq!(
+            &contents[filler as usize..],
+            &encode_host(&HostMsg::Superseded).unwrap()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_takeover_never_appends_superseded_to_a_partial_frame() {
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        let (reader, writer, outbox) = split(host);
+        saturate(&writer).await;
+        peer.read_exact(&mut [0; FILL_CHUNK]).await.unwrap();
+        let filler = rustix::io::ioctl_fionread(&peer).unwrap();
+        let wire = encode_data(FrameKind::Live, &key(), &vec![0x88; 4 * MAX_RING_CHUNK]).unwrap();
+        outbox.try_enqueue(wire.clone()).unwrap();
+        let mut run = std::pin::pin!(writer.run(std::iter::empty()));
+        assert_pending(run.as_mut()).await;
+        let sent = (rustix::io::ioctl_fionread(&peer).unwrap() - filler) as usize;
+        assert!((1..wire.len()).contains(&sent));
+        assert!(outbox.supersede());
+        drop(reader);
+        tokio::time::advance(TAKEOVER_GRACE * 2).await;
+
+        // The socket has room again, but the incomplete frame has expired.
+        let mut contents = vec![0; (filler as usize) + sent];
+        peer.read_exact(&mut contents).await.unwrap();
+        assert_eq!(&contents[filler as usize..], &wire[..sent]);
+        assert_eq!(run.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     }
 
     #[tokio::test(start_paused = true)]

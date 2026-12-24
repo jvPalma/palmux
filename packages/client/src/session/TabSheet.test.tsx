@@ -476,3 +476,53 @@ describe('a group row press’s own click, landing on what the dismissal uncover
     expect(props.onDismiss).toHaveBeenCalled();
   });
 });
+
+describe('TabSheet show as chat', () => {
+  // A mark armed by one test's press must not swallow the next test's first click.
+  afterEach(() => void fireEvent.keyDown(document));
+
+  const TERMINAL: TabMeta = { id: '5', kind: 'terminal', title: 'claude' };
+  const renderChat = (over: Partial<Parameters<typeof TabSheet>[0]> = {}) => {
+    const props = {
+      tab: TERMINAL,
+      onRename: vi.fn(),
+      onRecolor: vi.fn(),
+      onCloseTab: vi.fn(),
+      onDismiss: vi.fn(),
+      onToggleChat: vi.fn(),
+    };
+    render(<TabSheet {...props} {...over} />);
+    return props;
+  };
+
+  it('toggles the tab on a tap and dismisses', () => {
+    const p = renderChat();
+    const row = screen.getByTestId('tab-sheet-chat');
+    expect(row).toHaveTextContent('Show as chat');
+    fireEvent.pointerDown(row, { pointerId: 1, pointerType: 'touch' });
+    expect(p.onToggleChat).toHaveBeenCalledWith('5');
+    expect(p.onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('acts once on Enter', async () => {
+    const p = renderChat();
+    screen.getByTestId('tab-sheet-chat').focus();
+    await userEvent.setup().keyboard('{Enter}');
+    expect(p.onToggleChat).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers the way back while the tab is shown as chat', () => {
+    renderChat({ chatOn: true });
+    expect(screen.getByTestId('tab-sheet-chat')).toHaveTextContent('Show terminal');
+  });
+
+  it('has no row for a tab that is not a terminal', () => {
+    renderChat({ tab: TAB });
+    expect(screen.queryByTestId('tab-sheet-chat')).toBeNull();
+  });
+
+  it('has no row without a handler', () => {
+    renderChat({ onToggleChat: undefined, chatOn: true });
+    expect(screen.queryByTestId('tab-sheet-chat')).toBeNull();
+  });
+});

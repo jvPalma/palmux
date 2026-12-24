@@ -1478,7 +1478,7 @@ describe('only an editable field takes a plain :focus cue', () => {
 // element once every other stylesheet has had its say, the same way the section
 // title is resolved above. Two of the Select's promises are layout, and a consumer
 // outranking either would break them silently: the trigger is exactly the control
-// height (28px on a desktop, 36px under the mobile class) and a value too long for
+// height (24px on a desktop, 36px under the mobile class) and a value too long for
 // its box ends in an ellipsis on one line.
 const NON_KIT_SHEETS = sheetFiles.filter((file) => file !== 'ui/ui.css');
 const LOAD_ORDERS: [string, string[]][] = [
@@ -1525,8 +1525,8 @@ const setMobile = (on: boolean): void => {
 };
 
 describe('the length resolver the height proof stands on', () => {
-  it('reads the control height from index.css, 28px on a desktop and 36px under the mobile class', () => {
-    expect(ctlHeight(false)).toBe(28);
+  it('reads the control height from index.css, 24px on a desktop and 36px under the mobile class', () => {
+    expect(ctlHeight(false)).toBe(24);
     expect(ctlHeight(true)).toBe(36);
   });
 
@@ -1545,6 +1545,34 @@ describe('the length resolver the height proof stands on', () => {
     expect(ruleBody(indexCss.replace(/\/\*[\s\S]*?\*\//g, ''), '*')).toContain(
       'box-sizing: border-box',
     );
+  });
+});
+
+// The Input is the one kit control whose content can outgrow its floor. An <input> takes its line
+// box from the inherited line height (1.5, Tailwind's preflight) and `min-height` does not cap it,
+// so vertical padding would be height on top of that line.
+describe('the Input’s natural box', () => {
+  const own = (prop: string): string => {
+    let found: string | undefined;
+    parse(css).walkRules((rule) => {
+      if (!rule.selectors.includes('.ui-input')) return;
+      rule.walkDecls(prop, (decl) => void (found = decl.value.trim()));
+    });
+    if (found === undefined) throw new Error(`.ui-input declares no ${prop}`);
+    return found;
+  };
+
+  it('fits inside the desktop control height', () => {
+    const line = 1.5 * Number.parseFloat(own('font-size'));
+    const [block = ''] = own('padding').split(/\s+/);
+    const padding = Number.parseFloat(
+      block.replace(
+        /var\((--sp-\d)\)/,
+        (_, name: string) => tokenUnder(indexCss, ':root', name) ?? '',
+      ),
+    );
+    const border = Number.parseFloat(own('border'));
+    expect(line + 2 * padding + 2 * border).toBeLessThanOrEqual(ctlHeight(false) ?? Number.NaN);
   });
 });
 
@@ -1598,7 +1626,7 @@ describe('the Select, as it cascades in each place it appears', () => {
       (__, order) => {
         const found = triggers();
         for (const [mobile, want] of [
-          [false, 28],
+          [false, 24],
           [true, 36],
         ] as const) {
           setMobile(mobile);

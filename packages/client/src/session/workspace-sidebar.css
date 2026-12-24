@@ -1,0 +1,177 @@
+/* ── Workspace sidebar ────────────────────────────────────────────────────────
+   LAYOUT, like the dock: a flex sibling before `.content-area`, so opening it
+   narrows the panes instead of covering them. Its width is not animated, because
+   every frame of that would resize every terminal. The header wears the dock's
+   own (`.dock-head`, `.dock-title` in dock.css).
+
+   A row is the tab strip's pill. The --pill-* values are index.css's, restated
+   because they are declared on the strip and the drawer and this list is inside
+   neither; WorkspaceSidebar.test.tsx holds the two equal. */
+.workspace-sidebar {
+  --pill-border: color-mix(in srgb, var(--t-text) 10%, transparent);
+  --pill-fill: color-mix(in srgb, var(--t-surface), var(--t-text) 10.5%);
+  --pill-ring: 0 0 0 1.5px color-mix(in srgb, var(--t-text) 60%, transparent);
+  --pill-text: color-mix(in srgb, var(--t-text) 85%, var(--t-mantle));
+  --pill-hover: color-mix(in srgb, var(--t-surface), var(--t-text) 7%);
+  --cluster-pad: 2px;
+  flex: 0 0 240px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--t-mantle);
+  border-right: 1px solid var(--t-surface);
+  overflow: hidden;
+}
+
+/* The scroller, and the whole of a drag's target. */
+.ws-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: var(--sp-2);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ui-scroll-thumb) transparent;
+}
+
+.ws-rows {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* ── Rows ─────────────────────────────────────────────────────────────────────
+   The pill: a border and no fill at rest, a raised fill and a ring for the tab a
+   pane shows. The tab's colour is its dot and nothing else. */
+.ws-tab,
+.ws-group-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  height: var(--ctl-h);
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-2);
+  font:
+    500 var(--fs-2)/1.2 system-ui,
+    sans-serif;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  /* Two layers, so a ringed row can carry a drop line at once (as the strip's pill). */
+  box-shadow: var(--mark, 0 0 transparent), var(--ring, 0 0 transparent);
+}
+.ws-tab {
+  border: 1px solid var(--pill-border);
+  background: transparent;
+  color: var(--pill-text);
+}
+.ws-tab:not(.active):hover {
+  background: var(--pill-hover);
+  color: var(--t-text);
+}
+/* What another pane shows is raised; the focused pane's tab is ringed as well. */
+.ws-tab.active {
+  background: var(--pill-fill);
+  color: var(--t-text);
+  font-weight: 600;
+}
+.ws-tab[aria-current='true'] {
+  --ring: var(--pill-ring);
+}
+.ws-tab:focus-visible,
+.ws-group-head:focus-visible {
+  outline: 2px solid var(--t-accent);
+  outline-offset: -2px;
+}
+
+.ws-dot {
+  flex: 0 0 auto;
+  width: var(--sp-2);
+  height: var(--sp-2);
+  border-radius: 50%;
+  background: var(--tab-accent, var(--t-subtext));
+}
+.ws-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-tab.preview .ws-title {
+  font-style: italic;
+}
+
+/* ── Groups ───────────────────────────────────────────────────────────────────
+   The strip's framed cluster, standing up: one frame in the group's colour round
+   the filled header and its members. */
+.ws-group {
+  --group-accent: var(--t-accent);
+  --group-ink: var(--t-accent-ink);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--cluster-pad);
+  border: 1px solid var(--group-accent);
+  border-radius: var(--r-3);
+  box-shadow: var(--mark, 0 0 transparent);
+}
+.ws-group-head {
+  border: 0;
+  background: var(--group-accent);
+  color: var(--group-ink);
+  font-weight: 600;
+}
+.ws-group-head:hover {
+  background: color-mix(in srgb, var(--group-accent) 85%, var(--group-ink));
+}
+.ws-group-count {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Drag ─────────────────────────────────────────────────────────────────────
+   A line in the gap beside the row or the group it will land next to, with a
+   --t-base casing; a ring on a header it will join. No transition: it follows
+   the pointer. */
+.ws-tab,
+.ws-group,
+.ws-group-head {
+  --mark: 0 0 transparent;
+}
+.ws-tab.drop-before,
+.ws-group.drop-before {
+  --mark: 0 -2px 0 0 var(--t-accent), 0 -3px 0 0 var(--t-base);
+}
+.ws-tab.drop-after,
+.ws-group.drop-after {
+  --mark: 0 2px 0 0 var(--t-accent), 0 3px 0 0 var(--t-base);
+}
+/* The header can be the accent's own colour, so its ink draws a line inside the ring. */
+.ws-group-head.drop-inside {
+  --mark: 0 0 0 2px var(--t-accent), inset 0 0 0 1px var(--group-ink);
+}
+.ws-tab.dragging,
+.ws-group-head.dragging {
+  opacity: 0.5;
+}
+.ws-root-drop {
+  flex: 1 0 auto;
+  min-height: calc(var(--ctl-h) + var(--sp-2));
+  margin-top: var(--sp-1);
+  padding: var(--sp-2);
+  border-radius: var(--r-2);
+  color: var(--t-subtext);
+  font-size: var(--fs-1);
+  text-align: center;
+}
+.ws-root-drop.drop-inside {
+  background: color-mix(in srgb, var(--t-accent) 20%, transparent);
+  box-shadow: inset 0 0 0 2px var(--t-accent);
+}

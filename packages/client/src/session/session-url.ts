@@ -11,13 +11,18 @@
 //                  claims tab <id> itself (`legacy`)
 //   /<id>          a legacy address — honoured once, then normalised to /
 //   /?new=1        an INTENT, from `GET /new`, to create one terminal
+//   /?focus=<id>&n=<nonce>
+//                  an INTENT, from a notification, to show one terminal
 //
 // The path stopped being authoritative because a tab stopped being a numbered
 // terminal: `/2` for `package.json` describes nothing, and every tab switch was
 // a history entry a web pane's back button could not be told apart from a page
 // navigation.
 
-import { isTabId, isWindowId } from '@palmux/shared';
+import { isTabId, isWindowId, type TabMeta } from '@palmux/shared';
+
+/** The shape of a terminal's nonce in a tab list; an address with anything else names no terminal. */
+const NONCE_RE = /^[0-9a-f]{8}$/;
 
 /** A legacy `/12` path → '12'; anything else → null. */
 export function sessionIdFromPath(pathname: string): string | null {
@@ -68,6 +73,8 @@ export type BootIntent =
     }
   | { kind: 'legacy'; id: string }
   | { kind: 'new' }
+  /** A notification's link to one terminal; see `focusOutcome`. */
+  | { kind: 'focus'; id: string; nonce: string }
   | { kind: 'app' };
 
 /**
@@ -79,7 +86,8 @@ export type BootIntent =
  * window opened before this change may still be sitting there when its client reloads. It becomes
  * a detached window with an id of its own: nobody opened it, so nobody else knows the id, and the
  * window itself moves `<id>` in (`legacy`). `?new=1` beats a legacy path so that `GET /new`'s
- * redirect can never be mistaken for an address.
+ * redirect can never be mistaken for an address. `?focus` beats one for the same reason: the query
+ * says what to do, the path is only an address.
  */
 export function readBootIntent(loc: { pathname: string; search: string } = location): BootIntent {
   let params: URLSearchParams;
@@ -104,9 +112,35 @@ export function readBootIntent(loc: { pathname: string; search: string } = locat
   }
 
   if (params.get('new') === '1') return { kind: 'new' };
+  const focus = params.get('focus');
+  const nonce = params.get('n') ?? '';
+  if (isTabId(focus) && NONCE_RE.test(nonce)) return { kind: 'focus', id: focus, nonce };
   if (legacy) return { kind: 'legacy', id: legacy };
   return { kind: 'app' };
 }
+
+/** What a `focus` intent can do with the first tab list. */
+export type FocusOutcome = 'select' | 'elsewhere' | 'gone';
+
+/**
+ * `visible` is the part of `tabs` this window shows. The nonce is tested first: an id goes to a new
+ * terminal once its shell closes, and that one is not what the link was about, whichever window
+ * holds it.
+ */
+export function focusOutcome(
+  target: { id: string; nonce: string },
+  tabs: readonly TabMeta[],
+  visible: readonly TabMeta[],
+): FocusOutcome {
+  if (!tabs.some((t) => t.id === target.id && t.nonce === target.nonce)) return 'gone';
+  return visible.some((t) => t.id === target.id) ? 'select' : 'elsewhere';
+}
+
+/** What to tell the owner when the link selects nothing. */
+export const FOCUS_TOAST: { [K in Exclude<FocusOutcome, 'select'>]: string } = {
+  elsewhere: 'That terminal is open in another window',
+  gone: 'That terminal has closed',
+};
 
 // Shared with the server's GET /new route so both allocate identically.
 export { nextFreeId } from '@palmux/shared';

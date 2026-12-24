@@ -10,8 +10,10 @@ import {
   windowIdFromPath,
   openDetached,
   wsControlUrl,
+  focusOutcome,
+  FOCUS_TOAST,
 } from './session-url';
-import { isWindowId } from '@palmux/shared';
+import { isWindowId, type TabMeta } from '@palmux/shared';
 
 describe('sessionIdFromPath', () => {
   // It answers NULL rather than '0' now. "This path names no tab" and "this path
@@ -327,5 +329,74 @@ describe('openDetached', () => {
     const out = openDetached('3');
     expect(out.win).toBeNull();
     expect(isWindowId(out.wid)).toBe(true);
+  });
+});
+
+// The link a notification carries: `/?focus=<id>&n=<nonce>`. The nonce says WHICH terminal, because
+// an id is handed to another shell once its terminal closes.
+describe('the focus intent', () => {
+  const at = (pathname: string, search = '') => readBootIntent({ pathname, search });
+
+  it('reads the tab id and the nonce', () => {
+    expect(at('/', '?focus=3&n=0a1b2c3d')).toEqual({ kind: 'focus', id: '3', nonce: '0a1b2c3d' });
+  });
+
+  it.each([
+    '?focus=3',
+    '?n=0a1b2c3d',
+    '?focus=&n=0a1b2c3d',
+    '?focus=abc&n=0a1b2c3d',
+    '?focus=03&n=0a1b2c3d',
+    '?focus=3&n=',
+    '?focus=3&n=0A1B2C3D',
+    '?focus=3&n=0a1b2c3',
+    '?focus=3&n=0a1b2c3d4',
+  ])('reads %s as the plain app', (search) => {
+    expect(at('/', search)).toEqual({ kind: 'app' });
+  });
+
+  // A window's address is its identity, and `?new=1` keeps the rank it has over the other intents.
+  it('ranks below a window address and the new-terminal intent, above a legacy path', () => {
+    expect(at('/window/wq3k9x2m1a', '?focus=3&n=0a1b2c3d')).toMatchObject({ kind: 'detached' });
+    expect(at('/popout/3', '?focus=4&n=0a1b2c3d')).toMatchObject({ kind: 'detached' });
+    expect(at('/', '?new=1&focus=3&n=0a1b2c3d')).toEqual({ kind: 'new' });
+    expect(at('/3', '?focus=4&n=0a1b2c3d')).toEqual({ kind: 'focus', id: '4', nonce: '0a1b2c3d' });
+  });
+});
+
+describe('focusOutcome', () => {
+  const target = { id: '3', nonce: '0a1b2c3d' };
+  const shown: TabMeta = { id: '3', kind: 'terminal', nonce: '0a1b2c3d' };
+  const other: TabMeta = { id: '0', kind: 'terminal', nonce: 'ffffffff' };
+
+  it('selects the terminal when this window shows it', () => {
+    expect(focusOutcome(target, [other, shown], [other, shown])).toBe('select');
+  });
+
+  it('says it is held elsewhere when the list has it and this window does not show it', () => {
+    expect(focusOutcome(target, [other, { ...shown, window: 'wq3k9x2m1a' }], [other])).toBe(
+      'elsewhere',
+    );
+  });
+
+  it.each<[string, TabMeta[]]>([
+    ['no tab has the id', [other]],
+    ['the id now names another terminal', [{ ...shown, nonce: '11111111' }]],
+    ['the tab has no nonce', [{ id: '3', kind: 'editor' }]],
+  ])('says it is gone when %s', (_, tabs) => {
+    expect(focusOutcome(target, tabs, tabs)).toBe('gone');
+  });
+
+  // A reused id held by another window is still a closed terminal, not one to go and find.
+  it('says gone, not elsewhere, for a reused id another window holds', () => {
+    const reused: TabMeta = { ...shown, nonce: '11111111', window: 'wq3k9x2m1a' };
+    expect(focusOutcome(target, [reused], [])).toBe('gone');
+  });
+
+  it('has the words for the two outcomes that select nothing', () => {
+    expect(FOCUS_TOAST).toEqual({
+      elsewhere: 'That terminal is open in another window',
+      gone: 'That terminal has closed',
+    });
   });
 });

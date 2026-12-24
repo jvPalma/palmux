@@ -42,6 +42,10 @@ function themesDir(): string {
   return join(configDir(), 'themes');
 }
 
+/** A user theme's id is its file's: the name inside is only shown. */
+export const userThemeId = (file: string): string =>
+  `user:${slug(basename(file, extname(file).toLowerCase()))}`;
+
 /** User theme files: `~/.config/palmux/themes/*.{conf,json}`. */
 function discoverUserThemes(): ColorProfile[] {
   let entries: string[];
@@ -56,7 +60,7 @@ function discoverUserThemes(): ColorProfile[] {
     const base = basename(name, ext);
     const text = safeRead(join(themesDir(), name));
     if (text === null) continue;
-    const id = `user:${slug(base)}`;
+    const id = userThemeId(name);
     try {
       const p =
         ext === '.json'

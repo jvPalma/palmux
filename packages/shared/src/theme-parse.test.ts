@@ -65,6 +65,24 @@ describe('parseKeyValueTheme', () => {
     expect(p.ansi16[3]).toBe(0xf9e2af);
   });
 
+  it('reads the cursor colour of a Ghostty theme', () => {
+    const text = 'background = #101010\nforeground = #ffffff\ncursor-color = #ff8800';
+    expect(parseKeyValueTheme(text, 'x', 'x')?.cursor).toBe(0xff8800);
+  });
+
+  it('leaves the cursor unset without a readable cursor-color', () => {
+    const text = 'background = #101010\nforeground = #ffffff\ncursor-color = cell-foreground';
+    expect(parseKeyValueTheme(text, 'x', 'x')).not.toHaveProperty('cursor');
+  });
+
+  it('takes its name from the first palmux-name line, else the one it is given', () => {
+    const colours = 'background = #101010\nforeground = #ffffff';
+    const named = `# palmux-name: Night Owl\n# palmux-name: Other\n${colours}`;
+    expect(parseKeyValueTheme(named, 'x', 'night-owl')?.name).toBe('Night Owl');
+    expect(parseKeyValueTheme(`# a comment\n${colours}`, 'x', 'night-owl')?.name).toBe('night-owl');
+    expect(parseKeyValueTheme(`# palmux-name:  \n${colours}`, 'x', 'stem')?.name).toBe('stem');
+  });
+
   it('returns null without both fg and bg', () => {
     expect(parseKeyValueTheme('color0: #111111', 'x', 'x')).toBeNull();
     expect(parseKeyValueTheme('foreground: #ffffff', 'x', 'x')).toBeNull();

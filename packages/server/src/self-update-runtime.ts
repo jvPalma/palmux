@@ -11,9 +11,8 @@
 // to test this without publishing a real signed release.
 
 import { spawn } from 'node:child_process';
-import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { Release, ReleaseAsset, UpdateDeps } from './self-update';
 
@@ -22,6 +21,8 @@ export const GITHUB_API_BASE = 'https://api.github.com';
 /** Refuse absurd downloads outright rather than filling the disk. */
 const MAX_BUNDLE_BYTES = 256 * 1024 * 1024;
 const HTTP_TIMEOUT_MS = 30_000;
+/** How long a staged bundle has to print its version. */
+const HEALTH_CHECK_MS = 10_000;
 
 export interface UpdateRuntimeOptions {
   repo: string;
@@ -74,16 +75,33 @@ function runVersion(exe: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(exe, ['--version'], { stdio: ['ignore', 'pipe', 'ignore'] });
     let out = '';
+    // It rejects by itself: the rollback must not wait for an exit that may not come.
+    const deadline = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error('health-check timed out'));
+    }, HEALTH_CHECK_MS);
     child.stdout.on('data', (d: Buffer) => {
       out += d.toString();
     });
-    child.on('error', reject);
-    child.on('exit', (code) =>
-      code === 0
-        ? resolve(out.trim())
-        : reject(new Error(`health-check exited with ${String(code)}`)),
-    );
+    child.on('error', (err) => {
+      clearTimeout(deadline);
+      reject(err);
+    });
+    child.on('exit', (code) => {
+      clearTimeout(deadline);
+      if (code === 0) resolve(out.trim());
+      else reject(new Error(`health-check exited with ${String(code)}`));
+    });
   });
+}
+
+/** A directory that stays behind must not turn a finished swap into a failed one. */
+async function discard(dir: string): Promise<void> {
+  try {
+    await rm(dir, { recursive: true, force: true });
+  } catch (err) {
+    console.warn(`self-update: could not remove ${dir}: ${String(err)}`);
+  }
 }
 
 export function createUpdateDeps(opts: UpdateRuntimeOptions): UpdateDeps {
@@ -128,36 +146,54 @@ export function createUpdateDeps(opts: UpdateRuntimeOptions): UpdateDeps {
       return buf;
     },
 
-    async stage(bundle, version) {
+    async stage(bundle) {
       const parent = dirname(opts.bundleDir);
-      const work = await mkdtemp(join(tmpdir(), `palmux-update-${version}-`));
-      const archive = join(work, 'bundle.tar.gz');
-      await writeFile(archive, bundle);
-      await untar(archive, work);
+      // Beside the bundle, not in the OS temp dir: rename() cannot cross filesystems, and that
+      // failure would only come after the live bundle had already moved aside.
+      const work = await mkdtemp(join(parent, '.palmux-update-'));
+      try {
+        const archive = join(work, 'bundle.tar.gz');
+        await writeFile(archive, bundle);
+        // A directory of its own, so an unwrapped payload does not take the archive with it.
+        const tree = join(work, 'tree');
+        await mkdir(tree);
+        await untar(archive, tree);
 
-      // A release tarball may or may not wrap its payload in a directory; accept
-      // both rather than dictating the packaging.
-      const inner = join(work, 'bin');
-      const root = existsSync(join(inner, entryName)) ? inner : work;
-      if (!existsSync(join(root, entryName))) {
-        await rm(work, { recursive: true, force: true });
-        throw new Error(`staged bundle has no ${entryName}`);
-      }
+        // A release tarball may or may not wrap its payload in a directory; accept
+        // both rather than dictating the packaging.
+        const inner = join(tree, 'bin');
+        const root = existsSync(join(inner, entryName)) ? inner : tree;
+        if (!existsSync(join(root, entryName))) {
+          throw new Error(`staged bundle has no ${entryName}`);
+        }
 
-      // Exactly ONE previous bundle is retained — that is what rollback needs,
-      // and keeping every past version would silently fill the disk.
-      const prev = join(parent, `${basename(opts.bundleDir)}.prev`);
-      await rm(prev, { recursive: true, force: true });
-      const hadLive = existsSync(opts.bundleDir);
-      if (hadLive) await rename(opts.bundleDir, prev);
-      await rename(root, opts.bundleDir);
-
-      return {
-        restore: async () => {
-          await rm(opts.bundleDir, { recursive: true, force: true });
+        // Exactly ONE previous bundle is retained — that is what rollback needs,
+        // and keeping every past version would silently fill the disk.
+        const prev = join(parent, `${basename(opts.bundleDir)}.prev`);
+        await rm(prev, { recursive: true, force: true });
+        const hadLive = existsSync(opts.bundleDir);
+        if (hadLive) await rename(opts.bundleDir, prev);
+        try {
+          await rename(root, opts.bundleDir);
+        } catch (err) {
           if (hadLive) await rename(prev, opts.bundleDir);
-        },
-      };
+          throw err;
+        }
+
+        return {
+          restore: async () => {
+            // Moved aside whole before it is deleted: a process killed here leaves either no
+            // bundle, which run.sh puts back from `prev`, or a complete one.
+            // The name is this update's own, so no leftover can stand in the way.
+            const rejected = `${work}.rejected`;
+            await rename(opts.bundleDir, rejected);
+            if (hadLive) await rename(prev, opts.bundleDir);
+            await discard(rejected);
+          },
+        };
+      } finally {
+        await discard(work);
+      }
     },
 
     healthCheck: () => runVersion(join(opts.bundleDir, entryName)),

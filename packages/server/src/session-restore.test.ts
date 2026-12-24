@@ -14,6 +14,7 @@ import {
   createHintStore,
   createRestoreStore,
   foregroundPid,
+  memoryRestoreStore,
   quoteArgv,
   ttyOf,
 } from './session-restore';
@@ -147,6 +148,23 @@ describe('captureProcess', () => {
     expect(captureProcess(100, root)).toEqual({ cwd: home, argv: ['top'] });
   });
 
+  it('says so when the process is gone, where an idle shell still has its cwd', () => {
+    // Both have nothing in the foreground; only the idle shell is worth saving
+    // over an earlier snapshot.
+    const root = fresh('proc');
+    const home = fresh('idle');
+    fakeProc(root, 100, { comm: 'zsh', tpgid: 100, cwd: home });
+    expect(captureProcess(100, root)).not.toHaveProperty('gone');
+    expect(captureProcess(999, root)).toEqual({ gone: true });
+  });
+
+  it('says so when no working directory can be read', () => {
+    // A zombie keeps its stat entry and loses the cwd link.
+    const root = fresh('proc');
+    fakeProc(root, 100, { comm: 'zsh', tpgid: 100 });
+    expect(captureProcess(100, root)).toEqual({ gone: true });
+  });
+
   it('reads THIS process out of the real /proc', () => {
     // The fake tree could drift from the kernel's format; this catches that.
     const got = captureProcess(process.pid);
@@ -193,6 +211,31 @@ describe('createRestoreStore', () => {
     store.forget('3');
     expect(store.load('3')).toBe(null);
     expect(store.ids()).toEqual([]);
+  });
+
+  it('keeps the generation the snapshot was taken for', () => {
+    const store = createRestoreStore(fresh('gen'));
+    store.save('3', { at: Date.now(), cwd: '/tmp', gen: '0a1b2c3d' });
+    expect(store.load('3')?.gen).toBe('0a1b2c3d');
+  });
+
+  it('drops a generation that is not 8 lowercase hex', () => {
+    const dir = fresh('badgen');
+    const store = createRestoreStore(dir);
+    for (const gen of ['0A1B2C3D', '0a1b2c3', '0a1b2c3d4', 12345678]) {
+      writeFileSync(join(dir, '3.json'), JSON.stringify({ at: Date.now(), cwd: '/tmp', gen }));
+      expect(store.load('3'), String(gen)).toEqual({ at: expect.any(Number), cwd: '/tmp' });
+    }
+  });
+
+  it('says whether the snapshot landed', () => {
+    const dir = fresh('landed');
+    const store = createRestoreStore(dir);
+    expect(store.save('3', { at: Date.now(), cwd: '/tmp' })).toBe(true);
+    // A directory in the file's place refuses the rename, for root too.
+    mkdirSync(join(dir, '4.json'));
+    expect(store.save('4', { at: Date.now(), cwd: '/tmp' })).toBe(false);
+    expect(memoryRestoreStore().save('3', { at: Date.now() })).toBe(true);
   });
 
   it('drops a stale record instead of respawning month-old work', () => {

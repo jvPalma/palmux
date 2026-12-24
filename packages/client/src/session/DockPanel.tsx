@@ -126,6 +126,8 @@ export interface DockPanelProps {
   actions?: RailAction[] | undefined;
   /** The app menu, drawn as the rail's first control. Omitted: no button. */
   menu?: { items: DropdownMenuItemSpec[] } | undefined;
+  /** The left sidebar's toggle, drawn under the app menu. Omitted: no button. */
+  sidebar?: { open: boolean; onToggle: () => void } | undefined;
   /** Extra control rendered in the header, before the close button. */
   headerExtra?: ReactNode;
   children?: ReactNode;
@@ -133,7 +135,15 @@ export interface DockPanelProps {
 
 const titleOf = (view: DockView): string => DOCK_VIEWS.find((v) => v.id === view)?.label ?? 'Panel';
 
-export function DockPanel({ view, onView, actions, menu, headerExtra, children }: DockPanelProps) {
+export function DockPanel({
+  view,
+  onView,
+  actions,
+  menu,
+  sidebar,
+  headerExtra,
+  children,
+}: DockPanelProps) {
   const railButton = (v: { id: DockView; label: string }) => (
     <button
       key={v.id}
@@ -184,6 +194,19 @@ export function DockPanel({ view, onView, actions, menu, headerExtra, children }
               <Icon name="menu" size={16} />
             </IconButton>
           </DropdownMenu>
+        )}
+        {/* Not a dock view: it opens the window's other edge, so `DOCK_VIEWS` does not know it. */}
+        {sidebar && (
+          <button
+            className={`dock-rail-btn${sidebar.open ? ' on' : ''}`}
+            title="Sidebar"
+            aria-label="Sidebar"
+            aria-pressed={sidebar.open}
+            data-testid="dock-rail-sidebar"
+            onClick={sidebar.onToggle}
+          >
+            <Icon name="sidebar" size={RAIL_ICON_PX} />
+          </button>
         )}
         {FLOW_VIEWS.map(railButton)}
         {actions && actions.length > 0 && (

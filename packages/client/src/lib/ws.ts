@@ -50,7 +50,7 @@ export class WsClient {
     else this.reconnectNow();
   };
 
-  constructor(private readonly url: string) {
+  constructor(private url: string) {
     window.addEventListener('online', this.onOnline);
     document.addEventListener('visibilitychange', this.onVisible);
   }
@@ -120,6 +120,15 @@ export class WsClient {
     } catch {
       /* already closing */
     }
+  }
+
+  /**
+   * Later reconnects of this client ask for no tmux session. The URL names one only so that the
+   * attach which starts the shell can open it; once the shell is up, asking again could run it over
+   * a newer restore snapshot after a server restart.
+   */
+  dropTmuxTarget(): void {
+    this.url = this.url.replace(/&tmux=[^&]*/, '');
   }
 
   /** Halt auto-reconnect (e.g. after the PTY exits). A full reload restarts it. */

@@ -20,7 +20,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode, RefObject } from 'react';
 import type { CliGoto, CliResultEntry, TabMeta, WebAppLink } from '@palmux/shared';
-import { TerminalPane, type MobileGestures } from '../terminal/TerminalPane';
+import { TerminalPane, type MobileGestures, type TakeSpawnTmux } from '../terminal/TerminalPane';
 import { PaneHost } from '../panes/PaneHost';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
 import type { CreateSpec, QuickLink } from '../panes/DashboardBody';
@@ -88,7 +88,7 @@ interface GroupsViewProps {
   onCliGit: (repo: string) => { results: CliResultEntry[]; note?: string };
   onCliWeb: (url: string) => CliResultEntry;
   onFocusRequest: (slot: string) => void;
-  takeSpawnTmux: (id: string) => string | null | undefined;
+  takeSpawnTmux: TakeSpawnTmux;
   terminalGestures: MobileGestures;
   /** The detached window this is, handed to every terminal for its data socket. Null/absent: the main window. */
   window?: string | null | undefined;

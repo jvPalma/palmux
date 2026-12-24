@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { CommandPalette, fuzzyMatch, type PaletteItem } from './CommandPalette';
+import { CommandPalette, fuzzyMatch, type PaletteFiles, type PaletteItem } from './CommandPalette';
 
 afterEach(cleanup);
 
@@ -182,5 +182,125 @@ describe('CommandPalette', () => {
       expect(run).not.toHaveBeenCalled();
       expect(onClose).toHaveBeenCalledOnce();
     });
+  });
+});
+
+describe('files mode', () => {
+  const FILES = [
+    'README.md',
+    'src/App.tsx',
+    'src/keybindings/keybindings.test.ts',
+    'src/keybindings/keybindings.ts',
+  ];
+  const listing = (over: Partial<{ files: string[]; truncated: boolean }> = {}): PaletteFiles => ({
+    status: 'ready',
+    root: '/work/app',
+    files: FILES,
+    truncated: false,
+    ...over,
+  });
+  const open = (files: PaletteFiles) => {
+    const onOpenFile = vi.fn();
+    const onClose = vi.fn();
+    render(<CommandPalette files={files} onOpenFile={onOpenFile} onClose={onClose} />);
+    return { onOpenFile, onClose };
+  };
+  const type = (value: string) =>
+    fireEvent.change(screen.getByTestId('palette-input'), { target: { value } });
+  const row = (path: string) => screen.getByTestId(`palette-item-${path}`);
+
+  it('lists the project’s files, each by name with its folder beside it', () => {
+    open(listing());
+    expect(screen.getByRole('dialog', { name: 'Go to file' })).toBeInTheDocument();
+    expect(screen.getAllByTestId(/^palette-item-/)).toHaveLength(FILES.length);
+    expect(row('src/App.tsx')).toHaveTextContent('App.tsx');
+    expect(row('src/App.tsx').querySelector('.palette-hint')).toHaveTextContent('src');
+    expect(row('src/App.tsx')).toHaveAttribute('title', 'src/App.tsx');
+    // A file at the top of the project has no folder to name.
+    expect(row('README.md').querySelector('.palette-hint')).toBeNull();
+  });
+
+  it('opens the absolute path of the best match on Enter, then closes', () => {
+    const { onOpenFile, onClose } = open(listing());
+    type('kbind');
+    fireEvent.keyDown(screen.getByTestId('palette-input'), { key: 'Enter' });
+    expect(onOpenFile.mock.calls).toEqual([['/work/app/src/keybindings/keybindings.ts']]);
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it('opens the row the arrows chose, or the one that was clicked', () => {
+    const { onOpenFile } = open(listing());
+    type('kbind');
+    fireEvent.keyDown(screen.getByTestId('palette-input'), { key: 'ArrowDown' });
+    fireEvent.keyDown(screen.getByTestId('palette-input'), { key: 'Enter' });
+    expect(onOpenFile).toHaveBeenLastCalledWith('/work/app/src/keybindings/keybindings.test.ts');
+    fireEvent.pointerDown(row('src/keybindings/keybindings.ts'));
+    expect(onOpenFile).toHaveBeenLastCalledWith('/work/app/src/keybindings/keybindings.ts');
+  });
+
+  it('scrolls the row the arrows chose into view, and back to the first on a new query', () => {
+    const seen: (string | undefined)[] = [];
+    const scrolled = vi
+      .spyOn(HTMLElement.prototype, 'scrollIntoView')
+      .mockImplementation(function (this: HTMLElement) {
+        seen.push(this.dataset['testid']);
+      });
+    open(listing());
+    fireEvent.keyDown(screen.getByTestId('palette-input'), { key: 'ArrowDown' });
+    expect(seen).toEqual(['palette-item-src/App.tsx']);
+    type('s');
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toBe('palette-item-README.md');
+    scrolled.mockRestore();
+  });
+
+  it('draws at most 50 rows of a large project', () => {
+    open(listing({ files: Array.from({ length: 20_000 }, (_, i) => `src/file-${i}.ts`) }));
+    expect(screen.getAllByTestId(/^palette-item-/)).toHaveLength(50);
+    type('file-19999');
+    expect(screen.getAllByTestId(/^palette-item-/)).toHaveLength(1);
+  });
+
+  it('says so when a limit cut the listing, and only then', () => {
+    open(listing({ truncated: true }));
+    expect(screen.getByTestId('palette-truncated')).toHaveTextContent(
+      'The project has more files than palmux lists',
+    );
+    cleanup();
+    open(listing());
+    expect(screen.queryByTestId('palette-truncated')).toBeNull();
+  });
+
+  it('asks for a project when none is active, and Enter opens nothing', () => {
+    const { onOpenFile, onClose } = open({ status: 'no-project' });
+    expect(screen.getByTestId('palette-empty')).toHaveTextContent(
+      'Add a project in Source Control to search its files',
+    );
+    fireEvent.keyDown(screen.getByTestId('palette-input'), { key: 'Enter' });
+    expect(onOpenFile).not.toHaveBeenCalled();
+    fireEvent.keyDown(screen.getByTestId('palette-input'), { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it('keeps what was typed while the listing loads', () => {
+    const { rerender } = render(
+      <CommandPalette files={{ status: 'loading' }} onOpenFile={vi.fn()} onClose={vi.fn()} />,
+    );
+    expect(screen.getByTestId('palette-empty')).toHaveTextContent('Listing files…');
+    type('kbind');
+    rerender(<CommandPalette files={listing()} onOpenFile={vi.fn()} onClose={vi.fn()} />);
+    expect(screen.getByTestId('palette-input')).toHaveValue('kbind');
+    expect(screen.getAllByTestId(/^palette-item-/)[0]).toBe(row('src/keybindings/keybindings.ts'));
+  });
+
+  it('shows why a listing failed', () => {
+    open({ status: 'failed', error: 'git took too long' });
+    expect(screen.getByTestId('palette-empty')).toHaveTextContent('git took too long');
+  });
+
+  it('says No matches for a query no path has', () => {
+    open(listing());
+    type('zzz');
+    expect(screen.getByTestId('palette-empty')).toHaveTextContent('No matches');
   });
 });

@@ -1,9 +1,16 @@
 //! Black-box D1 tests against a child host and its private Unix socket.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "Integration harness helpers fail the test when fixture setup or assertions fail"
+)]
+
 use std::{
     collections::{HashMap, VecDeque},
-    fs::{self, DirBuilder, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
+    net::Shutdown,
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt},
         net::UnixStream,
@@ -16,14 +23,19 @@ use std::{
 };
 
 use palmux_pty_host::proto::{
-    ExitStatus, Frame, FrameDecoder, FrameKind, Gen, HostMsg, HostSession, MAX_RING_CHUNK,
+    ExitStatus, Frame, FrameDecoder, FrameKind, Gen, HostMsg, HostSession, MAX_RING_CHUNK, Owner,
     PTY_HOST_PROTOCOL, RenameFailure, ServerMsg, SessionId, SessionKey, decode_data, decode_host,
-    encode_data, encode_server,
+    encode_data, encode_frame, encode_server,
 };
 
 const PORT: u16 = 45000; // Only a filename discriminator inside each private directory.
-const SCROLLBACK: usize = 12_582_912;
+const OWNER: &str = "0123456789abcdef";
+const OTHER_OWNER: &str = "fedcba9876543210";
+const MIB: usize = 1024 * 1024;
+const SCROLLBACK: usize = 12 * MIB;
 const TIMEOUT: Duration = Duration::from_secs(8);
+/// How long the host keeps a connection that takes nothing while output waits for it.
+const STALL: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
 
 fn deadline() -> Instant {
@@ -81,6 +93,7 @@ impl Host {
             .env("HOME", &dir.0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .stderr(File::create(dir.0.join("stderr")).unwrap())
             .spawn()
             .expect("start fixture host");
         let run = dir.0.join("run");
@@ -92,23 +105,40 @@ impl Host {
         };
         let token_path = run.join(format!("pty-host-{PORT}.token"));
         // Construct the guard before waiting, so even a failed startup is reaped.
-        until(deadline(), "fixture socket and token", || {
+        let end = deadline();
+        until(end, "fixture listener and token", || {
             assert_eq!(
                 host.child.try_wait().unwrap(),
                 None,
                 "host exited during startup"
             );
-            if !host.socket.exists() {
-                return false;
-            }
-            if let Ok(token) = fs::read_to_string(&token_path) {
+            if host.token.is_empty() {
+                let Ok(token) = fs::read_to_string(&token_path) else {
+                    return false;
+                };
                 let token = token.trim();
-                if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    host.token = token.to_owned();
-                    return true;
+                if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return false;
                 }
+                host.token = token.to_owned();
             }
-            false
+            // bind publishes the pathname before listen. A successful probe is
+            // dropped without authenticating, so it cannot change the active peer.
+            match Peer::connect(&host.socket, end) {
+                Ok(_) => true,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    false
+                }
+                Err(err) => panic!("connect to fixture listener during startup: {err}"),
+            }
         });
         host
     }
@@ -127,6 +157,26 @@ impl Host {
         let mut peer = self.hello();
         let inventory = peer.welcome();
         (peer, inventory)
+    }
+
+    fn attach_as(&self, owner: &str, reconnect: bool) -> (Peer, Inventory) {
+        let mut peer = self.connect();
+        peer.control(&hello_as(&self.token, PTY_HOST_PROTOCOL, owner, reconnect));
+        let inventory = peer.welcome();
+        (peer, inventory)
+    }
+
+    /// A reconnect from an owner the host has replaced: told so, and closed.
+    fn refused(&self, protocol: u32, owner: &str) {
+        let mut stale = self.connect();
+        stale.control(&hello_as(&self.token, protocol, owner, true));
+        assert_eq!(stale.next_control(deadline()), HostMsg::Superseded);
+        stale.eof();
+    }
+
+    /// Everything the host has written to its standard error.
+    fn log(&self) -> String {
+        fs::read_to_string(self.path("stderr")).unwrap()
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -155,8 +205,18 @@ impl Host {
     }
 
     fn spawn(&self, peer: &mut Peer, key: &SessionKey, shell: &Path, len: usize) {
+        peer.control(&self.spawn_msg(key, shell, len, None));
+    }
+
+    fn spawn_msg(
+        &self,
+        key: &SessionKey,
+        shell: &Path,
+        len: usize,
+        restore_command: Option<&str>,
+    ) -> ServerMsg {
         let home = self.dir.0.to_str().unwrap().to_owned();
-        peer.control(&ServerMsg::Spawn {
+        ServerMsg::Spawn {
             key: key.clone(),
             shell: shell.to_str().unwrap().to_owned(),
             cwd: home.clone(),
@@ -168,7 +228,8 @@ impl Host {
             cols: 80,
             rows: 24,
             restore_ring_bytes: len,
-        });
+            restore_command: restore_command.map(str::to_owned),
+        }
     }
 
     fn wait_success(&mut self) {
@@ -227,9 +288,15 @@ impl Drop for Host {
 }
 
 fn hello(token: &str, protocol: u32) -> ServerMsg {
+    hello_as(token, protocol, OWNER, false)
+}
+
+fn hello_as(token: &str, protocol: u32, owner: &str, reconnect: bool) -> ServerMsg {
     ServerMsg::Hello {
         token: token.to_owned(),
         protocol: protocol.into(),
+        owner: Some(Owner::new(owner).unwrap()),
+        reconnect: Some(reconnect),
     }
 }
 
@@ -340,6 +407,24 @@ impl Peer {
         );
     }
 
+    fn eof_after_cancelled_write(&mut self) {
+        // A hard close may interrupt a frame mid-write. Check transport EOF
+        // without requiring the discarded live stream to end on a frame boundary.
+        let end = deadline();
+        let mut buf = [0; 32 * 1024];
+        loop {
+            self.socket
+                .set_read_timeout(Some(remaining(end).unwrap()))
+                .unwrap();
+            match self.socket.read(&mut buf) {
+                Ok(0) => return,
+                Ok(_) => (),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                Err(err) => panic!("expected EOF from stalled peer: {err}"),
+            }
+        }
+    }
+
     fn quiet(&mut self) {
         let err = self
             .read(Instant::now() + Duration::from_millis(150))
@@ -361,10 +446,16 @@ impl Peer {
     }
 
     fn welcome_metadata(&mut self, end: Instant) -> Vec<HostSession> {
-        let HostMsg::Welcome { protocol, sessions } = self.next_control(end) else {
+        let HostMsg::Welcome {
+            protocol,
+            scrollback_bytes,
+            sessions,
+        } = self.next_control(end)
+        else {
             panic!("expected welcome before any replay");
         };
         assert_eq!(protocol.as_f64(), Some(f64::from(PTY_HOST_PROTOCOL)));
+        assert_eq!(scrollback_bytes, Some(SCROLLBACK));
         sessions
     }
 
@@ -549,8 +640,14 @@ const COMMAND_SHELL: &str = r#"
 printf '<fixture-ready>'
 while IFS= read -r command; do
     case "$command" in
-        before) printf '<old-output>\033]2;old-title\007' ;;
-        after) printf '<new-output>\033]2;new-title\007' ;;
+        before)
+            /bin/cat ./rename-block || exit 98
+            printf '<old-output>\033]2;old-title\007'
+            /bin/cat ./rename-block || exit 98
+            : > ./before-written ;;
+        after)
+            printf '<new-output>\033]2;new-title\007'
+            : > ./after-written ;;
         stale) printf '<stale-input>'; : > ./stale-seen ;;
         probe) printf '<probe-output>' ;;
         committed) : > ./rename-committed ;;
@@ -694,6 +791,122 @@ exit 17
 }
 
 #[test]
+fn stalled_live_peer_is_closed_and_same_shell_replays_its_trimmed_ring() {
+    let host = Host::start();
+    let (mut stalled, inventory) = host.attach();
+    assert!(inventory.is_empty());
+    let writer = host.shell(
+        "live-writer",
+        &format!(
+            r#"
+/bin/stty -echo || exit 99
+printf '<fixture-ready>'
+while [ ! -f ./burst-now ]; do /bin/sleep 0.01; done
+/bin/head -c {} /dev/zero || exit 98
+printf '<last-eight-mib>'
+/bin/head -c {} /dev/zero || exit 98
+: > ./burst-done
+IFS= read -r command && [ "$command" = tail ] || exit 97
+printf '<after-close:%s>' "$$"
+while IFS= read -r command; do :; done
+"#,
+            16 * MIB,
+            8 * MIB,
+        ),
+    );
+    let session = key("live-writer", "a0000001");
+    host.spawn(&mut stalled, &session, &writer, 0);
+    let pid = stalled.spawned(&session);
+    stalled.output(&session, b"<fixture-ready>", None);
+
+    // Stall only live delivery: the peer is already ready, and no replay is in flight.
+    // The shell writes far more than the queue takes, so it can only finish once the host
+    // has given up on this unread connection. No takeover can cause this EOF.
+    let burst = Instant::now();
+    host.touch("burst-now");
+    until(deadline() + STALL, "burst-done", || {
+        host.path("burst-done").exists()
+    });
+    assert!(burst.elapsed() >= STALL, "{:?}", burst.elapsed());
+    stalled.eof_after_cancelled_write();
+
+    let mut resumed = host.hello();
+    let end = deadline();
+    let metadata = resumed.welcome_metadata(end);
+    assert_eq!(metadata.len(), 1);
+    let meta = &metadata[0];
+    assert_eq!(meta.key, session);
+    assert_eq!(meta.pid, pid);
+    assert!(meta.exit.is_none());
+    assert!(meta.trimmed);
+    // Whole PTY reads can be evicted, so the ring need not land exactly at capacity.
+    assert!((SCROLLBACK - MIB..=SCROLLBACK).contains(&meta.ring_bytes));
+    let ring = resumed.replay(metadata, end).remove(&session).unwrap();
+    assert_eq!(ring.bytes.len(), ring.meta.ring_bytes);
+
+    let mut actual = ring.bytes;
+    let marker = b"<last-eight-mib>";
+    let marker_start = actual
+        .iter()
+        .position(|&b| b != 0)
+        .expect("replay lost burst marker");
+    assert!(
+        actual[marker_start..].starts_with(marker),
+        "invalid replay prefix or burst marker"
+    );
+    let zeros_start = marker_start + marker.len();
+    let burst_end = zeros_start + 8 * MIB;
+    assert!(actual.len() <= burst_end, "replay exceeded the burst");
+
+    // The marker is already in the ring, but the last PTY read may arrive live.
+    let tail = format!("<after-close:{pid}>");
+    let expected_len = burst_end + tail.len();
+    resumed.input(&session, b"tail\n");
+    while actual.len() < expected_len {
+        let frame = resumed.frame(end);
+        assert_eq!(frame.kind, FrameKind::Live);
+        let (actual_key, bytes) = decode_data(frame.kind, &frame.payload).unwrap();
+        assert_eq!(actual_key, session);
+        assert!(
+            bytes.len() <= expected_len - actual.len(),
+            "extra live output"
+        );
+        actual.extend_from_slice(bytes);
+    }
+    assert!(
+        actual[zeros_start..burst_end].iter().all(|&b| b == 0),
+        "replay and live output did not preserve the eight MiB after the marker"
+    );
+    assert_eq!(&actual[burst_end..], tail.as_bytes());
+}
+
+#[test]
+fn close_reaches_a_pty_with_blocked_input() {
+    let host = Host::start();
+    let (mut peer, _) = host.attach();
+    let non_reader = host.shell(
+        "non-reader",
+        "/bin/stty raw -echo || exit 99\nprintf '<fixture-ready>'\nexec /bin/sleep 20",
+    );
+    let session = key("non-reader", "a0000001");
+    host.spawn(&mut peer, &session, &non_reader, 0);
+    peer.spawned(&session);
+    peer.output(&session, b"<fixture-ready>", None);
+
+    // The fixture never reads stdin, so the first frame stays queued and the second does not
+    // fit beside it. Neither may delay the close.
+    let chunk = vec![b'x'; 4 * MIB];
+    peer.input(&session, &chunk);
+    peer.input(&session, &chunk);
+    peer.input(&session, b"x");
+    peer.close(&session);
+    assert_eq!(
+        peer.exit(&session, deadline()),
+        ExitStatus::from_signal("SIGHUP".into()).unwrap()
+    );
+}
+
+#[test]
 fn restore_staging_is_spent_per_pair_and_discarded_on_connection_changes() {
     let host = Host::start();
     let quiet = host.shell("quiet", QUIET_SHELL);
@@ -732,6 +945,9 @@ fn restore_staging_is_spent_per_pair_and_discarded_on_connection_changes() {
     first.data(FrameKind::Ring, &disconnected, b"old");
     // A reply later on the same stream fences the preceding unacknowledged chunks.
     first.refuse_rename(&disconnected, &saved, RenameFailure::SourceNotLive);
+    // Observe the host close in response to peer EOF before connecting again.
+    first.socket.shutdown(Shutdown::Write).unwrap();
+    first.eof();
     drop(first);
     let (mut second, inventory) = host.attach();
     assert_eq!(inventory.len(), 3);
@@ -809,11 +1025,57 @@ fn rename_validates_both_pairs_and_orders_output_and_events() {
     // Consume this session's exit so it cannot interleave with the rename checks.
     let _ = peer.exit(&closing, deadline());
 
+    let block = vec![b'x'; MIB];
+    fs::write(host.path("rename-block"), &block).unwrap();
     peer.input(&old, b"before\n");
-    peer.output(&old, b"<old-output>", Some("old-title"));
+    // The shell cannot finish the second block until the host has read and
+    // queued the preceding old marker and title. The first block fills the
+    // socket while this peer leaves the entire burst unread.
+    host.wait_file("before-written");
+    let unread = rustix::io::ioctl_fionread(&peer.socket).unwrap();
+    assert!(
+        unread < block.len() as u64,
+        "old marker already reached the socket"
+    );
     peer.rename(&old, &new);
     peer.input(&new, b"after\n");
-    peer.renamed(&old, &new);
+    host.wait_file("after-written");
+
+    let end = deadline();
+    let mut before_ack = Vec::new();
+    let mut old_title_seen = false;
+    loop {
+        let frame = peer.frame(end);
+        match frame.kind {
+            FrameKind::Live => {
+                let (actual, raw) = decode_data(frame.kind, &frame.payload).unwrap();
+                assert_eq!(actual, old, "new-key output before renamed");
+                before_ack.extend_from_slice(raw);
+            }
+            FrameKind::Control => match decode_host(&frame.payload).unwrap() {
+                HostMsg::Title { key, title } => {
+                    assert_eq!(key, old);
+                    assert_eq!(title, "old-title");
+                    assert!(!old_title_seen, "duplicate old title");
+                    old_title_seen = true;
+                }
+                HostMsg::Renamed { key, new_id } => {
+                    assert_eq!(key, old);
+                    assert_eq!(new_id, new.id);
+                    break;
+                }
+                msg => panic!("unexpected control before renamed: {msg:?}"),
+            },
+            FrameKind::Ring => panic!("unexpected replay after ready"),
+        }
+    }
+    assert!(old_title_seen, "old title did not precede renamed");
+    let padding = before_ack
+        .strip_prefix(block.as_slice())
+        .and_then(|bytes| bytes.strip_prefix(b"<old-output>\x1b]2;old-title\x07"))
+        .expect("old output did not precede renamed");
+    // The last padding bytes may still have been in the PTY at the barrier.
+    assert!(padding.len() <= block.len() && padding.iter().all(|&b| b == b'x'));
     peer.output(&new, b"<new-output>", Some("new-title"));
 
     host.spawn(&mut peer, &recycled, &commands, 0);
@@ -898,7 +1160,9 @@ exit 23
     let quiet = host.shell("quiet", QUIET_SHELL);
     let exited = key("exited", "a0000001");
     let live = key("live", "a0000002");
-    host.spawn(&mut first, &live, &quiet, 0);
+    let live_seed = b"<nonempty-ring-for-mismatch>";
+    first.data(FrameKind::Ring, &live, live_seed);
+    host.spawn(&mut first, &live, &quiet, live_seed.len());
     let live_pid = first.spawned(&live);
     host.spawn(&mut first, &exited, &offline, 0);
     let pid = first.spawned(&exited);
@@ -935,10 +1199,18 @@ exit 23
     let (peer, inventory) = host.attach();
     assert_eq!(inventory.len(), 1);
     assert_eq!(inventory[&live].meta.pid, live_pid);
+    assert_eq!(inventory[&live].meta.ring_bytes, live_seed.len());
+    assert_eq!(inventory[&live].bytes, live_seed);
     drop(peer);
 
     let mut incompatible = host.connect();
-    incompatible.control(&hello(&host.token, PTY_HOST_PROTOCOL + 1));
+    // A server of another protocol may not know the newer fields of a hello.
+    incompatible.control(&ServerMsg::Hello {
+        token: host.token.clone(),
+        protocol: (PTY_HOST_PROTOCOL + 1).into(),
+        owner: None,
+        reconnect: None,
+    });
     assert!(incompatible.welcome_metadata(deadline()).is_empty());
     let ignored = key("ignored", "a0000003");
     let unexpected = host.shell("unexpected", ": > ./mismatch-spawned");
@@ -949,4 +1221,184 @@ exit 23
     incompatible.eof();
     host.wait_success();
     assert!(!host.path("mismatch-spawned").exists());
+}
+
+#[test]
+fn a_displaced_server_that_reconnects_is_refused_and_the_current_one_keeps_working() {
+    let host = Host::start();
+    let quiet = host.shell("quiet", QUIET_SHELL);
+    // A host that was just started accepts anyone, a reconnecting server included.
+    let (mut old, _) = host.attach_as(OWNER, true);
+    let (mut current, _) = host.attach_as(OTHER_OWNER, false);
+    assert_eq!(old.next_control(deadline()), HostMsg::Superseded);
+    old.eof();
+    host.refused(PTY_HOST_PROTOCOL, OWNER);
+    host.refused(PTY_HOST_PROTOCOL + 1, OWNER);
+    let session = key("kept", "b0000001");
+    host.spawn(&mut current, &session, &quiet, 0);
+    current.spawned(&session);
+    // The owner outlives its connection.
+    current.socket.shutdown(Shutdown::Write).unwrap();
+    current.eof();
+    host.refused(PTY_HOST_PROTOCOL, OWNER);
+    let (mut back, inventory) = host.attach_as(OTHER_OWNER, true);
+    assert_eq!(inventory.len(), 1);
+    // A server of another protocol that takes the connection is the owner too, so the one it
+    // displaced cannot come back.
+    let mut foreign = host.connect();
+    foreign.control(&hello_as(
+        &host.token,
+        PTY_HOST_PROTOCOL + 1,
+        "00000000000000ff",
+        false,
+    ));
+    assert!(foreign.welcome_metadata(deadline()).is_empty());
+    assert_eq!(back.next_control(deadline()), HostMsg::Superseded);
+    back.eof();
+    host.refused(PTY_HOST_PROTOCOL, OTHER_OWNER);
+    // A newly started server takes the host over, whoever owned it.
+    let (_newer, inventory) = host.attach_as(OWNER, false);
+    assert_eq!(inventory.len(), 1);
+    foreign.eof_after_cancelled_write();
+}
+
+#[test]
+fn a_server_displaced_by_one_that_names_no_owner_cannot_come_back() {
+    let mut host = Host::start();
+    let connect_unnamed = |host: &Host| {
+        let mut peer = host.connect();
+        peer.control(&ServerMsg::Hello {
+            token: host.token.clone(),
+            protocol: (PTY_HOST_PROTOCOL + 1).into(),
+            owner: None,
+            reconnect: None,
+        });
+        assert!(peer.welcome_metadata(deadline()).is_empty());
+        peer
+    };
+    let (mut old, _) = host.attach_as(OWNER, false);
+    let _unnamed = connect_unnamed(&host);
+    assert_eq!(old.next_control(deadline()), HostMsg::Superseded);
+    old.eof();
+    host.refused(PTY_HOST_PROTOCOL, OWNER);
+    // A newly started server takes the host over, whoever holds it.
+    let (mut newer, _) = host.attach_as(OWNER, false);
+    let mut unnamed = connect_unnamed(&host);
+    assert_eq!(newer.next_control(deadline()), HostMsg::Superseded);
+    newer.eof();
+    host.refused(PTY_HOST_PROTOCOL, OWNER);
+    unnamed.control(&ServerMsg::Shutdown);
+    unnamed.eof();
+    host.wait_success();
+}
+
+#[test]
+fn a_restore_command_is_typed_once_although_the_server_left_before_it_was_due() {
+    let host = Host::start();
+    let reader = host.shell(
+        "reader",
+        "/bin/stty -echo || exit 99\nwhile IFS= read -r line; do printf '<got:%s>' \"$line\"; done",
+    );
+    let session = key("restored", "b0000002");
+    let (mut first, _) = host.attach();
+    first.control(&host.spawn_msg(&session, &reader, 0, Some("tmux attach")));
+    first.spawned(&session);
+    first.socket.shutdown(Shutdown::Write).unwrap();
+    first.eof();
+    let marker = b"<got:tmux attach>";
+    let (mut second, inventory) = host.attach();
+    let replayed = &inventory[&session].bytes;
+    if !replayed.windows(marker.len()).any(|w| w == marker) {
+        second.output(&session, marker, None);
+    }
+    second.input(&session, b"after\n");
+    second.output(&session, b"<got:after>", None);
+    let (_third, inventory) = host.attach();
+    assert_eq!(inventory[&session].bytes, b"<got:tmux attach><got:after>");
+}
+
+#[test]
+fn a_restore_command_with_a_control_character_fails_the_spawn() {
+    let host = Host::start();
+    let quiet = host.shell("quiet", QUIET_SHELL);
+    let (mut peer, _) = host.attach();
+    let session = key("refused", "b0000003");
+    peer.data(FrameKind::Ring, &session, b"seed");
+    // The encoder refuses it too, so only a faulty peer can send it.
+    let spawn = serde_json::to_vec(&host.spawn_msg(&session, &quiet, 4, Some("ls\rrm"))).unwrap();
+    let wire = encode_frame(FrameKind::Control, &spawn).unwrap();
+    peer.write(&wire, deadline()).unwrap();
+    assert!(peer.spawn_failed(&session).contains("control character"));
+    // Nothing was started, the refused spawn spent its chunks, and the peer is still served.
+    host.spawn(&mut peer, &session, &quiet, 0);
+    peer.spawned(&session);
+}
+
+#[test]
+fn input_to_a_stopped_program_delays_no_other_terminal() {
+    let host = Host::start();
+    let (mut peer, _) = host.attach();
+    let stopped = host.shell(
+        "stopped",
+        "/bin/stty raw -echo || exit 99\nprintf '<stopped-ready>'\nexec /bin/sleep 60",
+    );
+    let reader = host.shell(
+        "reader",
+        "/bin/stty -echo || exit 99\nprintf '<reader-ready>'\nwhile IFS= read -r line; do printf '<got:%s>' \"$line\"; done",
+    );
+    let stuck = key("stuck", "b0000004");
+    let other = key("other", "b0000005");
+    let renamed = key("renamed", "b0000005");
+    host.spawn(&mut peer, &stuck, &stopped, 0);
+    peer.spawned(&stuck);
+    peer.output(&stuck, b"<stopped-ready>", None);
+    host.spawn(&mut peer, &other, &reader, 0);
+    peer.spawned(&other);
+    peer.output(&other, b"<reader-ready>", None);
+    let paste = vec![b'x'; 5 * MIB];
+    for _ in 0..3 {
+        peer.input(&stuck, &paste);
+    }
+    for _ in 0..10_000 {
+        peer.input(&stuck, b"y");
+    }
+    let sent = Instant::now();
+    peer.input(&other, b"typed\n");
+    peer.output(&other, b"<got:typed>", None);
+    peer.rename(&other, &renamed);
+    peer.renamed(&other, &renamed);
+    peer.close(&stuck);
+    assert_eq!(
+        peer.exit(&stuck, deadline()),
+        ExitStatus::from_signal("SIGHUP".into()).unwrap()
+    );
+    assert!(
+        sent.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        sent.elapsed()
+    );
+    let log = host.log();
+    let reports = log.matches("input dropped: session stuck is not reading");
+    assert_eq!(reports.count(), 1, "{log}");
+}
+
+#[test]
+fn shutdown_is_served_while_a_session_is_not_reading() {
+    let mut host = Host::start();
+    let (mut peer, _) = host.attach();
+    let stopped = host.shell(
+        "stopped",
+        "/bin/stty raw -echo || exit 99\nprintf '<stopped-ready>'\nexec /bin/sleep 60",
+    );
+    let stuck = key("stuck", "b0000006");
+    host.spawn(&mut peer, &stuck, &stopped, 0);
+    let pid = peer.spawned(&stuck);
+    peer.output(&stuck, b"<stopped-ready>", None);
+    let paste = vec![b'x'; 5 * MIB];
+    for _ in 0..3 {
+        peer.input(&stuck, &paste);
+    }
+    peer.control(&ServerMsg::Shutdown);
+    host.wait_success();
+    assert!(!PathBuf::from(format!("/proc/{pid}")).try_exists().unwrap());
 }

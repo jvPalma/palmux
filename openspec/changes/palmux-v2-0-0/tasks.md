@@ -10,16 +10,17 @@ Conventions for every task:
   S="$XDG_RUNTIME_DIR/palmux-v2"
   export PALMUX_HOST=127.0.0.1 PALMUX_PORT=44099
   export PALMUX_CONFIG_DIR="$S/cfg" PALMUX_CLIENT_DIR="$S/dist"
-  export CLAUDE_CONFIG_DIR="$S/claude" TMUX_TMPDIR="$S/tmux"
+  export CLAUDE_CONFIG_DIR="$S/claude" TMUX_TMPDIR="$S/tmux" HOME="$S/home"
   ```
   and every scratch command below is prefixed with `. "$XDG_RUNTIME_DIR/palmux-v2/env.sh" &&` (written `. $S/env.sh &&` below).
+  - `HOME` is scratch too, because a palmux server writes `~/.claude/themes/palmux.json` and may source `~/.tmux.conf`. Commands that need the real home (cargo, yarn) run without the env file;
   - build: `yarn workspace @palmux/client vite build --outDir "$S/dist" --emptyOutDir`;
-  - run: `. $S/env.sh && node --import tsx packages/server/src/index.ts > "$S/server.log" 2>&1 & echo $! > "$S/server.pid"` from the repo root. One process, no watcher, so `kill -9 "$(cat $S/server.pid)"` kills the server and nothing restarts it. It binds to loopback only and keeps authentication on;
+  - run, in this order from the repo root: `. "$XDG_RUNTIME_DIR/palmux-v2/env.sh"` in the foreground, then `node --import tsx packages/server/src/index.ts > "$S/server.log" 2>&1 &`, then `echo $! > "$S/server.pid"` (one `a && b &` list would background the shell and record its pid). Before any signal, check that `/proc/<pid>/cmdline` names `index.ts` and `/proc/<pid>/environ` holds the scratch `PALMUX_CONFIG_DIR`. One process, no watcher, so `kill -9 "$(cat $S/server.pid)"` kills the server and nothing restarts it. It binds to loopback only and keeps authentication on;
   - before the first use: `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:44099/pane-file?tab=0` prints `401`, and `ss -ltn 'sport = :44099'` (`/usr/bin/ss`) shows `127.0.0.1:44099` only. The browser then signs in at `http://127.0.0.1:44099/auth` with the token from `$S/cfg/secret`;
   - the variables reach the scratch shells, so `palmux` commands run in them go to 44099; a `palmux` command run from outside a scratch shell is prefixed with the env file too, so it never reaches production on 44040;
   - test tmux: `tmux -L v2test` (its socket is under `$S/tmux`), and only that server;
   - never run this checkout's `scripts/stop.sh`, `start.sh` or `restart.sh`: this checkout is the systemd unit's, so they act on production;
-  - when the change is done, `rm -rf "$S"`.
+  - when the change is done, stop the scratch server (`$S/server.pid`), the scratch host (`palmux_stop_pty_host`) and `tmux -L v2test kill-server` with `. $S/env.sh`, check that nothing listens on 44099, and only then `rm -rf "$S"`.
 - Live-check prerequisites:
   - a logged-in `claude` CLI, run with `CLAUDE_CONFIG_DIR=$S/claude` (task 1.2 copies `~/.claude/settings.json` and `~/.claude/.credentials.json` into it);
   - `palmux` on PATH (`~/.local/bin/palmux`, present);
@@ -51,7 +52,7 @@ Conventions for every task:
 - [x] 2.2 Refactor `packages/server/src/pty.ts` to the D1 constructor:
   - `PtySessionInit` (with `trimmed`) and `spawnSession(opts: PtyOptions & {env})`;
   - move `restorableRing` from `session-restore.ts` (lines 203–216, with `ALT_SCREEN_RE`) to `pty.ts` as the exported `prepareRestoreRing`; update its caller in `server.ts` (around line 575) and its tests in `session-restore.test.ts` (lines 161–172);
-  - `restoreCommand` typed through the transport 400 ms after creation;
+  - `restoreCommand` typed through the transport 400 ms after creation (in-process only since 2.3: the host types its own);
   - delete `AdoptOptions`;
   - add the DA1 reply (D6) behind `answerDa1` (default false; task 3.4 turns it on together with the browser's swallow, so no build of this change ever answers twice), with a 3-byte tail across chunks.
 
@@ -94,8 +95,13 @@ Conventions for every task:
     - a cwd that is not a directory spawns in the env's `HOME` and `spawned` carries `cwdFallback: true`;
     - the ring keeps at most `--scrollback-bytes`, and `trimmed` becomes true once it drops bytes;
     - a restore ring is the start of the ring;
-    - a connection whose reader stops is closed past 16 MiB queued, while the PTY keeps being read, and a new connection lists the session with its full ring;
+    - a reader that is only slow: 64 MiB printed by one session arrives whole and in order, the queue never passes 4 MiB plus one read, a second session's output keeps arriving, and the connection stays open (paused time where it can);
+    - a reader that stops: the connection is closed after 5 s with the queue over 4 MiB, the PTY is read again, and a new connection lists the session with its full ring;
   - `main` (integration over a socket in a `tempfile`-style tmp dir):
+    - `hello` carries `owner` and `reconnect`, `welcome` carries `scrollbackBytes` and `spawn` an optional `restoreCommand` (update the TypeScript codec and the fixtures of 2.1 too). The command is typed once, 400 ms after the start (`start_paused`), also when the server disconnects before that, and never after a `close`. A `reconnect: true` hello from a displaced owner is answered `superseded` and closed while the current connection keeps working; from the current owner, or to a host with no owner, it is accepted. Scenario "Displaced server comes back";
+    - with the last shell exited and unacknowledged, the host is still there after 60 s (`start_paused`) and exits 60 s after `forget`. Scenario "Last shell ends while the server is down";
+    - an injected `accept` failure ends no session, and a later connection is served;
+    - a 512 KiB restore seed followed by one live byte keeps all but the oldest 64 KiB;
     - a wrong token is closed;
     - a second `hello` makes the host send `superseded` to the first connection and close it;
     - a `welcome` with two sessions sends each session's metadata, then its ring chunks and `ringEnd`, then `ready`, and bytes a session produces while the welcome is being written arrive once, after its own `ringEnd` (a session writing in a tight loop during the welcome; the concatenated ring and live bytes equal what the shell wrote);
@@ -107,6 +113,7 @@ Conventions for every task:
     - a session being closed is listed with `closing: true`;
     - `rename` checks the live source pair and reserves the destination atomically. Assert `renamed` after old-id output and before new-id output and events. A dead, closing or mismatched source returns `renameFailed` with `source not live`; a destination already held, including by another generation, returns `id in use`. Neither refusal re-keys a session. Disconnect before the re-key and after the re-key but before acknowledgement delivery; the next inventory lists exactly one mapping for the shell. Obsolete live frames for a retired pair never reach its replacement;
     - another protocol gets a `welcome` with no sessions and no ring chunks and no `ready`, and only `shutdown` afterwards;
+    - input past a session's 8 MiB budget is dropped whole and the connection reader does not wait: with one session's program not reading, another session's input, a `rename` and a `close` sent right after are all handled within 1 s, and 10,000 one-byte frames to the stuck session are bounded by the charge (D1 "Input never waits"). `Active.input` and `Active.deferred` in `main.rs` go. Scenario "Pasting into a stopped program";
 
   Verify, all exit 0:
   - `cd native && cargo fmt --check`;
@@ -130,6 +137,8 @@ Conventions for every task:
 
   Create `pty-host-local.ts` (`localPtyHost()`, the same interface in-process over `spawnSession`, with today's JS close escalation).
 
+  **Test isolation, before any test of this group runs.** `packages/server/vitest.config.ts` sets `test.env` for every worker: `HOME` and `PALMUX_CONFIG_DIR` in a fresh `mkdtemp` directory (removed by the global teardown) and `PALMUX_PTY_HOST=off` unless a case sets it. Without it `new-route.test.ts` and `restore-lifecycle.test.ts` build registries over the owner's real `sessions/` and hint files, whose boot sweep deletes what the empty test registry does not list. The global setup itself keeps the real `HOME`, because cargo and rustup need it. Verify: a checksum of every file under `~/.config/palmux/sessions` that production did not rewrite, and the list of names, are the same before and after `yarn workspace @palmux/server test`.
+
   Create `packages/server/vitest.config.ts` (none exists; vitest is `^2.1.8`) with `test.globalSetup: ['./vitest.global-setup.ts']`, and add that file. When `cargo` is on PATH and `rustup target list --installed | grep -qx x86_64-unknown-linux-musl` succeeds, it runs `yarn build:native` once and exports `PALMUX_PTY_HOST_BIN`, and builds a second binary with `cd native && cargo build --release --locked --target x86_64-unknown-linux-musl --features test-hooks --target-dir target/test-hooks` for the one incompatible-host case, exported as `PALMUX_PTY_HOST_TEST_BIN`; otherwise it prints `pty-host binary tests skipped: <reason>` and exports nothing. The binary cases use `it.skipIf(!process.env.PALMUX_PTY_HOST_BIN)`, a `mkdtemp` config dir each, and a random port in 45000–45999 (never 44040 or 44099).
 
   Test `src/pty-host-client.test.ts`, the same cases against `localPtyHost()` and the real binary:
@@ -140,6 +149,12 @@ Conventions for every task:
   - for the binary only: close the client, reconnect, and the session is listed with its ring, `trimmed`, modes, title, pid and `gen`; a spawn with a prepared restore ring is listed with that ring first;
   - for the binary only: a host from `PALMUX_PTY_HOST_TEST_BIN` started with `--protocol-override 2` (compiled only under the `test-hooks` feature) resolves `{incompatible: true}` and exits after `shutdown`;
   - "First start": `spawnHost` is called once when no socket exists;
+  - the binary under another file name and a config directory reached through a symlink: `palmux_is_pty_host` (sourced from `scripts/palmux-env.sh`) recognises the running host;
+  - a host stopped with SIGSTOP past the retry window is not replaced (`spawnHost` not called, no local fallback) and the same sessions come back after SIGCONT. Scenario "Host suspended";
+  - a synthetic host puts `ready`, output, a title and an `exit` in one read: a listener attached afterwards receives them all, once, in order;
+  - a 7 MiB `write` arrives whole and in order at a program that reads; a 9 MiB `write` delivers nothing, logs and does not throw; with a program that does not read, a write that does not fit and the short one after it never produce a partial line;
+  - an 80 MiB saved ring with 512 KiB of scrollback restores its newest bytes and keeps the connection;
+  - `pty.test.ts`: a mode reset and a title each split across two chunks update the mirror; a full ring seeded into a mirror survives a small live write except for its oldest 64 KiB; a mode reset split between the seeded ring and the first live chunk updates the mirror;
   - a live socket with `binary` returning null still connects (scenario "A self-update ships no binary");
   - a second client supersedes the first, whose `onSuperseded` fires once;
   - a synthetic host sends old-id output, `renamed`, new-id output and a new-id title or exit in one read, splitting a UTF-8 character across the two data frames: the existing decoder emits the character once and the event reaches the same transport. A later old-generation frame cannot reach a replacement;
@@ -149,11 +164,12 @@ Conventions for every task:
   - `createSessionRegistry(cfg, …, host = localPtyHost())` replaces the `adopted` parameter; the registry has the states `connecting`, `reconnecting` and `ready`. Gate data attaches, terminal input and control-socket inventories and mutations per D1 "Server boot order", including the retryable 1013 close for control sockets. Do not send an initial `sessions` frame or broadcast a partial pass;
   - `index.ts` boot order (D1 "Server boot order"): build the app and registry in `connecting`, `app.listen` (EADDRINUSE exits before any host contact), then `connectPtyHost` and Reconcile. Remove `index.ts`'s handoff import and its calls to `readHandoff`, `adoptSessions` and `restartViaHandoff`, and its signal handler for the handoff (`handoff.ts` itself goes in 2.6). `incompatible` starts a new host and restores from snapshots. `onSuperseded` logs and exits 1 without writing;
   - Reconcile (D1), before dormant records are filtered (around line 424), the boot snapshot sweep and any id allocation: `exit` → exit + `forget`; `closing` → skipped; same `{id, gen}` → reattach (`answerDa1` as 3.4 leaves it). For unmatched live shells, keep an unclaimed current id; otherwise reserve the lowest id not in the saved tabs, host inventory or pending destinations and request `rename`. Stage the new mapping only on its matching acknowledgement; persist and publish recovered records only after the pass commits. A refusal, unexpected reply, disconnect or 5 s acknowledgement timeout discards pending mappings and retries reconciliation against the same host's next valid inventory. Reattached ttys are captured before the hint sweep;
-  - `spawnInto`: restore ring chunks + `spawn`, the mirror at once; the snapshot is forgotten only on `spawned`; `spawnFailed` keeps the record dormant with its snapshot, and the pane shows "Could not start the shell: <error>" with Reconnect; `hints.clear` and the tty capture run in `onPid` for a fresh spawn only;
-  - `killTab` sends `close {id, gen}`; the JS escalation stays only in `localPtyHost()`;
+  - `spawnInto`: restore ring chunks + `spawn`, the mirror at once; the snapshot is kept until a newer capture, an exit or a close (forgotten on `spawned` only for an explicit command) and carries `gen` (D1 "Spawn"); `spawnFailed` keeps the record dormant with its snapshot, sends the new `spawnFailed {error}` message (`shared/protocol.ts` and its parser, `TerminalPane.tsx`: stops the automatic reconnect, as `exit` does), and the pane shows "Could not start the shell: <error>" with Reconnect; `hints.clear` and the tty capture run in `onPid` for a fresh spawn only;
+  - `killTab` sends `close {id, gen}`; the JS escalation stays only in `localPtyHost()`. The persisted `closing` records, `onSessionExit`, `flush()` before `forget`, `discard()` on takeover, the capture rules, the single shutdown finalizer and the clean shutdown that leaves shells running follow D1 ("Spawn", "Closing a tab"); `tabs-store.ts` `fileStore` gains `flush(): boolean` and `discard()`, and the memory stores get the same two methods;
+  - `self-update-runtime.ts` `stage()` per D1 "Staging stays on the destination's filesystem";
   - `hostTransport` exits handled by the existing `onExit` path, followed by `forget`;
   - the D1 "Connection lost" sequence, with the snapshot timer, the hint sweep and idle eviction skipping host terminals while the registry is not `ready`;
-  - `self-update.ts`: every staged outcome, from the boot check and from scheduled checks, calls one `onStaged` callback (broadcast `updating`, then exit; with neither `INVOCATION_ID` nor `PALMUX_SUPERVISED`, start the detached successor with `PALMUX_SUCCESSOR=1` first, D1); `scripts/run.sh` exports `PALMUX_SUPERVISED=1`; `index.ts` retries the bind every 200 ms for 5 s only when `PALMUX_SUCCESSOR=1`;
+  - `self-update.ts`: every staged outcome, from the boot check and from scheduled checks, calls one `onStaged` callback (broadcast `updating`, then the SIGTERM shutdown path; with neither `INVOCATION_ID` nor `PALMUX_SUPERVISED`, start the detached successor with `PALMUX_SUCCESSOR=1` as the last step, D1); `scripts/run.sh` exports `PALMUX_SUPERVISED=1` and restores `bin.prev/` when `bin/` is missing (D1; checked with a copy of the script in a temp directory); `index.ts` retries the bind every 200 ms for 5 s only when `PALMUX_SUCCESSOR=1`;
   - `config.ts`: `run/` joins the starter `.gitignore` list and `ensureGitignoreLine('run/')` runs at boot;
   - `cli-api.ts` `status` adds `ptyHost: {mode: 'process', pid} | {mode: 'in-process'}`, and `palmux-cli.ts` prints it.
 
@@ -165,16 +181,34 @@ Conventions for every task:
   - a `closing` session is not recovered;
   - an `exit` listed in `welcome` closes that tab and sends `forget`; a crash before `forget` (the fake lists it again) closes nothing twice;
   - a reattached session keeps its tty hint, and a fresh spawn clears it;
-  - a spawn answered `spawnFailed` keeps the tab and its snapshot; Reconnect spawns again and the snapshot is forgotten on `spawned`;
+  - a spawn answered `spawnFailed` keeps the tab and its snapshot; Reconnect spawns again; a host loss before the first capture restores the same cwd and command;
+  - a `TerminalPane` test: `spawnFailed` shows its text with Reconnect and opens no new socket by itself; a successful retry clears it;
+  - closing a dormant record sends nothing and frees its id at once; an exit reported after its mirror was disposed still flushes, forgets and releases; a `close` lost with the connection is sent again and the tab does not come back;
+  - a server that dies with a tab closing: the next boot sends `close` again and the tab does not come back;
+  - a capture whose process is gone leaves the saved snapshot unchanged;
+  - the 1.4 migration interrupted after the snapshot write and after the tab write both end with the snapshot used once;
+  - a terminal opened 2 s before a clean shutdown in fallback mode comes back;
+  - `restoreSessions` turned off, the old shell exits, the id is reused, and `restoreSessions` turned on: the untagged 1.4 snapshot is never used for the new terminal;
+  - client: the tmux target survives a failed first spawn, and is absent from the URL of a reconnect after the first output;
+  - a close sent before `spawnFailed` releases the id at once; an exit whose store write fails keeps the id reserved, and sends `forget` once a retry succeeds without a reconnect;
+  - a snapshot with another `gen` is ignored and deleted; one without `gen` is used once;
+  - while the registry is gated, a `kill`, `createTab` and `moveToWindow` on a data socket change nothing, and a title timer and a window-grace timer publish nothing;
+  - a `resize` sent before the reconcile finishes is the grid the shell gets;
   - `incompatible` leads to `shutdown`, a new host, and the terminal restored from its snapshot;
   - a backpressure close reconnects to the same host, rebuilds the mirror and spawns nothing;
   - during `reconnecting`, advancing time past the snapshot interval writes no snapshot and sweeps no hint (the files on disk are unchanged), input is dropped, and an attach waits for the reconcile;
   - a dead host leads to a new host and cold restores, with every record kept;
-  - a failed start after a host loss switches to `localPtyHost()`.
+  - a failed start after a host loss switches to `localPtyHost()`;
+  - close a terminal whose fake shell has not exited, attach a new terminal on the same id: no `spawn` is sent until the old pair's `exit`; the late exit leaves the new record, its snapshot and its hint alone; with no exit in 5 s the attach fails with "the previous shell is still closing". A server-side allocation meanwhile skips the id. Scenario "Reopen at once";
+  - with real file stores, an `exit` followed by `forget` has already removed the tab from `tabs.json` when `forget` is sent; a store whose write fails sends no `forget`. Scenario "Crash after an exit was processed";
+  - with real file stores and a pending tab rename and group rename, `onSuperseded` leaves both files byte for byte as they were. Scenario "A superseded server had unsaved changes";
+  - a snapshot tick between `spawn` and `spawnFailed` leaves the saved snapshot unchanged;
+  - the clean shutdown sends no `close` to the fake host; with an HTTP request held past the 3 s deadline, an unsupervised staged update still starts exactly one successor;
+  - `PALMUX_PTY_HOST=off` with a live host holding shells uses that host and logs it; a missing shell in fallback mode is `spawnFailed` and keeps the tab and snapshot.
 
-  `index` test (`src/boot.test.ts`, new): with the port already bound by another listener, the boot exits with EADDRINUSE and the fake host received no `hello`; with `PALMUX_SUCCESSOR=1` and the listener closed 1 s later, the boot binds and then contacts the host. `self-update.test.ts`: a scheduled check that stages after an up-to-date boot calls `onStaged` once. `config.test.ts`: `run/` in a new and an existing `.gitignore`. `cli-api.test.ts`: both `status` forms. Scenarios: "Restart reattaches", "A terminal the server had not saved yet", "Connection lost while both run", "Fallback to cold respawn", "Version mismatch after an upgrade", "Clients told it's an update", "Binary missing", "Binary present", "A self-update ships no binary".
-- [ ] 2.6 Delete `handoff.ts`, `handoff.test.ts`, `adoptTransport` (`pty-transport.ts`), `fd` (in `exportState()`, `PtyTransport` and `hostTransport`) and `src/__fixtures__/adopt-child.ts`. Rewrite the comments that mention the handoff: `server.ts` (around lines 356, 385, 533, 612, 629 and 635) and `session-restore.ts` (lines 3–5), so they describe the PTY host. Verify `rg -n "adoptTransport|handoff" packages/server/src` prints nothing and `yarn test` passes.
-- [ ] 2.7 Host stop in the scripts (D1 run files):
+  `index` test (`src/boot.test.ts`, new): with the port already bound by another listener, the boot exits with EADDRINUSE and the fake host received no `hello`; with `PALMUX_SUCCESSOR=1` and the listener closed 1 s later, the boot binds and then contacts the host. `self-update.test.ts`: a scheduled check that stages after an up-to-date boot calls `onStaged` once. `self-update-runtime.test.ts`: the work directory is a sibling of the bundle directory, and a rename that fails after the live bundle moved puts the old bundle back. `config.test.ts`: `run/` in a new and an existing `.gitignore`. `cli-api.test.ts`: both `status` forms. Scenarios: "Restart reattaches", "A terminal the server had not saved yet", "Connection lost while both run", "Fallback to cold respawn", "Version mismatch after an upgrade", "Clients told it's an update", "Binary missing", "Binary present", "A self-update ships no binary".
+- [ ] 2.6 Delete `handoff.ts`, `handoff.test.ts`, `adoptTransport` (`pty-transport.ts`), `fd` (in `exportState()`, `PtyTransport`, `hostTransport` and the mock in `pty.test.ts`) and `src/__fixtures__/adopt-child.ts`. Rewrite the comments that mention the handoff: `server.ts` (around lines 356, 385, 533, 612, 629 and 635) and `session-restore.ts` (lines 3–5), so they describe the PTY host. Verify `rg -n "adoptTransport|handoff" packages/server/src` prints nothing and `yarn test` passes.
+- [x] 2.7 Host stop in the scripts (D1 run files):
   - In `scripts/palmux-env.sh`, add:
     - `palmux_cfg_dir` (`${PALMUX_CONFIG_DIR:-$HOME/.config/palmux}`, made absolute with `realpath -m`);
     - `palmux_is_pty_host <pid> <cfgdir>`: true when `/proc/<pid>/cmdline` (NUL-separated) has `palmux-pty-host` as its program name and `--config-dir <cfgdir>` among its arguments;
@@ -190,18 +224,23 @@ Conventions for every task:
   - it kills its fakes and removes both directories on exit (a `trap`).
 
   Run it with `bash scripts/test-stop-host.sh`, exit 0. Scenario "Full stop".
+
+  - Receipt (2026-12-15): stop selects by checkout, config and process identity; final host-file cleanup uses the native run-directory lock. `bash -n`, `shellcheck -x` and `bash scripts/test-stop-host.sh` pass. Owned fixtures verified server-only stop, full stop leaving a second instance running, TERM/KILL identity rechecks, record replacement under lock, and supervised stop without a user manager or `findmnt`. No real unit or lifecycle script ran.
 - [ ] 2.8 Bundle: `scripts/bundle.mjs` gains two options, `--out <dir>` (default `bin/`) and `--client-out <dir>` (default `packages/client/dist`; the client step runs `yarn workspace @palmux/client vite build --outDir <dir> --emptyOutDir` and copies from there). It runs `yarn build:native` and copies the binary to `<out>/palmux-pty-host`; when `cargo` or the musl target is missing it prints `[bundle] WARNING: palmux-pty-host not built (<reason>); this bundle runs PTYs in-process` and continues, so the unchanged release workflow keeps working. The server bundle gets `define: {__PALMUX_VERSION__: JSON.stringify(<root package.json version>)}`, and `version.ts` uses it when defined (D1 "Restart path").
 
-  Verify `node scripts/bundle.mjs --out $S/bundle --client-out $S/bundle-client` produces an executable `$S/bundle/palmux-pty-host` and leaves `packages/client/dist` and `bin/` untouched (compare `stat -c %Y` before and after); and that `cp -r $S/bundle $S/unpacked && cd $S && unpacked/palmux --version` (no `package.json` above it) prints the root `package.json` version, not `0.0.0`. The release workflow under `.github/` is NOT changed (CI is the owner's decision).
+  A custom `--out` or `--client-out` must not exist, be empty, or hold the marker file `.palmux-bundle` that the script writes; both are checked before either is emptied.
+
+  Verify a nonempty directory without the marker is refused with its files intact, and `node scripts/bundle.mjs --out $S/bundle --client-out $S/bundle-client` produces an executable `$S/bundle/palmux-pty-host` and leaves `packages/client/dist` and `bin/` untouched (compare `stat -c %Y` before and after); and that `cp -r $S/bundle $S/unpacked && cd $S && unpacked/palmux --version` (no `package.json` above it) prints the root `package.json` version, not `0.0.0`. The release workflow under `.github/` is NOT changed (CI is the owner's decision).
 - [ ] 2.9 Live check on the scratch server (`yarn build:native` first; the server started with the Conventions run line, its pid in `$S/server.pid`). In each step, "note the shell" means running `echo "$$ $(cut -d' ' -f22 /proc/$$/stat)"` in the terminal and recording the two numbers (pid and start time); "the same shell" means the same two numbers afterwards.
   1. Open a terminal, note the shell, run `sleep 1000 & echo $!`. `kill -9 "$(cat $S/server.pid)"` and start the server again with the run line. The terminal shows its earlier output, it is the same shell, and `ps -p <sleep pid>` still lists the sleep. The scratch server runs with no `INVOCATION_ID` and no supervisor, which is the container case (spec scenario "In a container").
   2. `ps -o rss= -p <host pid>` (from `$S/cfg/run/pty-host-44099.pid`) and the D1 throughput check (MB/s through the host against `PALMUX_PTY_HOST=off`) are recorded in `verification.md`.
-  3. Note the shell, then `kill -9` the host while the server runs: the terminal comes back as a fresh shell (another pid) in the same cwd with its command retyped, and no tab is lost.
+  3. Note the shell, check that `$S/cfg/sessions/<id>.json` names its command, then `kill -9` the host while the server runs: the terminal comes back as a fresh shell (another pid) in the same cwd with its command retyped, and no tab is lost.
   4. Backpressure: note the shell, run `sleep 3; yes | head -c 40000000; echo done`, and within 3 s `kill -STOP "$(cat $S/server.pid)"`; wait 10 s (the host's 16 MiB queue fills and the host closes the connection), then `kill -CONT` it. `$S/server.log` shows a reconnect to the same host, `done` appears, and it is the same shell.
   5. Duplicate start: with the server running, start a second one with the same run line (its pid in `$S/server2.pid`). It exits with `EADDRINUSE` in its log, and typing in the open terminal still works (the first server kept its host).
   6. Close a tab whose shell traps SIGHUP (`trap '' HUP; sleep 1000`) and `kill -9` the server within 1 s; start it again: the closed tab does not come back, and the shell is gone 3 s after the close.
   7. Stop the scratch server, run `. $S/env.sh && bash -c '. scripts/palmux-env.sh; palmux_stop_pty_host "$PALMUX_CONFIG_DIR"'`, and start the scratch server with `PALMUX_PTY_HOST=off` added: terminals work and `palmux status` prints `pty-host  in-process`.
-  8. Read-only: `systemctl --user cat palmux | grep KillMode=process` matches, which is the condition the "systemd restart" scenario rests on; the real restart is the owner's, at deploy.
+  8. Return to host mode: stop the server, start it again with the Conventions run line (no `PALMUX_PTY_HOST`), and check `palmux status` prints `pty-host  pid <n>`.
+  9. Read-only: `systemctl --user cat palmux | grep KillMode=process` matches, which is the condition the "systemd restart" scenario rests on; the real restart is the owner's, at deploy.
 
   Scenarios: "Server killed", "In a container", "Host crashed", "Connection lost while both run", "systemd restart", "Binary missing".
 - [ ] 2.10 Docs:
@@ -224,31 +263,32 @@ Conventions for every task:
   - add the D6 aliases (`^common/`, `^browser/` → `node_modules/@xterm/xterm/src/...`) to `packages/client/vite.config.ts` `resolve.alias`, which Vitest shares;
   - add the D6 `vendorTs()` plugin to `vite.config.ts` (`packages/client/vite-vendor-ts.ts`), with a test `vite-vendor-ts.test.ts`: a file under the vendor path with `import { IFoo, bar } from './x'` where `IFoo` is only a type comes out importing `bar` only.
 
-  Verify `yarn lint`, `yarn typecheck`, `yarn workspace @palmux/client vite build --outDir $S/dist --emptyOutDir` and `yarn workspace @palmux/client vitest run src/terminal` all pass, and that the built bundle loads the addon: on the scratch server, `printf '\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\'` in a terminal prints the addon's `OK` reply (read with `cat -v` in a second step) and the browser console shows no module error.
-- [ ] 3.3 In `terminal/useTerminal.ts`, import `ImageAddon` from the vendor path with `kittySupport: true`, `showPlaceholder: false` and no `readKittyFile`. In `terminal/image-support.ts`, import `IImageAddonOptions` from the vendor `Types.ts`, type the options as `Partial<IImageAddonOptions>`, set `kittySizeLimit` equal to the existing per-device byte limit, and set `storageLimit` per D6 (10 on mobile, the default on desktop). Move every other executable import of `@xterm/addon-image` (the existing DA1 test included) to the vendor path, remove `@xterm/addon-image` from `package.json` and run `yarn install`. Verify `rg -n "from '@xterm/addon-image'" packages/client/src --glob '!**/vendor/**'` prints nothing.
+  Verify `yarn lint`, `yarn typecheck`, `yarn workspace @palmux/client vite build --outDir $S/dist --emptyOutDir` and `yarn workspace @palmux/client vitest run src/terminal` all pass. The bundle itself is proved in 3.3, once production imports it.
+- [ ] 3.3 In `terminal/useTerminal.ts`, import `ImageAddon` from the vendor path with `kittySupport: true`, `showPlaceholder: false` and no `readKittyFile`. In `terminal/image-support.ts`, import `IImageAddonOptions` from the vendor `Types.ts`, type the options as `Partial<IImageAddonOptions>`, and set the limits per D6 (mobile: `storageLimit` 10, `kittySizeLimit` 6,000,000, `pixelLimit` 2,400,000; desktop: the addon defaults, `kittySizeLimit` equal to its IIP limit). Move every other executable import of `@xterm/addon-image` (the existing DA1 test included) to the vendor path, remove `@xterm/addon-image` from `package.json` and run `yarn install`. Verify `rg -n "from '@xterm/addon-image'" packages/client/src --glob '!**/vendor/**'` prints nothing, and that the built bundle loads the vendored addon: on the scratch server a virtual placement (`U=1`, which only the patched addon draws) with its placeholder cells shows the image, `printf '\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\'` prints the `OK` reply, and the browser console shows no module error.
 
   Tests in `terminal/image-support.test.ts` and a new `terminal/kitty.test.tsx` (real xterm + addon in happy-dom with a stub canvas):
   - an `a=q` query is answered with `OK`;
   - `t=f` is answered with `ENOTSUP`;
   - a `U=1` image plus placeholder cells registers a placement at those cells;
-  - a 4000×4000 image under the mobile budget is dropped;
-  - mobile combined bound: with decoded placements and retained encoded Kitty images already resident, a partially received Kitty transfer starts; the sum of the three holders (`ImageStorage` decoded bytes, `KittyImageStorage` retained bytes, pending decoder capacity) never exceeds 30 MB, sampled after every chunk.
+  - a 4000×4000 image under the mobile budget is dropped, and a 10×10 Kitty image under the same budget finishes decoding and draws;
+  - a SIXEL image just under the mobile pixel limit leaves the decoded store under `storageLimit`;
+  - mobile combined bound: with decoded placements and retained encoded Kitty images already resident, a partially received Kitty transfer starts (assert that the decoder holds bytes, so the bound is not met by a refusal); the sum of the three holders (`ImageStorage` decoded bytes, `KittyImageStorage` retained bytes, pending decoder capacity) never exceeds 30 MB, sampled after every chunk.
 
   Scenarios: "File transmission refused", "Oversized image on a phone".
 - [ ] 3.4 DA1 has one owner (D6):
   - `terminal/useTerminal.ts` registers the DA1 swallow (`parser.registerCsiHandler({final: 'c'}, …)` returning `true` for no parameter or `0`) after the image addon is loaded, and also when it is not, so the browser never answers DA1;
-  - `server.ts` creates every terminal mirror, spawned, reattached and in-process, with `answerDa1: true`;
+  - `server.ts` creates every terminal mirror, spawned, reattached and in-process, with `answerDa1: true`, sends `answersDa1: true` in `ready` (`shared/protocol.ts`), and drops an input frame that is exactly a primary DA reply; the browser swallows only once it has seen the flag (D6 "Mixed versions");
   - `terminal/TerminalPane.tsx`: `suppressInputRef` becomes the depth counter (`write('', depth++)` before the replay bytes, `write(bytes, depth--)` after them, never zeroed except on a new xterm instance; the report gate reads `depth > 0`).
 
   Tests:
-  - `terminal/da1.test.tsx` (real xterm, with and without the addon): `CSI c` and `CSI 0 c` produce no `onData`; `CSI > c` still produces xterm's secondary DA reply;
+  - `terminal/da1.test.tsx` (real xterm, with and without the addon): `CSI c` and `CSI 0 c` produce no `onData` with the flag and one reply without it; `CSI > c` still produces xterm's secondary DA reply;
   - `TerminalPane.reports.test.tsx` (new): a DSR (`CSI 6 n`) inside replay bytes gets no reply; one arriving as live output right after a replay gets one;
   - `tabs-registry.test.ts`: a mirror with a window attached answers DA1 exactly once (the fake socket receives no reply frame; the transport receives one write).
 
   Scenario "Query during a tab switch", "A window is attached".
 - [ ] 3.5 Add `scripts/fixtures/kitty-placeholder.sh`, which prints a 2×2-cell red PNG with `a=T,U=1,q=2` inside tmux passthrough (`ESC Ptmux;` with doubled ESCs) and the placeholder cells with row and column diacritics.
 
-  Live check on the scratch server inside `tmux -L v2test` (never the owner's tmux server):
+  Live check on the scratch server inside `tmux -L v2test` (never the owner's tmux server), after `tmux -L v2test set -g allow-passthrough on` (tmux's default is off; 3.6 documents it as a prerequisite):
   - the fixture draws;
   - it is drawn again after `tmux new-window` and `tmux last-window`;
   - `chafa -f kitty --passthrough tmux`, `chafa -f sixel` and `timg -ps` draw `/usr/share/icons/hicolor/48x48/apps/apport.png`;
@@ -256,11 +296,11 @@ Conventions for every task:
   - with `inlineImages` off: `timg -ps` inside tmux draws nothing and the text after it is intact; `client_termfeatures` still includes `sixel` (D6).
 
   Scenarios: "Image survives a tmux window switch", "timg in tmux", "chafa draws with Kitty", "New terminal running tmux", "Restored tmux client with no window".
-- [ ] 3.6 Docs: in `CLAUDE.md`, update "Inline images" (Kitty support, the vendor directory and why, the server DA1 reply, the lockstep pins). In `tips/tips.ts`, add a tip "Images: `chafa -f kitty` or `timg -ps`, also inside tmux". Verify `yarn workspace @palmux/client vitest run src/tips`.
+- [ ] 3.6 Docs: in `CLAUDE.md`, update "Inline images" (Kitty support, `allow-passthrough on` for Kitty inside tmux, the phone limits, the vendor directory and why, the server DA1 reply, the lockstep pins). In `tips/tips.ts`, add a tip "Images: `chafa -f kitty` or `timg -ps`, also inside tmux". Verify `yarn workspace @palmux/client vitest run src/tips`.
 
 ## 4. Agent attention (spec `agent-attention`; D2, D3, D5)
 
-- [ ] 4.1 `pty.ts` `buildShellEnv(base, hintDir, tabId)` exports `PALMUX_TAB_ID`, and `server.ts` passes the id. In `palmux-cli.ts`, replace `callerTty` with `callerTerminal(env)` returning `{tty}|{tab}|null` in the D2 order (used by open, git, web, download, status), and add `callerPlace(env)` returning the D3 place (used by agent-hook and notify). Update `palmux-cli-main.ts`, which builds the deps, and export `request` from `palmux-cli.ts`. In `cli-api.ts`, accept `tab` wherever `tty` is accepted (409 `not a live terminal` otherwise). This implements the MODIFIED "The CLI finds its terminal by tty" requirement in `specs/palmux-cli/spec.md`.
+- [ ] 4.1 `pty.ts` `buildShellEnv(base, hintDir, tabId, gen)` exports `PALMUX_TAB_ID` and `PALMUX_TAB_GEN`, and `server.ts` passes them; `/cli` resolves a `tab` by its `gen` first (D2; test: a terminal recovered under another id is still found by a caller that sends the old id with its `gen`). In `palmux-cli.ts`, replace `callerTty` with `callerTerminal(env)` returning `{tty}|{tab}|null` in the D2 order (used by open, git, web, download, status), and add `callerPlace(env)` returning the D3 place (used by agent-hook and notify). Update `palmux-cli-main.ts`, which builds the deps, and export `request` from `palmux-cli.ts`. In `cli-api.ts`, accept `tab` wherever `tty` is accepted (409 `not a live terminal` otherwise). This implements the MODIFIED "The CLI finds its terminal by tty" requirement in `specs/palmux-cli/spec.md`.
 
   Tests: `palmux-cli.test.ts` covers the three `callerTerminal` paths, the disagreement case (a real tty on fd 0 and `PALMUX_TAB_ID` naming another live terminal: the tty wins), `PALMUX_TAB_ID` used only with every standard stream a pipe, and the two `callerPlace` paths (with a fake `tmux` runner); `cli-api.test.ts` covers `tab` accepted and a dead `tab` refused.
 - [ ] 4.2 Create `packages/server/src/attention.ts` (D5):
@@ -296,10 +336,10 @@ Conventions for every task:
   - events map to states per D5 Sources, and a terminal's agent sessions resolve through the tmux client map.
 
   Tests:
-  - `palmux-cli.test.ts`: notify outside palmux exits 1 with the message; agent-hook with a dead server exits 0 under 2 s; `claudePid` is found through a fake `/proc` tree and is null past 8 levels;
+  - `palmux-cli.test.ts`: notify outside palmux exits 1 with the message; agent-hook with a dead server exits 0 under 2 s, and so does one whose tmux never answers; `claudePid` is found through a fake `/proc` tree and is null past 8 levels;
   - `claude-hooks.test.ts`: merge keeps other hooks, is idempotent, writes the backup, adds six entries;
   - `cli-api.test.ts`: a PermissionRequest sets `waiting` with `Permission: Bash`; a Notification `permission_prompt` after it publishes nothing new; a Notification `idle_prompt` sets `waiting`; a Stop sets `done`; `notify waiting` from a tmux place with no agent session sets place attention shown on the terminal displaying that tmux session;
-  - `agent-sessions.test.ts` (fake `/proc`): an event with no prior SessionStart creates the entry; a new `session_id` from the same process updates it in place (same `reg`); an event from a new live process in the pane replaces it (new `reg`); a delayed `Stop` from the old, dead process after that is ignored; a late SessionEnd with an old `session_id` removes nothing; a missing transcript path is retried; a removed terminal record drops its `tab:` entries; a direct (no tmux) entry whose `claudePid` exits while its shell lives is evicted within one 2 s tick; a recycled pid (another start time) evicts too;
+  - `agent-sessions.test.ts` (fake `/proc`): an event with no prior SessionStart creates the entry; a SessionStart or UserPromptSubmit with a new `session_id` from the same process updates it in place (same `reg`), and a late Stop of the previous `session_id` changes nothing; an event from a new live process in the pane replaces it (new `reg`); a delayed `Stop` from the old, dead process after that is ignored; a late SessionEnd with an old `session_id` removes nothing; a missing transcript path is retried; a removed terminal record drops its `tab:` entries; a direct (no tmux) entry whose `claudePid` exits while its shell lives is evicted within one 2 s tick; a recycled pid (another start time) evicts too;
   - `tmux-clients.test.ts` (fake runner): every argv starts with `-S <socket>` and uses the resolved binary; `/dev/pts/7` maps to `pts/7`; the current pane is the active pane of the active window; a session no client shows marks no terminal; a `switch-client` (the runner's answer changes) moves the mark within one 2 s tick; a pane missing from `list-panes` and a `no server running` answer evict; the poll stops when the last entry goes.
 
   Scenarios: "A permission prompt inside tmux", "A tmux session no terminal shows", "tmux switch-client moves the mark", "Outside tmux", "Server down", "A build script", "Outside palmux", "First install", "Run twice".
@@ -320,6 +360,7 @@ Conventions for every task:
   - App sends `viewing` (each pane's active tab id, `visible` = `document.visibilityState === 'visible' && document.hasFocus()`) on every change of the shown tabs, on `visibilitychange`, `focus` and `blur`, and on every control-socket open once the first layout reconcile has run;
   - App sends `interact {id}` on a keydown or pointerdown inside a pane showing `id`, at most once a second per id (D5);
   - `packages/client/src/session/session-url.ts` adds the `focus` boot intent `{id, nonce}` (D5), consumed in the first `sessions` handler, which removes `?focus` and `n` with `replaceState`, and toasts per D5 for a tab held elsewhere or gone;
+  - a terminal pane's data-socket URL carries `&nonce=<gen>` once a `sessions` broadcast has given it one, and none for a terminal this window is creating. `server.ts` refuses an attach whose `nonce` differs from the record's `gen`, or that names no record: it closes the socket without spawning a shell or evicting anyone, and the pane leaves on the next broadcast. This closes the case where a shell ended while the browser was away and its reconnect opened a new shell under the old id (tests in `ws-tabs.test.ts`: record gone, id reused, and both socket arrival orders);
   - add an `AttentionMark` component (`ui/AttentionMark.tsx`: an 8px dot, `--tab-c-yellow` waiting, `--tab-c-green` done, `--t-accent` bell, with an accessible label) rendered in `session/SessionTabs.tsx` pills and `session/SessionDrawer.tsx` rows.
 
   Tests: `session-url.test.ts` covers focus with a nonce; `SessionTabs.test.tsx` and `SessionDrawer.test.tsx` cover the mark and its label; `App.test.tsx` covers `viewing` sent on switch, visibility, focus, blur and a control-socket reconnect, `interact` throttled to one a second, and the three `?focus` outcomes (selected, held elsewhere, closed). Scenarios: "A waiting tab on the phone", "Tapping the notification".
@@ -327,20 +368,21 @@ Conventions for every task:
   1. Note `T0=$(date +%s)`. Open terminal tab A, name it `v2-attn-$T0`, run `tmux -L v2test new -s attn` and `claude` in it, and ask it to run a Bash command. Before the prompt appears, select another tab B in the same window (A is now unwatched).
   2. A's pill shows the waiting mark within 2 s.
   3. `curl -s "https://ntfy.jvpalma.com/palmux-v2-test/json?poll=1&since=$T0"` returns exactly one message whose title is `v2-attn-$T0`, and its `time` is at most 5 s after the prompt appeared.
-  4. Answer the prompt from tab A, then with A selected and the window focused ask for another Bash command: no new message arrives (`since` the time of step 4) and the mark does not show.
+  4. Answer the prompt from tab A, wait 35 s (the 30 s cooldown of that source must be over, or it would hide the message by itself), then with A selected and the window focused ask for another Bash command: no new message arrives (`since` the time of step 4) and the mark does not show.
 - [ ] 4.8 Docs: add an "Agent attention" section to `CLAUDE.md` (sources, viewing, ntfy, `?focus`, `PALMUX_TAB_ID`), and to `README.md` the `palmux hooks install` and `notify` config. Add a tip in `tips/tips.ts`.
 
 ## 5. Agent chat view (spec `agent-chat-view`; D3, D4)
 
 - [ ] 5.1 Create `packages/shared/src/chat-records.ts` (D4 mapping and `ChatRecord` shape) and the fixture `packages/shared/src/__fixtures__/claude-transcript.jsonl`. Build it by copying 40 consecutive lines (with `user`, `assistant`, `tool_use`, `tool_result`, `thinking` and at least two other record types) from any file under `~/.claude/projects/`, and replacing every text, path and command with neutral text by hand.
 
-  Test `chat-records.test.ts`: user string, user text block, assistant text, `tool_use` + `tool_result` joined, the summary rule, thinking and sidechain skipped, an unknown type skipped. Scenarios: "A tool call is collapsed", "An unknown record type".
+  Test `chat-records.test.ts` (D4 mapping, with one case each for `isMeta`, `isCompactSummary`, a wrapper-only text and a `queued_command` prompt): user string, user text block, assistant text, `tool_use` + `tool_result` joined, the summary rule, thinking and sidechain skipped, an unknown type skipped. Scenarios: "A tool call is collapsed", "An unknown record type".
 - [ ] 5.2 (depends on 4.4, 5.1) Add the D3 no-hook fallback to `packages/server/src/agent-sessions.ts` (through `/proc` and tmux) and create `agent-routes.ts` (the four D4 routes with their JSON, error codes and write protection, registered in `server.ts`; sessions addressed by `reg`; the transcript read through `openRegular` and the handle's `/proc/self/fd` path; the per-pane send chain; the tmux commands through `execFile` with argv arrays and the resolved binary).
 
   Test `agent-routes.test.ts`:
-  - transcript paging: a half-written last line ends the page and is read again; a single 3 MB record yields `{kind: 'skipped'}` and a cursor after it; a growing 5 MB record with no newline yet returns cursors that advance the scan (`<next>:<scan>`), and the bytes read per request never exceed 2 MB (a spy on the read calls); a cursor past `size` or another `fileId` answers `reset: true` from 0; `fileId` is `dev:ino`;
+  - transcript paging: a half-written last line ends the page with `more: false` and is read again; a single 3 MB record yields `{kind: 'skipped'}` and a cursor after it; a growing 5 MB record with no newline yet returns cursors that advance the scan (`<next>:<scan>`), and the bytes read per request never exceed 2 MB (a spy on the read calls); a cursor past `size` or another `fileId` answers `reset: true` from 0; `fileId` is `dev:ino`;
   - transcript confinement: a transcript replaced by a symlink to a file outside the projects root, a FIFO named `x.jsonl`, and a directory named `y.jsonl` are each answered "no transcript", and the FIFO does not block the request;
   - send with a pane runs verify, `load-buffer -b palmux-chat-<hex>`, verify, `paste-buffer -p -d -b <same>`, verify, `send-keys Enter` in order, each argv starting with `-S <socket>`, with 150 ms before Enter (fake `execFile`, fake timers, fake `/proc`); two concurrent sends to two panes use different buffer names; a failed paste runs `delete-buffer`;
+  - a pane in copy mode, with input off, or with synchronized panes answers 409 with its reason before anything is pasted; a request whose `id` is not the entry's current conversation answers 409 `conversation changed`, also when the change lands between two steps;
   - a Claude that is suspended (its process group is not the tty's `tpgid`) answers 409 `session gone` before anything is pasted; a foreground change between paste and Enter answers 409 and sends no Enter; each key is preceded by a verification and refused the same way;
   - two panes whose sessions resumed one transcript have two `reg` values, and a send to the second reaches the second pane only;
   - `/agent/sessions` entries carry `reg`, `state`, `message` and `canSend`;
@@ -352,10 +394,10 @@ Conventions for every task:
 
   Scenarios: "Another pane is active", "Multi-line text stays one message", "Interrupt", "Claude exited and the shell remains", "No hooks installed".
 - [ ] 5.3 Client `packages/client/src/agent/` (depends on 4.6, 5.2):
-  - `useAgentTranscript.ts` (cursor and `fileId` paging; catch-up: the next page at once while the cursor is short of `size`, then a 1 s poll while visible; records appended; rows cleared on `reset`; `skipped` drawn as "A record too large to show");
+  - `useAgentTranscript.ts` (cursor and `fileId` paging; catch-up: the next page at once while `more` is true, then a 1 s poll while visible; records appended; rows cleared on `reset`; `skipped` drawn as "A record too large to show");
   - `ChatView.tsx` (the session picker in the header, the message list as a `VirtualList` with measured heights, assistant markdown through `markdown-render.ts`, tool rows as `Collapsible`, the waiting bar with 1, 2, 3, Esc and Open terminal);
   - `Composer.tsx` (textarea, Send, Stop, Enter to send, Shift+Enter for a newline; disabled with the D3 install text when `canSend` is false);
-  - `chat-drafts.ts` (D4 Client: drafts keyed by the session's `reg`, module-level);
+  - `chat-drafts.ts` (D4 Client: drafts keyed by the session's `reg` and conversation `id`, module-level);
   - `chat.css` (tokens and scale only).
 
   The chat or terminal choice is per device in `localStorage['palmux-chat-tabs']` (an array of tab ids), held in App as `chatTabs`. Wiring:
@@ -417,7 +459,7 @@ Conventions for every task:
   - `EditorPane.tsx` gains the `onApi` prop and implements `RichBufferApi` (`model`, `onModelContentChange`, `hasTextFocus`, `noteEdit`, `save`, `setFlush`); `noteEdit` sets the pending-dirty flag and bumps `generation`; every save path, Overwrite and Reload's apply call the registered flush first. `panes/editor-registry.ts` is not changed;
   - `EditorPane` gains the `watching` prop, and `FilePane.tsx` passes it;
   - `FilePane` holds the api from `onApi` in state and passes it to `RichMarkdownEditor`;
-  - a file that fails the gate opens in Edit with the D9 note and keeps that answer until its path changes; its Read is `MarkdownPane` (`embedded`) over the buffer's text;
+  - a file that fails the gate opens in Edit with the D9 note; the gate is computed again on every model change the rich editor did not make (test: a clean README that gains front matter on disk, and one that passes 600 KB in Edit, both leave the rich view with the buffer intact); its Read is `MarkdownPane` (`embedded`) over the buffer's text;
   - image and link destinations stay as authored in the document model; an image node view sets the DOM `src` to `MD_FILE_URL` of the resolved path, and a relative `.md` link click calls `onOpenFile` with the resolved path.
 
   Tests `RichMarkdownEditor.test.tsx` (with a real Monaco model through the existing editor test setup):
@@ -466,8 +508,8 @@ Conventions for every task:
 - [ ] 8.3 Make the CLI start without `tsx` (D10, depends on 8.1 for `CLI_USAGE`):
   - Add `esbuild` `0.25.12` (the version already in `node_modules`, which `scripts/bundle.mjs` imports without declaring) to the root `devDependencies`, exact, and run `yarn install`.
   - Root `package.json` gains `build:cli`: `node scripts/build-cli.mjs --out packages/server/dist/palmux-cli.mjs`. `scripts/build-cli.mjs` calls esbuild's API with the options measured in D10: entry `packages/server/src/palmux-cli-main.ts`, `bundle`, `platform: 'node'`, `format: 'esm'`, `target: 'node22'`, `external: ['node-pty']`, the `createRequire` banner `scripts/bundle.mjs` already uses, and `define: {__PALMUX_VERSION__: JSON.stringify(<root package.json version>)}`. `packages/server/dist/` is added to `.gitignore`.
-  - `scripts/palmux` runs `"${PALMUX_NODE:-node}" "$REPO/packages/server/dist/palmux-cli.mjs"` when that file exists and `find "$REPO/packages/server/src" "$REPO/packages/shared/src" -name '*.ts' -newer <it> -print -quit` prints nothing, and falls back to tsx otherwise.
-  - `scripts/bundle.mjs` calls `build-cli.mjs --out <out>/palmux-cli.mjs`, writes `<out>/palmux-cli-commands.txt` (D10: every `CLI_USAGE` command name plus `-v`, `--version`, `version`, `-h`, `--help` and `help`, one per line), and the launcher it writes dispatches: when `$1` is a line of that file it runs `palmux-cli.mjs`, otherwise the server as today.
+  - `scripts/palmux` runs `"${PALMUX_NODE:-node}" "$REPO/packages/server/dist/palmux-cli.mjs"` when that file exists and `find "$REPO/packages/server/src" "$REPO/packages/shared/src" -name '*.ts' -newer <it> -print -quit` prints nothing, and falls back to tsx otherwise. The same `-newer` check covers `package.json`, `packages/server/package.json`, `packages/shared/package.json`, `yarn.lock` and `scripts/build-cli.mjs`, because the build embeds the version and the dependencies.
+  - `scripts/bundle.mjs` calls `build-cli.mjs --out <out>/palmux-cli.mjs`, writes `<out>/palmux-cli-commands.txt` (D10: every `CLI_USAGE` command name plus `-v`, `--version`, `version`, `-h`, `--help` and `help`, one per line), and the launcher it writes dispatches: when `$1` is a line of that file it runs `palmux-cli.mjs`, otherwise the server as today. The updater's health check (`self-update-runtime.ts` `healthCheck`) then runs the staged `palmux.mjs --version` directly with `process.execPath`, not the launcher, so a bundle whose CLI works and whose server does not is rolled back (tested with such a bundle).
   - Test `scripts/test-cli-launcher.sh`, on a COPY of the launcher in a `mktemp -d` tree (`<tmp>/scripts/palmux`, a fake `packages/server/dist/palmux-cli.mjs` that prints `built`, fake `.ts` files, a fake `node_modules/tsx/dist/cli.mjs` that prints `tsx`), run from `/tmp` through a symlink: it prints `built` when the build is newer, `tsx` after touching a fake `.ts` file, `tsx` with no build. The checkout's own files are never touched.
   - Test `scripts/test-bundle-cli.sh`: after `node scripts/bundle.mjs --out $S/bundle --client-out $S/bundle-client`, copy `$S/bundle` to `$S/unpacked` (no checkout and no `node_modules` above it); from there `./palmux --version` prints the root version, `./palmux skill` prints the skill with no server running, `./palmux mcp` answers an MCP `initialize` request on stdin with a result, and `echo '{}' | ./palmux agent-hook` exits 0 under 2 s.
 

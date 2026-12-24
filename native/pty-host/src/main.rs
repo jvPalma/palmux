@@ -6,9 +6,10 @@ mod session;
 
 use std::{
     collections::{HashMap, VecDeque},
-    env, future,
+    env, fmt, future,
+    io::{self, Write},
+    mem,
     path::PathBuf,
-    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -28,14 +29,15 @@ use tokio::{
 
 use connection::{FrameReader, FrameWriter, Outbox};
 use proto::{
-    ExitStatus, Frame, FrameError, FrameKind, Gen, HostMsg, HostSession, MAX_RING_CHUNK,
+    ExitStatus, Frame, FrameError, FrameKind, Gen, HostMsg, HostSession, MAX_RING_CHUNK, Owner,
     PTY_HOST_PROTOCOL, RenameFailure, ServerMsg, SessionId, SessionKey,
 };
 use run_files::RunFiles;
-use session::{SessionControl, SessionEvent, SessionExit, SessionSink, SpawnOptions};
+use session::{ControlError, SessionControl, SessionEvent, SessionExit, SessionSink, SpawnOptions};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const MAX_PRE_AUTH: usize = 8;
 // Includes the active writer and any superseded writers finishing their final frame.
 const MAX_WRITERS: usize = 8;
@@ -109,12 +111,13 @@ async fn main() -> Result<()> {
     let mut sigterm = signal(SignalKind::terminate()).context("listen for SIGTERM")?;
     let (listener, run_files) = RunFiles::bind(&args.config_dir, args.port)?;
     let mut host = Host::new(args.protocol, args.scrollback_bytes);
-    let result = host.serve(&listener, run_files.token(), &mut sigterm).await;
+    let (result, shutdown_peer) = host.serve(&listener, run_files.token(), &mut sigterm).await;
     drop(listener);
     host.close_sessions().await;
     // Do not deliberately give the shutdown requester EOF while the old host
     // still owns the public run files.
     drop(run_files);
+    drop(shutdown_peer);
     drop(host);
     result
 }
@@ -135,11 +138,7 @@ impl Idle {
     }
 
     async fn expired(&self) {
-        if let Some(deadline) = self.deadline {
-            sleep_until(deadline).await;
-        } else {
-            future::pending::<()>().await;
-        }
+        at(self.deadline).await;
     }
 }
 
@@ -165,82 +164,92 @@ struct InventoryEntry {
     rename: Arc<Mutex<Option<SessionId>>>,
 }
 
-impl InventoryEntry {
-    fn sink(&self, key: SessionKey, outbox: Outbox, life: &Arc<Liveness>) -> SessionSink {
-        let mut key = key;
-        let mut outbox = Some(outbox);
-        let life = Arc::clone(life);
-        let exited = Arc::clone(&self.exited);
-        let rename = Arc::clone(&self.rename);
-        // This is also the host's exit observer, even when there is no peer.
-        // On failed delivery retire only the outbound route, not the observer.
-        SessionSink::new(
-            move |event| {
-                match event {
-                    SessionEvent::Output(bytes) => forward(
-                        &mut outbox,
-                        |_, key| proto::encode_data(FrameKind::Live, key, &bytes),
-                        &key,
-                    ),
-                    SessionEvent::Title(title) => forward(
-                        &mut outbox,
-                        |_, key| {
-                            proto::encode_host(&HostMsg::Title {
-                                key: key.clone(),
-                                title,
-                            })
-                        },
-                        &key,
-                    ),
-                    SessionEvent::Exit(status) => {
-                        exited.store(true, Ordering::Relaxed);
-                        life.live.fetch_sub(1, Ordering::Relaxed);
-                        life.changed.notify_one();
-                        forward(
-                            &mut outbox,
-                            |_, key| {
-                                proto::encode_host(&HostMsg::Exit {
-                                    key: key.clone(),
-                                    status: exit_status(status),
-                                })
-                            },
-                            &key,
-                        );
-                    }
-                    SessionEvent::Barrier(_) => {
-                        let new_id = rename
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take();
-                        if let Some(new_id) = new_id {
-                            forward(
-                                &mut outbox,
-                                |_, key| {
-                                    proto::encode_host(&HostMsg::Renamed {
-                                        key: key.clone(),
-                                        new_id: new_id.clone(),
-                                    })
-                                },
-                                &key,
-                            );
-                            key.id = new_id;
-                        }
-                    }
-                }
-                true
-            },
-            || {},
-        )
+async fn at(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => future::pending().await,
     }
 }
 
-fn forward(
-    route: &mut Option<Outbox>,
-    encode: impl FnOnce(&Outbox, &SessionKey) -> Result<Vec<u8>, FrameError>,
-    key: &SessionKey,
-) {
+async fn accept(listener: &UnixListener) -> io::Result<UnixStream> {
+    let (stream, _) = listener.accept().await?;
+    #[cfg(test)]
+    if coordinator_tests::FAIL_ACCEPT.replace(false) {
+        return Err(rustix::io::Errno::MFILE.into());
+    }
+    Ok(stream)
+}
+
+impl InventoryEntry {
+    fn sink(&self, key: SessionKey, outbox: Outbox, life: &Arc<Liveness>) -> SessionSink {
+        make_sink(key, outbox, life, &self.exited, &self.rename)
+    }
+}
+
+fn make_sink(
+    mut key: SessionKey,
+    outbox: Outbox,
+    life: &Arc<Liveness>,
+    exited: &Arc<AtomicBool>,
+    rename: &Arc<Mutex<Option<SessionId>>>,
+) -> SessionSink {
+    let paused = outbox.paused();
+    let mut route = Some(outbox);
+    let life = Arc::clone(life);
+    let exited = Arc::clone(exited);
+    let rename = Arc::clone(rename);
+    // This sink also observes exit when there is no peer. On delivery failure
+    // retire only the outbound route; keep observing until the actor exits.
+    SessionSink::new(
+        move |event| {
+            match event {
+                SessionEvent::Output(bytes) => forward(&mut route, || {
+                    proto::encode_data(FrameKind::Live, &key, &bytes)
+                }),
+                SessionEvent::Title(title) => forward(&mut route, || {
+                    proto::encode_host(&HostMsg::Title {
+                        key: key.clone(),
+                        title,
+                    })
+                }),
+                SessionEvent::Exit(status) => {
+                    exited.store(true, Ordering::Relaxed);
+                    life.live.fetch_sub(1, Ordering::Relaxed);
+                    life.changed.notify_one();
+                    forward(&mut route, || {
+                        proto::encode_host(&HostMsg::Exit {
+                            key: key.clone(),
+                            status: exit_status(status),
+                        })
+                    });
+                }
+                SessionEvent::Barrier(token) => {
+                    debug_assert_eq!(token, RENAME_BARRIER);
+                    let new_id = rename
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(new_id) = new_id {
+                        forward(&mut route, || {
+                            proto::encode_host(&HostMsg::Renamed {
+                                key: key.clone(),
+                                new_id: new_id.clone(),
+                            })
+                        });
+                        key.id = new_id;
+                    }
+                }
+            }
+            true
+        },
+        || {},
+        paused,
+    )
+}
+
+fn forward(route: &mut Option<Outbox>, encode: impl FnOnce() -> Result<Vec<u8>, FrameError>) {
     if let Some(outbox) = route
-        && !enqueue(outbox, encode(outbox, key))
+        && !enqueue(outbox, encode())
     {
         *route = None;
     }
@@ -254,6 +263,10 @@ fn enqueue(outbox: &Outbox, wire: Result<Vec<u8>, FrameError>) -> bool {
             false
         }
     }
+}
+
+fn report(message: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "palmux-pty-host: {message}");
 }
 
 fn exit_status(status: SessionExit) -> ExitStatus {
@@ -274,6 +287,8 @@ struct Candidate {
     writer: FrameWriter,
     outbox: Outbox,
     compatible: bool,
+    owner: Option<Owner>,
+    reconnect: bool,
 }
 
 impl Candidate {
@@ -289,6 +304,8 @@ impl Candidate {
         let ServerMsg::Hello {
             token: supplied,
             protocol: offered,
+            owner,
+            reconnect,
         } = proto::decode_server(&frame.payload).ok()?
         else {
             return None;
@@ -301,56 +318,26 @@ impl Candidate {
             writer,
             outbox,
             compatible: offered.as_f64() == Some(f64::from(protocol)),
+            owner,
+            reconnect: reconnect == Some(true),
         })
     }
 }
-
-type PendingInput = Pin<Box<dyn Future<Output = ()>>>;
 
 struct Active {
     reader: FrameReader,
     outbox: Outbox,
     compatible: bool,
     restore: RestoreStaging,
-    input: Option<PendingInput>,
-    deferred: Option<Frame>,
-}
-
-enum PeerEvent {
-    Frame(Frame),
-    Shutdown,
-    Disconnected,
 }
 
 impl Active {
-    async fn next_event(&mut self) -> PeerEvent {
-        loop {
-            if self.input.is_none()
-                && let Some(frame) = self.deferred.take()
-            {
-                return PeerEvent::Frame(frame);
-            }
-            tokio::select! {
-                biased;
-                () = self.outbox.cancelled() => return PeerEvent::Disconnected,
-                () = poll_input(&mut self.input), if self.input.is_some() => {
-                    self.input = None;
-                }
-                frame = self.reader.next_frame(), if self.deferred.is_none() => {
-                    let Ok(Some(frame)) = frame else { return PeerEvent::Disconnected };
-                    if self.input.is_none() {
-                        return PeerEvent::Frame(frame);
-                    }
-                    // Read at most one frame ahead of blocked input. Shutdown can
-                    // bypass it; other operations retain order and socket backpressure.
-                    if frame.kind == FrameKind::Control
-                        && matches!(proto::decode_server(&frame.payload), Ok(ServerMsg::Shutdown))
-                    {
-                        return PeerEvent::Shutdown;
-                    }
-                    self.deferred = Some(frame);
-                }
-            }
+    /// `None` once the peer is gone.
+    async fn next_frame(&mut self) -> Option<Frame> {
+        tokio::select! {
+            biased;
+            () = self.outbox.cancelled() => None,
+            frame = self.reader.next_frame() => frame.ok().flatten(),
         }
     }
 
@@ -359,15 +346,9 @@ impl Active {
     }
 }
 
-async fn poll_input(input: &mut Option<PendingInput>) {
-    if let Some(input) = input {
-        input.await;
-    }
-}
-
-async fn peer_event(active: &mut Option<Active>) -> PeerEvent {
+async fn peer_frame(active: &mut Option<Active>) -> Option<Frame> {
     match active {
-        Some(active) => active.next_event().await,
+        Some(active) => active.next_frame().await,
         None => future::pending().await,
     }
 }
@@ -477,6 +458,9 @@ struct Host {
     life: Arc<Liveness>,
     protocol: u32,
     scrollback_bytes: usize,
+    /// The server that last got the connection; it outlives the connection itself.
+    /// `None` until a first server takes the host, `Some(None)` for one that named no owner.
+    owner: Option<Option<Owner>>,
     writers: JoinSet<()>,
 }
 
@@ -487,6 +471,7 @@ impl Host {
             life: Arc::default(),
             protocol,
             scrollback_bytes,
+            owner: None,
             writers: JoinSet::new(),
         }
     }
@@ -496,57 +481,91 @@ impl Host {
         listener: &UnixListener,
         token: &str,
         sigterm: &mut Signal,
-    ) -> Result<()> {
+    ) -> (Result<()>, Option<FrameReader>) {
         let token: Arc<str> = token.into();
         let mut authenticating = JoinSet::new();
         let mut active = None;
         let mut idle = Idle::default();
+        let mut accept_retry = None;
+        let mut accept_failing = false;
         let result = loop {
-            idle.update(active.is_some() || self.life.any());
+            // An unacknowledged exit counts: its shell would otherwise come back from the
+            // server's tab list when it ended while no server was there.
+            idle.update(active.is_some() || !self.inventory.is_empty());
             tokio::select! {
                 _ = sigterm.recv() => break Ok(()),
                 () = idle.expired() => break Ok(()),
-                () = self.life.changed.notified() => {},
                 _ = self.writers.join_next(), if !self.writers.is_empty() => {},
                 candidate = authenticating.join_next(),
                     if !authenticating.is_empty() && self.writers.len() < MAX_WRITERS =>
                 {
                     if let Some(Ok(Some(candidate))) = candidate {
-                        if let Some(old) = active.take() {
-                            // Access to the old reader/staging is revoked here, before
-                            // awaiting snapshots. Drop leaves supersede to the writer.
-                            old.outbox.supersede();
+                        if self.displaced(&candidate) {
+                            self.refuse(candidate);
+                        } else {
+                            self.owner = Some(candidate.owner.clone());
+                            if let Some(old) = active.take() {
+                                // Access to the old reader/staging is revoked here, before
+                                // awaiting snapshots. Drop leaves supersede to the writer.
+                                old.outbox.supersede();
+                            }
+                            active = tokio::select! {
+                                _ = sigterm.recv() => break Ok(()),
+                                peer = self.activate(candidate) => peer,
+                            };
                         }
-                        active = self.activate(candidate).await;
                     }
                 }
-                stream = listener.accept(), if authenticating.len() < MAX_PRE_AUTH => {
+                stream = accept(listener),
+                    if accept_retry.is_none() && authenticating.len() < MAX_PRE_AUTH =>
+                {
                     match stream {
-                        Ok((stream, _)) => {
+                        Ok(stream) => {
+                            accept_failing = false;
                             authenticating.spawn(Candidate::authenticate(stream, Arc::clone(&token), self.protocol));
                         }
-                        Err(error) => break Err(error).context("accept PTY host peer"),
+                        // The shells outlive any failure to take a peer: try again later.
+                        Err(error) => {
+                            if !mem::replace(&mut accept_failing, true) {
+                                report(format_args!("accept PTY host peer: {error}"));
+                            }
+                            accept_retry = Some(Instant::now() + ACCEPT_RETRY);
+                        }
                     }
                 }
-                event = peer_event(&mut active) => {
-                    match event {
-                        PeerEvent::Disconnected => { active = None; }
-                        PeerEvent::Shutdown => break Ok(()),
-                        PeerEvent::Frame(frame) => {
-                            if let Some(peer) = &mut active
-                                && self.dispatch(peer, frame).await
-                            {
-                                break Ok(());
-                            }
+                () = at(accept_retry) => accept_retry = None,
+                frame = peer_frame(&mut active) => {
+                    if let (Some(frame), Some(peer)) = (frame, &mut active) {
+                        if self.dispatch(peer, frame).await {
+                            break Ok(());
                         }
+                    } else {
+                        active = None;
                     }
                 }
             }
         };
         // Preserve the requesting socket through shell escalation and run-file
         // cleanup. Its reader is no longer polled, so no more requests can run.
-        self.shutdown_peer = active.map(|peer| peer.reader);
-        result
+        (result, active.map(|peer| peer.reader))
+    }
+
+    /// A server that reconnects after another one got the host.
+    fn displaced(&self, candidate: &Candidate) -> bool {
+        candidate.reconnect
+            && candidate.owner.is_some()
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|owner| *owner != candidate.owner)
+    }
+
+    fn refuse(&mut self, candidate: Candidate) {
+        let Candidate { writer, outbox, .. } = candidate;
+        outbox.supersede();
+        self.writers.spawn(async move {
+            let _ = writer.run(std::iter::empty()).await;
+        });
     }
 
     async fn activate(&mut self, candidate: Candidate) -> Option<Active> {
@@ -555,6 +574,7 @@ impl Host {
             writer,
             outbox,
             compatible,
+            ..
         } = candidate;
         let mut sessions = Vec::new();
         let mut rings = Vec::new();
@@ -584,6 +604,7 @@ impl Host {
         let replay = Replay {
             welcome: HostMsg::Welcome {
                 protocol: self.protocol.into(),
+                scrollback_bytes: Some(self.scrollback_bytes),
                 sessions,
             },
             rings,
@@ -597,8 +618,6 @@ impl Host {
             outbox,
             compatible,
             restore: RestoreStaging::new(self.scrollback_bytes),
-            input: None,
-            deferred: None,
         })
     }
 
@@ -616,9 +635,25 @@ impl Host {
             }
             return false;
         }
-        let Ok(msg) = proto::decode_server(&frame.payload) else {
-            peer.outbox.close();
-            return false;
+        let msg = match proto::decode_server(&frame.payload) {
+            Ok(msg) => msg,
+            Err(error) => {
+                match &error {
+                    // The pair is known, so this fails one spawn and not the connection that
+                    // every terminal shares. Its chunks are spent, as for any refused spawn.
+                    FrameError::ControlInRestoreCommand(key) => {
+                        if peer.compatible {
+                            peer.restore.take(key);
+                            peer.send(HostMsg::SpawnFailed {
+                                key: key.clone(),
+                                error: error.to_string(),
+                            });
+                        }
+                    }
+                    _ => peer.outbox.close(),
+                }
+                return false;
+            }
         };
         if matches!(msg, ServerMsg::Shutdown) {
             return true;
@@ -636,6 +671,7 @@ impl Host {
                 cols,
                 rows,
                 restore_ring_bytes,
+                restore_command,
             } => {
                 let restore_ring = peer.restore.take(&key);
                 let result = if restore_ring.len() != restore_ring_bytes {
@@ -652,6 +688,7 @@ impl Host {
                             rows,
                             restore_ring,
                             ring_capacity: self.scrollback_bytes,
+                            restore_command,
                         },
                     )
                 };
@@ -701,12 +738,14 @@ impl Host {
                 }
             }
             FrameKind::Live => {
-                if let Some(entry) = self.entry(&key) {
-                    let control = entry.control.clone();
-                    let bytes = raw.to_vec();
-                    peer.input = Some(Box::pin(async move {
-                        let _ = control.input(bytes).await;
-                    }));
+                if let Some(entry) = self.entry(&key)
+                    && let Err(ControlError::InputDropped { first: true }) =
+                        entry.control.input(raw.to_vec())
+                {
+                    report(format_args!(
+                        "input dropped: session {} is not reading",
+                        key.id.as_str()
+                    ));
                 }
             }
             FrameKind::Control => return Err(FrameError::NotData),
@@ -786,5 +825,544 @@ impl Host {
         while self.life.any() {
             self.life.changed.notified().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod coordinator_tests {
+    use super::*;
+    use std::{
+        cell::Cell,
+        fs::{self, DirBuilder},
+        os::unix::fs::DirBuilderExt,
+        path::Path,
+    };
+
+    use connection::{OUTPUT_HIGH_WATER, OUTPUT_STALL_MS, PEAK_CHARGE};
+    use proto::FrameDecoder;
+    use session::tests::{until, write_script};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::sleep,
+    };
+
+    // These tests and the host they drive share one runtime thread per test.
+    thread_local! {
+        pub(super) static FAIL_ACCEPT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    const TOKEN: &str = "fixture";
+    const MIB: usize = 1024 * 1024;
+    /// The most one read adds to a queue: its bytes, the frame header and the session's key.
+    const ONE_READ: usize = 4096 + 64;
+
+    /// A listener for a host serving in this process, so the test owns its clock.
+    struct Served {
+        dir: PathBuf,
+        path: PathBuf,
+        listener: UnixListener,
+    }
+
+    impl Served {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = PathBuf::from(format!(
+                "/tmp/pmx-serve-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let path = dir.join("socket");
+            let listener = UnixListener::bind(&path).unwrap();
+            Self {
+                dir,
+                path,
+                listener,
+            }
+        }
+
+        /// A shell that runs `body` in the fixture's directory.
+        fn script(&self, name: &str, body: &str) -> String {
+            let path = self.dir.join(name);
+            write_script(
+                &path,
+                &format!("#!/bin/sh\ncd {} || exit 99\n{body}\n", self.dir.display()),
+            );
+            path.to_str().unwrap().to_owned()
+        }
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    struct Client {
+        stream: UnixStream,
+        decoder: FrameDecoder,
+        frames: VecDeque<Frame>,
+    }
+
+    impl Client {
+        async fn hello(path: &Path, reconnect: bool) -> Self {
+            let mut client = Self {
+                stream: UnixStream::connect(path).await.unwrap(),
+                decoder: FrameDecoder::default(),
+                frames: VecDeque::new(),
+            };
+            let hello = ServerMsg::Hello {
+                token: TOKEN.into(),
+                protocol: PTY_HOST_PROTOCOL.into(),
+                owner: Some(Owner::new("0123456789abcdef").unwrap()),
+                reconnect: Some(reconnect),
+            };
+            // A host that already dropped the connection shows as EOF on the next read.
+            let _ = client
+                .stream
+                .write_all(&proto::encode_server(&hello).unwrap())
+                .await;
+            client
+        }
+
+        /// A child that another test forks holds a copy of the descriptor until it execs, so
+        /// dropping the stream alone may not reach the host while the clock is paused.
+        async fn hang_up(mut self) {
+            self.stream.shutdown().await.unwrap();
+        }
+
+        async fn send(&mut self, msg: &ServerMsg) {
+            let wire = proto::encode_server(msg).unwrap();
+            self.stream.write_all(&wire).await.unwrap();
+        }
+
+        async fn input(&mut self, key: &SessionKey, raw: &[u8]) {
+            let wire = proto::encode_data(FrameKind::Live, key, raw).unwrap();
+            self.stream.write_all(&wire).await.unwrap();
+        }
+
+        /// The next control message, skipping terminal data; `None` once the host hung up.
+        async fn next(&mut self) -> Option<HostMsg> {
+            loop {
+                let frame = self.frame().await?;
+                if frame.kind == FrameKind::Control {
+                    return Some(proto::decode_host(&frame.payload).unwrap());
+                }
+            }
+        }
+
+        /// The next frame of any kind; `None` once the host hung up.
+        async fn frame(&mut self) -> Option<Frame> {
+            let mut buf = [0; 8192];
+            loop {
+                if let Some(frame) = self.frames.pop_front() {
+                    return Some(frame);
+                }
+                match self.stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => self.frames.extend(self.decoder.push(&buf[..n]).unwrap()),
+                }
+            }
+        }
+
+        async fn welcome(&mut self) -> Vec<HostSession> {
+            let Some(HostMsg::Welcome { sessions, .. }) = self.next().await else {
+                panic!("expected welcome");
+            };
+            loop {
+                match self.next().await {
+                    Some(HostMsg::RingEnd { .. }) => {}
+                    Some(HostMsg::Ready) => return sessions,
+                    other => panic!("unexpected replay frame: {other:?}"),
+                }
+            }
+        }
+
+        async fn spawn(&mut self, key: &SessionKey, shell: &str) {
+            self.send(&ServerMsg::Spawn {
+                key: key.clone(),
+                shell: shell.into(),
+                cwd: "/".into(),
+                env: Default::default(),
+                cols: 80,
+                rows: 24,
+                restore_ring_bytes: 0,
+                restore_command: None,
+            })
+            .await;
+            assert!(matches!(self.next().await, Some(HostMsg::Spawned { .. })));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unacknowledged_exit_keeps_the_host_until_it_is_forgotten() {
+        let run = Served::new();
+        let mut host = Host::new(PTY_HOST_PROTOCOL, 1024);
+        // A signal nothing sends, in place of SIGTERM.
+        let mut quiet = signal(SignalKind::user_defined2()).unwrap();
+        let serve = host.serve(&run.listener, TOKEN, &mut quiet);
+        tokio::pin!(serve);
+        let last_shell_ends_while_the_server_is_down = async {
+            let session = key("1", "0000000a");
+            let mut client = Client::hello(&run.path, false).await;
+            client.welcome().await;
+            client.spawn(&session, "/bin/true").await;
+            assert!(matches!(client.next().await, Some(HostMsg::Exit { .. })));
+            client.hang_up().await;
+            sleep(2 * IDLE_TIMEOUT).await;
+            let mut client = Client::hello(&run.path, true).await;
+            assert_eq!(client.welcome().await.len(), 1);
+            client.send(&ServerMsg::Forget { key: session }).await;
+            client.hang_up().await;
+        };
+        tokio::select! {
+            _ = &mut serve => panic!("the host left with an exit unacknowledged"),
+            () = last_shell_ends_while_the_server_is_down => {}
+        }
+        let forgotten = Instant::now();
+        let (result, _) = timeout(2 * IDLE_TIMEOUT, serve).await.expect("host stayed");
+        result.unwrap();
+        assert_eq!(Instant::now() - forgotten, IDLE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_accept_ends_no_session_and_a_later_connection_is_served() {
+        let run = Served::new();
+        let mut host = Host::new(PTY_HOST_PROTOCOL, 1024);
+        let mut quiet = signal(SignalKind::user_defined2()).unwrap();
+        {
+            let serve = host.serve(&run.listener, TOKEN, &mut quiet);
+            tokio::pin!(serve);
+            let scenario = async {
+                let mut first = Client::hello(&run.path, false).await;
+                first.welcome().await;
+                first.spawn(&key("1", "0000000a"), "/bin/sh").await;
+                FAIL_ACCEPT.set(true);
+                let failed = Instant::now();
+                let mut refused = Client::hello(&run.path, true).await;
+                assert_eq!(refused.next().await, None);
+                let mut second = Client::hello(&run.path, true).await;
+                let sessions = second.welcome().await;
+                assert_eq!(Instant::now() - failed, Duration::from_millis(100));
+                assert!(!sessions[0].closing && sessions[0].exit.is_none());
+            };
+            tokio::select! {
+                _ = &mut serve => panic!("a failed accept ended the host"),
+                () = scenario => {}
+            }
+        }
+        host.close_sessions().await;
+    }
+
+    /// Lines of 16 bytes, no two the same.
+    fn numbered(bytes: usize) -> Vec<u8> {
+        let mut text = Vec::with_capacity(bytes);
+        for n in 0..bytes / 16 {
+            writeln!(text, "{n:015}").unwrap();
+        }
+        text
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reader_gets_every_byte_while_another_session_keeps_answering() {
+        let run = Served::new();
+        let output = numbered(64 * MIB);
+        fs::write(run.dir.join("output"), &output).unwrap();
+        let flood_shell = run.script("flood", "/usr/bin/stty raw -echo; exec /bin/cat output");
+        let echo_shell = run.script(
+            "echo",
+            r#"/usr/bin/stty -echo; while read -r line; do printf '<%s>' "$line"; done"#,
+        );
+        let mut host = Host::new(PTY_HOST_PROTOCOL, 1024);
+        let mut quiet = signal(SignalKind::user_defined2()).unwrap();
+        {
+            let serve = host.serve(&run.listener, TOKEN, &mut quiet);
+            tokio::pin!(serve);
+            let scenario = async {
+                let (flood, echo) = (key("flood", "0000000a"), key("echo", "0000000b"));
+                let mut client = Client::hello(&run.path, false).await;
+                client.welcome().await;
+                client.spawn(&echo, &echo_shell).await;
+                client.spawn(&flood, &flood_shell).await;
+                client.input(&echo, b"ping\n").await;
+                let (mut received, mut rested, mut answers) = (0, 0, 0);
+                loop {
+                    let frame = client.frame().await.expect("a slow reader was cut off");
+                    if frame.kind == FrameKind::Control {
+                        break;
+                    }
+                    let (from, bytes) = proto::decode_data(frame.kind, &frame.payload).unwrap();
+                    if from == echo {
+                        if bytes.contains(&b'>') {
+                            answers += 1;
+                            client.input(&echo, b"ping\n").await;
+                        }
+                        continue;
+                    }
+                    assert!(
+                        output[received..].starts_with(bytes),
+                        "bytes lost or out of order after {received}"
+                    );
+                    received += bytes.len();
+                    if received - rested >= MIB {
+                        rested = received;
+                        sleep(Duration::from_millis(OUTPUT_STALL_MS - 1000)).await;
+                    }
+                }
+                assert_eq!(received, output.len());
+                assert!(
+                    answers >= 2,
+                    "the other session was answered {answers} times"
+                );
+                let peak = PEAK_CHARGE.get();
+                assert!(
+                    (OUTPUT_HIGH_WATER + 1..=OUTPUT_HIGH_WATER + ONE_READ).contains(&peak),
+                    "{peak}"
+                );
+                client.input(&echo, b"last\n").await;
+                loop {
+                    let frame = client.frame().await.unwrap();
+                    let (_, bytes) = proto::decode_data(frame.kind, &frame.payload).unwrap();
+                    if bytes.windows(6).any(|window| window == b"<last>") {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = &mut serve => panic!("the host left"),
+                () = scenario => {}
+            }
+        }
+        host.close_sessions().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_stops_is_cut_off_and_its_session_prints_on_into_the_ring() {
+        let run = Served::new();
+        let output = numbered(6 * MIB);
+        fs::write(run.dir.join("output"), &output).unwrap();
+        let shell = run.script(
+            "flood",
+            "/usr/bin/stty raw -echo; /bin/cat output; : >printed; read -r line",
+        );
+        let printed = || run.dir.join("printed").exists();
+        let mut host = Host::new(PTY_HOST_PROTOCOL, 8 * MIB);
+        let mut quiet = signal(SignalKind::user_defined2()).unwrap();
+        {
+            let serve = host.serve(&run.listener, TOKEN, &mut quiet);
+            tokio::pin!(serve);
+            let scenario = async {
+                let session = key("1", "0000000a");
+                let mut stopped = Client::hello(&run.path, false).await;
+                stopped.welcome().await;
+                stopped.spawn(&session, &shell).await;
+                until("queue over the mark", || {
+                    PEAK_CHARGE.get() > OUTPUT_HIGH_WATER
+                })
+                .await;
+                sleep(Duration::from_millis(OUTPUT_STALL_MS - 1)).await;
+                assert!(!printed(), "a session printed past a full queue");
+                sleep(Duration::from_millis(2)).await;
+                until("rest of the output", printed).await;
+                // Idle time passes at once here, so a connection left open fails this.
+                timeout(Duration::from_secs(1), async {
+                    while stopped.frame().await.is_some() {}
+                })
+                .await
+                .expect("the stopped reader kept its connection");
+
+                let mut resumed = Client::hello(&run.path, true).await;
+                let Some(HostMsg::Welcome { sessions, .. }) = resumed.next().await else {
+                    panic!("expected welcome");
+                };
+                assert_eq!(sessions.len(), 1);
+                assert!(sessions[0].exit.is_none() && !sessions[0].trimmed);
+                let mut ring = Vec::new();
+                while ring.len() < output.len() {
+                    let frame = resumed.frame().await.unwrap();
+                    if frame.kind != FrameKind::Control {
+                        let (_, bytes) = proto::decode_data(frame.kind, &frame.payload).unwrap();
+                        ring.extend_from_slice(bytes);
+                    }
+                }
+                assert!(ring == output, "the ring lost output");
+            };
+            tokio::select! {
+                _ = &mut serve => panic!("the host left"),
+                () = scenario => {}
+            }
+        }
+        host.close_sessions().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_welcome_larger_than_the_high_mark_completes_while_every_session_prints() {
+        const SESSIONS: usize = 12;
+        const RING: usize = MIB / 2;
+        let run = Served::new();
+        let shell = run.script("flood", "exec /usr/bin/yes");
+        let mut host = Host::new(PTY_HOST_PROTOCOL, RING);
+        let mut quiet = signal(SignalKind::user_defined2()).unwrap();
+        {
+            let serve = host.serve(&run.listener, TOKEN, &mut quiet);
+            tokio::pin!(serve);
+            let scenario = async {
+                let mut first = Client::hello(&run.path, false).await;
+                first.welcome().await;
+                for n in 0..SESSIONS {
+                    first.spawn(&key(&n.to_string(), "0000000a"), &shell).await;
+                }
+                let mut printed: HashMap<SessionKey, usize> = HashMap::new();
+                while printed.values().filter(|bytes| **bytes > RING).count() < SESSIONS {
+                    let frame = first.frame().await.unwrap();
+                    let (key, bytes) = proto::decode_data(frame.kind, &frame.payload).unwrap();
+                    *printed.entry(key).or_default() += bytes.len();
+                }
+                // Once the host hung up, nothing more is charged to the first connection.
+                first.stream.shutdown().await.unwrap();
+                while first.frame().await.is_some() {}
+                PEAK_CHARGE.set(0);
+
+                let mut second = Client::hello(&run.path, true).await;
+                let Some(HostMsg::Welcome { sessions, .. }) = second.next().await else {
+                    panic!("expected welcome");
+                };
+                let advertised: usize = sessions.iter().map(|session| session.ring_bytes).sum();
+                assert!(advertised > OUTPUT_HIGH_WATER, "{advertised}");
+                // The unread welcome fills the socket, and live output the queue behind it.
+                until("full queue", || PEAK_CHARGE.get() > OUTPUT_HIGH_WATER).await;
+                let (mut replayed, mut ended) = (0, 0);
+                loop {
+                    let frame = second.frame().await.expect("the welcome was cut off");
+                    match frame.kind {
+                        FrameKind::Ring => {
+                            let (_, bytes) =
+                                proto::decode_data(frame.kind, &frame.payload).unwrap();
+                            replayed += bytes.len();
+                        }
+                        FrameKind::Control => match proto::decode_host(&frame.payload).unwrap() {
+                            HostMsg::RingEnd { .. } => ended += 1,
+                            HostMsg::Ready => break,
+                            other => panic!("unexpected replay frame: {other:?}"),
+                        },
+                        FrameKind::Live => panic!("live output before the end of the welcome"),
+                    }
+                }
+                assert_eq!((replayed, ended), (advertised, SESSIONS));
+                // More than the queue held, so these sessions read again.
+                let mut printed: HashMap<SessionKey, usize> = HashMap::new();
+                while printed.len() < SESSIONS
+                    || printed.values().sum::<usize>() < 2 * OUTPUT_HIGH_WATER
+                {
+                    let frame = second.frame().await.expect("the connection was cut off");
+                    let (key, bytes) = proto::decode_data(frame.kind, &frame.payload).unwrap();
+                    *printed.entry(key).or_default() += bytes.len();
+                }
+                assert!(PEAK_CHARGE.get() <= OUTPUT_HIGH_WATER + ONE_READ);
+            };
+            tokio::select! {
+                _ = &mut serve => panic!("the host left"),
+                () = scenario => {}
+            }
+        }
+        host.close_sessions().await;
+    }
+
+    fn key(id: &str, generation: &str) -> SessionKey {
+        SessionKey {
+            id: SessionId::new(id).unwrap(),
+            generation: Gen::new(generation).unwrap(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_deadline_survives_idle_events_but_resets_after_activity() {
+        let mut idle = Idle::default();
+        let minute = Duration::from_secs(60);
+        let second = Duration::from_secs(1);
+        idle.update(false);
+        let start = Instant::now();
+        assert!(timeout(minute - second, idle.expired()).await.is_err());
+        idle.update(false);
+        assert!(timeout(2 * second, idle.expired()).await.is_ok());
+        assert_eq!(Instant::now() - start, minute);
+
+        let mut idle = Idle::default();
+        idle.update(false);
+        assert!(timeout(minute - second, idle.expired()).await.is_err());
+        idle.update(true);
+        // The original deadline passes while the host is busy.
+        assert!(timeout(2 * second, idle.expired()).await.is_err());
+        idle.update(false);
+        let restart = Instant::now();
+        assert!(timeout(minute - second, idle.expired()).await.is_err());
+        assert!(timeout(2 * second, idle.expired()).await.is_ok());
+        assert_eq!(Instant::now() - restart, minute);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incomplete_hello_times_out_and_closes_the_socket() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let start = Instant::now();
+        assert!(
+            Candidate::authenticate(stream, "fixture".into(), PTY_HOST_PROTOCOL)
+                .await
+                .is_none()
+        );
+        assert_eq!(Instant::now() - start, HELLO_TIMEOUT);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_outbound_failure_disconnects_a_peer_with_frames_waiting() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let (reader, _writer, outbox) = connection::split(stream);
+        let mut peer = Active {
+            reader,
+            outbox,
+            compatible: true,
+            restore: RestoreStaging::new(0),
+        };
+        let shutdown = proto::encode_server(&ServerMsg::Shutdown).unwrap();
+        client.write_all(&shutdown).await.unwrap();
+        client.write_all(&shutdown).await.unwrap();
+        assert!(peer.next_frame().await.is_some());
+        peer.outbox.close();
+        assert!(peer.next_frame().await.is_none());
+    }
+
+    #[test]
+    fn staging_bounds_all_generations_and_releases_budget_by_pair() {
+        let mut staged = RestoreStaging::new(0);
+        staged.budget = 8;
+        let a = key("same", "0000000a");
+        let b = key("same", "0000000b");
+        assert!(staged.push(a.clone(), b"a_"));
+        assert!(staged.push(b.clone(), b"bbbb"));
+        assert!(staged.push(a.clone(), b"aa"));
+        assert!(!staged.push(b.clone(), b"!"));
+        assert_eq!(staged.take(&a), b"a_aa");
+        assert!(staged.take(&a).is_empty());
+        assert!(staged.push(b.clone(), b"!"));
+        assert_eq!(staged.take(&b), b"bbbb!");
+        assert_eq!(staged.allocated, 0);
+    }
+
+    #[test]
+    fn staging_limits_the_number_of_pending_pairs() {
+        let mut staged = RestoreStaging::new(0);
+        for n in 0..MAX_RESTORE_PAIRS {
+            assert!(staged.push(key("same", &format!("{n:08x}")), b"one"));
+        }
+        let first = key("same", "00000000");
+        let overflow = key("other", "00000000");
+        assert!(staged.push(first.clone(), b" two"));
+        assert!(!staged.push(overflow.clone(), b"three"));
+        assert_eq!(staged.take(&first), b"one two");
+        assert!(staged.push(overflow, b"three"));
     }
 }

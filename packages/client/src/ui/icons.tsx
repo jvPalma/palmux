@@ -319,11 +319,25 @@ const GLYPHS = {
       <rect x="13.5" y="13.5" width="7" height="7" rx="1.5" />
     </>
   ),
+  // A handset with its home bar: a page at phone width.
+  phone: (
+    <>
+      <rect x="7" y="3" width="10" height="18" rx="2" />
+      <path d="M10.5 17.5 H13.5" />
+    </>
+  ),
   // Two panes side by side.
   split: (
     <>
       <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
       <path d="M12 4.5 V19.5" />
+    </>
+  ),
+  // A window with a column at its left edge: the sidebar, apart from `split`'s two halves.
+  sidebar: (
+    <>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+      <path d="M9 4.5 V19.5" />
     </>
   ),
   // The split's rotate handle. Named for the orientation the split is IN, drawn as

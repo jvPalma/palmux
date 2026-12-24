@@ -9,9 +9,10 @@
 // the editor on a toggle would throw away unsaved text, which is the one thing
 // a Read/Edit switch must never do.
 //
-// Read is only offered for a file with a rendered form — .md/.markdown — so the
-// option is DISABLED, not hidden, for anything else; a control that vanishes
-// per-file reads as a bug.
+// Read is only offered for a file with a rendered form — .md/.markdown, .html/.htm — so
+// the option is DISABLED, not hidden, for anything else; a control that vanishes
+// per-file reads as a bug. An HTML file is not rendered by the markdown pane: it is
+// drawn in a sandboxed frame (html-preview.ts).
 //
 // A file a browser can show (image, PDF, audio, video: shared/image-file.ts) has no editor
 // at all: the pane IS the viewer and the Read/Edit control would switch nothing. A file the
@@ -29,7 +30,8 @@ import { MarkdownPane } from './MarkdownPane';
 import { MarkdownFontStepper } from './MarkdownFontStepper';
 import { Breadcrumbs } from './Breadcrumbs';
 import { onGoto, takeGoto } from './editor-goto';
-import { useFileVersion, useMediaReload, versionedUrl } from './file-watch';
+import { useFileVersion, useFileWatch, useMediaReload, versionedUrl } from './file-watch';
+import { htmlWrapper } from './html-preview';
 import type { PdfFailure } from './PdfView';
 import './files.css';
 
@@ -112,16 +114,101 @@ const PDF_FAILURE_TEXT: Record<PdfFailure, string> = {
   failed: COULD_NOT_SHOW,
 };
 
-const READABLE_EXT = new Set(['md', 'markdown']);
+const READABLE_EXT = new Set(['md', 'markdown', 'html', 'htm']);
 
 const isReadable = (path: string): boolean => {
   const dot = path.lastIndexOf('.');
   return dot > 0 && READABLE_EXT.has(path.slice(dot + 1).toLowerCase());
 };
 
+const isHtml = (path: string): boolean => /\.html?$/i.test(path);
+
 const baseName = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
 
 const NOOP_PATH = (): void => {};
+
+/**
+ * The Read view of an HTML file: its text, read through `/file` so that the editor's size and text
+ * limits hold here too, drawn by the two-frame wrapper. It is read only while on screen. With ETags
+ * the file is followed, as the markdown view follows its own; without them it is read again each
+ * time the view comes on screen, which is how a save made in Edit shows up.
+ */
+const HtmlRead = ({
+  path,
+  visible,
+  fileEtags,
+}: {
+  path: string;
+  visible: boolean;
+  fileEtags: boolean;
+}) => {
+  // `n` counts the texts drawn and keys the frame: a new `srcdoc` on a loaded frame can add a
+  // history entry, which a web pane's Back would then walk.
+  const [drawn, setDrawn] = useState<{ n: number; text: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const etag = useRef<string | null>(null);
+
+  const read = useCallback(
+    async (signal: AbortSignal) => {
+      let res: Response;
+      try {
+        res = await fetch(`/file?path=${encodeURIComponent(path)}`, {
+          signal,
+          ...(etag.current === null ? {} : { headers: { 'if-none-match': etag.current } }),
+        });
+      } catch {
+        // Said here, because the watch drops what a check throws.
+        if (!signal.aborted) setError('could not read the file');
+        return;
+      }
+      if (signal.aborted || res.status === 304) return;
+      const body = (await res.json().catch(() => null)) as {
+        text?: unknown;
+        etag?: string;
+        error?: string;
+      } | null;
+      if (signal.aborted) return;
+      const text = body?.text;
+      if (!res.ok || typeof text !== 'string') {
+        setError(body?.error ?? `HTTP ${res.status}`);
+        return;
+      }
+      etag.current = body?.etag ?? res.headers.get('etag');
+      setDrawn((last) => (last?.text === text ? last : { n: (last?.n ?? 0) + 1, text }));
+    },
+    [path],
+  );
+
+  useFileWatch(visible && fileEtags, read, path);
+  useEffect(() => {
+    if (!visible || fileEtags) return;
+    const abort = new AbortController();
+    void read(abort.signal);
+    return () => abort.abort();
+  }, [visible, fileEtags, read]);
+
+  const wrapper = useMemo(() => (drawn === null ? null : htmlWrapper(drawn.text)), [drawn]);
+  // A later read that fails leaves the report on screen: a failed check is not a failed file.
+  if (drawn === null || wrapper === null) {
+    return error === null ? (
+      <div className="pane-loading">loading…</div>
+    ) : (
+      <div className="pane-loading" role="alert" data-testid="html-preview-error">
+        {error}
+      </div>
+    );
+  }
+  return (
+    <iframe
+      key={drawn.n}
+      className="pane-iframe"
+      sandbox="allow-scripts"
+      srcDoc={wrapper}
+      title={baseName(path)}
+      data-testid="html-preview"
+    />
+  );
+};
 
 export const FilePane = ({
   path,
@@ -163,6 +250,7 @@ export const FilePane = ({
   if (failure !== null && failure.path !== path) setFailure(null);
   const loads = shownFor === path;
   const readable = isReadable(path);
+  const html = isHtml(path);
   // A file with a viewer has no editor and no rendered text form: the pane IS the viewer,
   // and the Read/Edit control would be a switch that switches nothing.
   const kind = viewableKind(path);
@@ -311,7 +399,7 @@ export const FilePane = ({
           </span>
         )}
         {/* The embedded Read view draws no header of its own, so its size control is here. */}
-        {active === 'read' && editing && <MarkdownFontStepper />}
+        {active === 'read' && editing && !html && <MarkdownFontStepper />}
         {editing && (
           <Segmented
             label="File view"
@@ -420,13 +508,22 @@ export const FilePane = ({
           <>
             {readable && (
               <div className="fp-view" data-active={active === 'read'} data-testid="file-pane-read">
-                <MarkdownPane
-                  tab={tab}
-                  onChangePath={onChangePath ?? NOOP_PATH}
-                  embedded
-                  visible={shown && active === 'read'}
-                  fileEtags={fileEtags}
-                />
+                {html ? (
+                  <HtmlRead
+                    key={path}
+                    path={path}
+                    visible={shown && active === 'read'}
+                    fileEtags={fileEtags}
+                  />
+                ) : (
+                  <MarkdownPane
+                    tab={tab}
+                    onChangePath={onChangePath ?? NOOP_PATH}
+                    embedded
+                    visible={shown && active === 'read'}
+                    fileEtags={fileEtags}
+                  />
+                )}
               </div>
             )}
             <div className="fp-view" data-active={active === 'edit'} data-testid="file-pane-edit">

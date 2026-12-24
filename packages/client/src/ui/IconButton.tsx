@@ -1,6 +1,6 @@
 // ── Kit: IconButton ───────────────────────────────────────────────────────────
 //
-// A square button holding one glyph, `--ctl-h` on each side (28px desktop, 36px
+// A square button holding one glyph, `--ctl-h` on each side (24px desktop, 36px
 // under the mobile class), so a desktop control and a thumb-driven one are the
 // same size by construction.
 //

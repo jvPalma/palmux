@@ -645,7 +645,7 @@ const SCALE_TOKENS: Record<string, string> = {
   '--r-2': '6px',
   '--r-3': '10px',
   '--r-pill': '999px',
-  '--ctl-h': '28px',
+  '--ctl-h': '24px',
 };
 
 /** Custom properties declared under exactly this selector, in a stylesheet. */
@@ -1149,8 +1149,8 @@ describe('scale guard — kit control heights', () => {
     document.documentElement.removeAttribute('data-mobile');
   });
 
-  it('reads --ctl-h as 28px on a desktop and 36px under the mobile class', () => {
-    expect([ctlStep(false), ctlStep(true)]).toEqual([28, 36]);
+  it('reads --ctl-h as 24px on a desktop and 36px under the mobile class', () => {
+    expect([ctlStep(false), ctlStep(true)]).toEqual([24, 36]);
   });
 
   it('measures border-box, which is what makes a height the whole box', () => {
@@ -1329,11 +1329,11 @@ describe('scale guard — kit control heights', () => {
       'settings/settings-view.css .settings-view .ui-seg height',
     ]);
 
-    it('holds every kit control height to the control height, at 28px and at 36px', () => {
+    it('holds every kit control height to the control height, at 24px and at 36px', () => {
       const wrong: string[] = [];
       for (const r of kitSizeRules()) {
         const key = `${r.file} ${r.selector} ${r.prop}`;
-        for (const ctl of [28, 36]) {
+        for (const ctl of [24, 36]) {
           const want = boxOf(r.subject, ctl);
           const got = lengthPx(r.value, ctl);
           if (got !== want) {
@@ -1394,9 +1394,9 @@ describe('scale guard — kit control heights', () => {
       expect(subjectOf('.settings-view .srow-control > .ui-input')).toBe('.ui-input');
       expect(subjectOf('.ui-icon-btn svg')).toBe('svg');
       expect(KIT_CONTROL.test(subjectOf('.ui-icon-btn svg'))).toBe(false);
-      expect(boxOf('.ui-btn-sm', 28)).toBe(24);
+      expect(boxOf('.ui-btn-sm', 24)).toBe(20);
       expect(boxOf('.ui-collapsible-trigger-xs', 36)).toBe(24);
-      expect(boxOf('.ui-collapsible-trigger-sm', 28)).toBe(24);
+      expect(boxOf('.ui-collapsible-trigger-sm', 24)).toBe(20);
       expect(boxOf('.ui-icon-btn-sm', 36)).toBe(32);
       expect(boxOf('.ui-seg-item', 36)).toBe(30);
       expect(boxOf('.ui-seg', 36)).toBe(36);

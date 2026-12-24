@@ -1,8 +1,11 @@
 // Web pane: sandboxed iframe, URL edit → normalized updateTab, reload remount,
-// open-externally fallback.
+// open-externally fallback, phone width.
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parse, Rule } from 'postcss';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TabMeta } from '@palmux/shared';
 import { WebPane } from './WebPane';
 import { Icon } from '../ui/icons';
@@ -109,6 +112,7 @@ describe('WebPane', () => {
       ['pane-forward', 'Forward', 'arrow-right'],
       ['pane-reload', 'Reload', 'reload'],
       ['pane-external', 'Open externally', 'external'],
+      ['web-phone', 'Phone width', 'phone'],
     ] as const) {
       const button = screen.getByTestId(id);
       expect(button.querySelectorAll('svg')).toHaveLength(1);
@@ -196,6 +200,108 @@ describe('WebPane', () => {
     const before = screen.getByTestId('pane-iframe-4');
     fireEvent.click(screen.getByTestId('pane-reload'));
     expect(screen.getByTestId('pane-iframe-4')).not.toBe(before);
+  });
+});
+
+describe('phone width', () => {
+  const DEV: TabMeta = { id: '4', kind: 'web', url: 'http://localhost:5173/' };
+  const ENTRY = '4|http://localhost:5173/';
+
+  beforeEach(() => localStorage.clear());
+
+  const mount = (tab: TabMeta = DEV) => render(<WebPane tab={tab} onChangeUrl={vi.fn()} />);
+  const toggle = () => screen.getByTestId('web-phone');
+  const frame = () => screen.getByTestId('pane-iframe-4');
+  const stored = (): unknown => JSON.parse(localStorage.getItem('palmux-web-phone') ?? 'null');
+
+  it('narrows the frame that is on screen, without a reload, and gives the width back', () => {
+    mount();
+    const before = frame();
+    const src = before.getAttribute('src');
+    expect(toggle()).toHaveAttribute('aria-pressed', 'false');
+    expect(before).not.toHaveAttribute('data-phone');
+
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute('aria-pressed', 'true');
+    expect(frame()).toBe(before);
+    expect(frame().getAttribute('src')).toBe(src);
+    expect(frame()).toHaveAttribute('data-phone', 'true');
+
+    fireEvent.click(toggle());
+    expect(frame()).toBe(before);
+    expect(frame()).not.toHaveAttribute('data-phone');
+    expect(stored()).toEqual([]);
+  });
+
+  it('is remembered on this device for the tab and its url', () => {
+    const first = mount();
+    fireEvent.click(toggle());
+    expect(stored()).toEqual([ENTRY]);
+    first.unmount();
+    mount();
+    expect(frame()).toHaveAttribute('data-phone', 'true');
+  });
+
+  // Ids are recycled lowest-free, so a new web tab can take the id of one that was narrow.
+  it('starts off for a recycled id with another url, mounted afresh or already on screen', () => {
+    localStorage.setItem('palmux-web-phone', JSON.stringify([ENTRY]));
+    const other = { ...DEV, url: 'http://localhost:3000/' };
+    const first = mount(other);
+    expect(frame()).not.toHaveAttribute('data-phone');
+    first.unmount();
+
+    const { rerender } = mount();
+    expect(frame()).toHaveAttribute('data-phone', 'true');
+    rerender(<WebPane tab={other} onChangeUrl={vi.fn()} />);
+    expect(frame()).not.toHaveAttribute('data-phone');
+    expect(toggle()).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('turns one tab off and keeps the others', () => {
+    localStorage.setItem('palmux-web-phone', JSON.stringify(['9|https://a.test/', ENTRY]));
+    mount();
+    fireEvent.click(toggle());
+    expect(stored()).toEqual(['9|https://a.test/']);
+  });
+
+  it.each(['not json', '{"a":1}', '[1,null]'])('reads the stored value %s as off', (value) => {
+    localStorage.setItem('palmux-web-phone', value);
+    mount();
+    expect(frame()).not.toHaveAttribute('data-phone');
+    fireEvent.click(toggle());
+    expect(stored()).toEqual([ENTRY]);
+  });
+
+  it('still toggles when storage refuses the write', () => {
+    vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+      throw new Error('quota');
+    });
+    mount();
+    fireEvent.click(toggle());
+    expect(frame()).toHaveAttribute('data-phone', 'true');
+  });
+
+  // happy-dom lays nothing out, and the component's sheet is not applied in a test: the width is
+  // read from the rule. It must also beat index.css's `.pane-iframe { width: 100% }`, whatever
+  // order the bundler emits the two sheets in.
+  it('is 390px, centred, by a rule that outranks the frame’s own width', () => {
+    const rules: Record<string, Record<string, string>> = {};
+    parse(readFileSync(join(__dirname, 'web-pane.css'), 'utf8')).walkRules((rule: Rule) => {
+      const declarations: Record<string, string> = {};
+      rule.walkDecls((d) => {
+        declarations[d.prop] = d.value;
+      });
+      rules[rule.selector] = declarations;
+    });
+    // No `max-width`, and no shrinking: a narrower pane scrolls to the rest of the page.
+    expect(rules[".pane-iframe[data-phone='true']"]).toEqual({
+      flex: 'none',
+      width: '390px',
+      margin: '0 auto',
+    });
+    expect(rules['.web-scroll']).toMatchObject({ display: 'flex', 'overflow-x': 'auto' });
+    mount();
+    expect(frame().parentElement).toHaveClass('web-scroll');
   });
 });
 

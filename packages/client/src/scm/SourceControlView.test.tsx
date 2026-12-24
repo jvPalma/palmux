@@ -893,9 +893,9 @@ describe('The scrollbar covers no row', () => {
 
 // The owner (2026-10-26) found the changed-files list too large on a phone: 36px rows, a
 // 12px indent per level, and found it still too large at 32px: a row is 24px now, with no
-// gap between rows. The desktop followed (scm-row-actions D1): the same 24px row and 8px
-// indent from its own 28px control height. happy-dom has no layout, so the metrics are read
-// where they are written, and resolved the way a browser would.
+// gap between rows. The desktop draws the same 24px row and 8px indent, and its row is the
+// control height itself. happy-dom has no layout, so the metrics are read where they are
+// written, and resolved the way a browser would.
 describe('The changed-files list is compact', () => {
   const sheet = readFileSync(join(__dirname, 'scm.css'), 'utf8');
   const index = readFileSync(join(__dirname, '../index.css'), 'utf8');
@@ -936,10 +936,10 @@ describe('The changed-files list is compact', () => {
 
   it('draws a row 24px tall on a desktop, 8px a level, 4px between parts', () => {
     const own = decls('.scm-view');
-    expect(own.get('--scm-row-h')).toBe('calc(var(--ctl-h) - var(--sp-1))');
+    expect(own.get('--scm-row-h')).toBe('var(--ctl-h)');
     expect(own.get('--scm-indent')).toBe('var(--sp-2)');
     expect(own.get('--scm-gap')).toBe('var(--sp-1)');
-    expect(DESKTOP_CTL - scale('--sp-1')).toBe(24);
+    expect(DESKTOP_CTL).toBe(24);
     expect(scale('--sp-2')).toBe(8);
   });
 
@@ -1043,16 +1043,17 @@ describe('The changed-files list is compact', () => {
       expect(PHONE_CTL - scale('--sp-3')).toBe(24);
     });
 
-    it('are the kit’s small step on a desktop, 24px, which is the rows’ height there', async () => {
+    it('are the kit’s default size on a desktop, 24px, which is the rows’ height there', async () => {
       withChanges();
       mount({ repos: [APP] });
       const trigger = await header();
-      expect(trigger).toHaveClass('ui-collapsible-trigger', 'ui-collapsible-trigger-sm');
+      expect(trigger).toHaveClass('ui-collapsible-trigger');
+      expect(trigger).not.toHaveClass('ui-collapsible-trigger-sm');
       expect(trigger).not.toHaveClass('ui-collapsible-trigger-xs');
       const height = minHeight([...trigger.classList]);
-      expect(height).toBe('calc(var(--ctl-h) - var(--sp-1))');
+      expect(height).toBe('var(--ctl-h)');
       expect(height).toBe(decls('.scm-view').get('--scm-row-h'));
-      expect(DESKTOP_CTL - scale('--sp-1')).toBe(24);
+      expect(DESKTOP_CTL).toBe(24);
     });
 
     // The header is a flex row: a button in its actions slot taller than the trigger
@@ -1085,7 +1086,7 @@ describe('The changed-files list is compact', () => {
       await mobileLayer(true);
       expect(trigger).toHaveClass('ui-collapsible-trigger-xs');
       await mobileLayer(false);
-      expect(trigger).toHaveClass('ui-collapsible-trigger-sm');
+      expect(trigger).not.toHaveClass('ui-collapsible-trigger-sm');
       expect(trigger).not.toHaveClass('ui-collapsible-trigger-xs');
     });
   });

@@ -161,7 +161,7 @@ impl Owner {
         if !stat.starts_with(format!("{pid} (").as_bytes()) {
             bail!("/proc does not report this process's PID");
         }
-        let start = proc_start_time(&stat).context("invalid /proc/self/stat")?;
+        let start = proc_stat(&stat).context("invalid /proc/self/stat")?.start;
         Ok(Self { pid, start })
     }
 
@@ -183,7 +183,8 @@ impl Owner {
     fn is_stale(self) -> Result<bool> {
         match std::fs::read(format!("/proc/{}/stat", self.pid)) {
             Ok(stat) => {
-                Ok(proc_start_time(&stat).context("invalid owner process stat")? != self.start)
+                let stat = proc_stat(&stat).context("invalid owner process stat")?;
+                Ok(stat.start != self.start || stat.exited)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 // A hidden process can also yield ENOENT from /proc. Check
@@ -198,21 +199,33 @@ impl Owner {
     }
 }
 
-fn proc_start_time(stat: &[u8]) -> Option<u64> {
+struct ProcStat {
+    start: u64,
+    exited: bool,
+}
+
+fn proc_stat(stat: &[u8]) -> Option<ProcStat> {
     let space = stat.iter().position(|&b| b == b' ')?;
     let comm = stat.get(space + 1..)?;
     if !comm.starts_with(b"(") {
         return None;
     }
     let end = comm.iter().rposition(|&b| b == b')')?;
-    // comm can contain ')' and non-UTF-8 bytes. State (field 3) is first
-    // after the final ')', so starttime (field 22) is at offset 19.
+    // comm can contain ')' and non-UTF-8 bytes. Field 3 follows the final ')'.
     let tail = std::str::from_utf8(comm.get(end + 1..)?.strip_prefix(b" ")?).ok()?;
-    let field = tail.split_ascii_whitespace().nth(19)?;
-    if !field.bytes().all(|b| b.is_ascii_digit()) {
+    let mut fields = tail.split_ascii_whitespace();
+    let state = fields.next()?;
+    let threads = fields.nth(16)?; // field 20: num_threads
+    let start = fields.nth(1)?; // field 22: starttime
+    if !start.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    field.parse().ok()
+    // A zombie leader remains in the thread count while its siblings run.
+    // Only the leader left, itself a zombie or dead, proves group exit.
+    Some(ProcStat {
+        start: start.parse().ok()?,
+        exited: matches!(state, "Z" | "X") && threads == "1",
+    })
 }
 
 fn entry(dir: &OwnedFd, name: &str) -> rustix::io::Result<Option<Stat>> {
@@ -341,19 +354,43 @@ struct Pending<'a> {
     dir: &'a OwnedFd,
     names: &'a Names,
     entries: Entries,
-    bound: bool,
+}
+
+impl Pending<'_> {
+    fn listen(&mut self, socket: UnixSocket) -> Result<UnixListener> {
+        // A writer outside the lock can replace the path after bind. Only
+        // enroll the node in rollback once it has passed verification.
+        let (node, stat) = self.pin_socket().inspect_err(|_| self.discard_socket())?;
+        verify_file(&stat, FileType::Socket)?;
+        let node = self.entries.socket.insert(node);
+        fs::chmod(fd_path(node), FILE_MODE)?;
+        Ok(socket.listen(1024)?)
+    }
+
+    fn pin_socket(&self) -> rustix::io::Result<(OwnedFd, Stat)> {
+        #[cfg(test)]
+        if tests::FAIL_PIN.replace(false) {
+            return Err(Errno::MFILE);
+        }
+        let node = fs::openat(self.dir, &self.names.socket, PATH_FLAGS, Mode::empty())?;
+        let stat = fs::fstat(&node)?;
+        Ok((node, stat))
+    }
+
+    /// Removes the bound socket when no descriptor could pin it for rollback. Without its owner
+    /// record it would refuse every later start. A replacement that is no socket stays.
+    fn discard_socket(&self) {
+        let name = &self.names.socket;
+        if let Ok(Some(stat)) = entry(self.dir, name)
+            && verify_file(&stat, FileType::Socket).is_ok()
+        {
+            let _ = unlink(self.dir, name);
+        }
+    }
 }
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        // If binding succeeded but pinning the socket failed, the directory
-        // is still locked and this attempt alone created the socket.
-        if self.bound
-            && self.entries.socket.is_none()
-            && unlink(self.dir, &self.names.socket).is_err()
-        {
-            return;
-        }
         let _ = self.entries.remove(self.dir, self.names);
     }
 }
@@ -372,7 +409,6 @@ fn install(dir: &OwnedFd, names: &Names, owner: Owner) -> Result<(UnixListener, 
         dir,
         names,
         entries: Entries::default(),
-        bound: false,
     };
     let pid = format!("{} {}\n", owner.pid, owner.start);
     write_private(dir, &names.pid, &mut pending.entries.pid, pid.as_bytes())?;
@@ -386,19 +422,14 @@ fn install(dir: &OwnedFd, names: &Names, owner: Owner) -> Result<(UnixListener, 
     // directory, just like the relative opens and unlinks above.
     let socket = UnixSocket::new_stream()?;
     socket.bind(fd_path(dir).join(&names.socket))?;
-    pending.bound = true;
-    let node = fs::openat(dir, &names.socket, PATH_FLAGS, Mode::empty())?;
-    verify_file(&fs::fstat(&node)?, FileType::Socket)?;
-    let node = pending.entries.socket.insert(node);
-    fs::chmod(fd_path(node), FILE_MODE)?;
-    let listener = socket.listen(1024)?;
-    pending.bound = false;
+    let listener = pending.listen(socket)?;
     Ok((listener, std::mem::take(&mut pending.entries), token))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::fs::{self, DirBuilder};
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt, symlink};
     use std::os::unix::net::UnixListener as StdUnixListener;
@@ -407,6 +438,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const PORT: u16 = 4321;
+
+    thread_local! {
+        pub(super) static FAIL_PIN: Cell<bool> = const { Cell::new(false) };
+    }
 
     struct TempConfig(PathBuf);
 
@@ -487,8 +522,9 @@ mod tests {
         let config = TempConfig::new();
         let mut child = Command::new("/bin/true").spawn().unwrap();
         let child_pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
-        let start =
-            proc_start_time(&fs::read(format!("/proc/{}/stat", child.id())).unwrap()).unwrap();
+        let start = proc_stat(&fs::read(format!("/proc/{}/stat", child.id())).unwrap())
+            .unwrap()
+            .start;
         assert!(child.wait().unwrap().success());
         config.seed(&format!("{} {start}\n", child_pid.as_raw_nonzero()), true);
 
@@ -503,6 +539,28 @@ mod tests {
         drop(listener);
         drop(run);
         assert_eq!(fs::read_dir(config.run()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn replaces_socket_before_exited_child_is_reaped() {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+
+        let config = TempConfig::new();
+        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+        assert!(waitid(WaitId::Pid(pid), options).unwrap().is_some());
+        let stat = fs::read(format!("/proc/{pid}/stat")).unwrap();
+        let start = proc_stat(&stat).unwrap().start;
+        config.seed(&format!("{pid} {start}\n"), true);
+
+        let result = RunFiles::bind(&config.0, PORT);
+        assert!(child.wait().unwrap().success());
+        let (listener, _run) = result.unwrap();
+        let _client = tokio::net::UnixStream::connect(&config.files(PORT)[0])
+            .await
+            .unwrap();
+        drop(listener.accept().await.unwrap());
     }
 
     #[tokio::test]
@@ -678,16 +736,77 @@ mod tests {
         drop(listener.accept().unwrap());
     }
 
+    #[tokio::test]
+    async fn a_bound_socket_that_cannot_be_pinned_does_not_refuse_the_next_start() {
+        let config = TempConfig::new();
+        FAIL_PIN.set(true);
+        assert!(RunFiles::bind(&config.0, PORT).is_err());
+        assert!(!FAIL_PIN.get());
+        assert!(
+            config
+                .files(PORT)
+                .iter()
+                .all(|p| p.symlink_metadata().is_err())
+        );
+        RunFiles::bind(&config.0, PORT).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rollback_preserves_an_unverified_socket_replacement() {
+        let config = TempConfig::new();
+        let [socket, token, pid] = config.files(PORT);
+        let dir = open_run_dir(&config.0).unwrap();
+        let _lock = DirLock::new(&dir).unwrap();
+        let names = Names {
+            socket: format!("pty-host-{PORT}.sock"),
+            token: format!("pty-host-{PORT}.token"),
+            pid: format!("pty-host-{PORT}.pid"),
+        };
+        let mut pending = Pending {
+            dir: &dir,
+            names: &names,
+            entries: Entries::default(),
+        };
+        write_private(&dir, &names.pid, &mut pending.entries.pid, b"fixture").unwrap();
+        write_private(&dir, &names.token, &mut pending.entries.token, b"fixture").unwrap();
+        let bound = UnixSocket::new_stream().unwrap();
+        bound.bind(&socket).unwrap();
+
+        // A writer outside the lock replaces the node between bind and verification.
+        fs::remove_file(&socket).unwrap();
+        fs::write(&socket, "replacement").unwrap();
+        assert!(pending.listen(bound).is_err());
+        drop(pending);
+        assert_eq!(fs::read_to_string(socket).unwrap(), "replacement");
+        assert!(!token.exists());
+        assert!(!pid.exists());
+    }
+
+    #[test]
+    fn a_zombie_leader_alone_does_not_prove_the_whole_process_exited() {
+        for (state, threads, exited) in [
+            ("Z", "1", true),
+            ("X", "1", true),
+            ("Z", "2", false),
+            ("Z", "?", false),
+            ("T", "1", false),
+            ("?", "1", false),
+        ] {
+            let stat = format!(
+                "42 (cmd) {state} 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 {threads} 21 22222 23"
+            );
+            assert_eq!(proc_stat(stat.as_bytes()).unwrap().exited, exited, "{stat}");
+        }
+    }
+
     #[test]
     fn parses_start_time_after_last_parenthesis_at_field_22() {
         let stat = b"42 (command\xff) has (spaces) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22222 23";
-        assert_eq!(proc_start_time(stat), Some(22222));
-        assert_eq!(proc_start_time(b"42 (truncated) S 4 5"), None);
-        assert_eq!(
-            proc_start_time(
-                b"42 unclosed) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22222"
-            ),
-            None
+        assert_eq!(proc_stat(stat).unwrap().start, 22222);
+        assert!(proc_stat(b"42 (truncated) S 4 5").is_none());
+        assert!(
+            proc_stat(b"42 unclosed) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22222")
+                .is_none()
         );
     }
 }

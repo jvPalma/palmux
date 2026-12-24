@@ -20,6 +20,7 @@ import {
 import { configDir } from './config';
 import type { DictationConfig } from './dictate';
 import { isValidIpRule, isValidOriginRule } from './net-rules';
+import type { NtfyConfig } from './notify-ntfy';
 
 export interface AppConfig {
   /** Bind address. */
@@ -78,7 +79,18 @@ export interface AppConfig {
   selfUpdate: SelfUpdateConfig;
   /** Voice dictation. Inert until an API key is supplied. */
   dictation: DictationConfig;
+  /** Where attention is pushed. `ntfy` is absent until it has a url and a topic. */
+  notify: { ntfy?: NtfyConfig };
+  /** The address the owner reaches palmux at, which a notification opens; '' = none. */
+  publicUrl: string;
 }
+
+/** One layer's config: each may set only some of the `notify.ntfy` fields. */
+type ConfigLayer = Omit<Partial<AppConfig>, 'notify'> & {
+  notify?: { ntfy?: Partial<NtfyConfig> };
+};
+
+const NTFY_FIELDS = ['url', 'topic', 'token'] as const;
 
 // The audio default is deliberately NOT the newest flash: measured 2026-08-17,
 // gemini-3.6/3.7-flash answer 500 INTERNAL to inline audio while serving text
@@ -142,6 +154,8 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   idleTimeoutMs: 0,
   selfUpdate: { ...DEFAULT_SELF_UPDATE },
   dictation: { ...DEFAULT_DICTATION },
+  notify: {},
+  publicUrl: '',
 };
 
 export function appConfigPath(): string {
@@ -190,8 +204,33 @@ function stringList(v: unknown, label: string, valid: (s: string) => boolean): s
   return out;
 }
 
+/** The file's `notify.ntfy`. A complaint never quotes the value, which may be the token. */
+function readFileNtfy(notify: unknown): Partial<NtfyConfig> {
+  if (notify === undefined) return {};
+  if (!isRecord(notify)) {
+    console.error('palmux config: ignoring invalid notify (expected an object)');
+    return {};
+  }
+  const ntfy = notify['ntfy'];
+  if (ntfy === undefined) return {};
+  if (!isRecord(ntfy)) {
+    console.error('palmux config: ignoring invalid notify.ntfy (expected an object)');
+    return {};
+  }
+  const out: Partial<NtfyConfig> = {};
+  for (const field of NTFY_FIELDS) {
+    const value = ntfy[field];
+    if (typeof value === 'string') {
+      if (value.trim()) out[field] = value.trim();
+    } else if (value !== undefined) {
+      console.error(`palmux config: ignoring invalid notify.ntfy.${field} (expected a string)`);
+    }
+  }
+  return out;
+}
+
 /** Parse + validate the config file layer (missing/invalid fields → undefined). */
-function readConfigFile(): Partial<AppConfig> {
+function readConfigFile(): ConfigLayer {
   const path = appConfigPath();
   let raw: unknown;
   try {
@@ -203,7 +242,7 @@ function readConfigFile(): Partial<AppConfig> {
   }
   if (!isRecord(raw)) return {};
 
-  const out: Partial<AppConfig> = {};
+  const out: ConfigLayer = {};
   if (typeof raw['host'] === 'string' && raw['host']) out.host = raw['host'];
   if (typeof raw['port'] === 'number' && raw['port'] >= 1 && raw['port'] <= 65535) {
     out.port = Math.floor(raw['port']);
@@ -323,6 +362,10 @@ function readConfigFile(): Partial<AppConfig> {
     }
     out.webApps = apps;
   }
+  if (typeof raw['publicUrl'] === 'string' && raw['publicUrl'].trim()) {
+    out.publicUrl = raw['publicUrl'].trim();
+  }
+  out.notify = { ntfy: readFileNtfy(raw['notify']) };
   return out;
 }
 
@@ -348,7 +391,29 @@ function readEnv(): Partial<AppConfig> {
   if (down !== null) out.maxDownloadBytes = down;
   const idle = Number(process.env['PALMUX_IDLE_TIMEOUT_MS']);
   if (Number.isFinite(idle) && idle >= 0) out.idleTimeoutMs = Math.floor(idle);
+  const publicUrl = process.env['PALMUX_PUBLIC_URL']?.trim();
+  if (publicUrl) out.publicUrl = publicUrl;
   return out;
+}
+
+/** The ntfy env layer, per field for the same reason as dictation's below. */
+function readEnvNtfy(): Partial<NtfyConfig> {
+  const out: Partial<NtfyConfig> = {};
+  for (const field of NTFY_FIELDS) {
+    const value = process.env[`PALMUX_NTFY_${field.toUpperCase()}`]?.trim();
+    if (value) out[field] = value;
+  }
+  return out;
+}
+
+/** Nothing can be published without a url and a topic. */
+function completeNtfy({ url, topic, token }: Partial<NtfyConfig>): AppConfig['notify'] {
+  if (!url || !topic) return {};
+  if (!token) return { ntfy: { url, topic } };
+  const ntfy = { url, topic, token };
+  // `--print-config` serialises the whole config, and the token must not be printed.
+  Object.defineProperty(ntfy, 'toJSON', { value: () => ({ url, topic, token: '***' }) });
+  return { ntfy };
 }
 
 /**
@@ -394,7 +459,13 @@ function readEnvDictation(): Partial<DictationConfig> {
 /** Merge all layers. `cli` wins over env wins over the file wins over defaults. */
 export function resolveAppConfig(cli: Partial<AppConfig> = {}): AppConfig {
   const file = readConfigFile();
-  const merged: AppConfig = { ...DEFAULT_APP_CONFIG, ...file, ...readEnv(), ...cli };
+  const merged: AppConfig = {
+    ...DEFAULT_APP_CONFIG,
+    ...file,
+    ...readEnv(),
+    ...cli,
+    notify: completeNtfy({ ...file.notify?.ntfy, ...readEnvNtfy(), ...cli.notify?.ntfy }),
+  };
   merged.dictation = {
     ...DEFAULT_DICTATION,
     ...file.dictation,

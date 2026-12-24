@@ -19,7 +19,7 @@
  *             controls (Select, Input, Segmented, Button) fill that column;
  *             Switches and chevrons sit at its right edge.
  *
- * HEIGHT. Every control is `--ctl-h` (28px on desktop, 36px under the mobile
+ * HEIGHT. Every control is `--ctl-h` (24px on desktop, 36px under the mobile
  * class), and the kit draws it that tall itself. This file only makes the box
  * EXACT where the kit sets a floor (Button, Input, the Segmented's wrapper), and
  * restates nothing the kit already says (ui/scale.test.ts fails a rule that
@@ -37,7 +37,7 @@
  * MOTION: --mo-micro only (the link row's tint) with the reduced-motion escape
  * at the bottom. Nothing here animates layout.
  *
- * SPECIFICITY: every rule is prefixed `.settings-view`, and the root rule is the
+ * SPECIFICITY: every rule is scoped under `.settings-view`, and the root rule is the
  * compound `.settings-view.settings-form`, so it beats index.css's
  * `.settings-form` block whatever order the bundler emits the two files in. The
  * root keeps BOTH classes on purpose: `.drawer-settings-body .settings-form` in
@@ -82,26 +82,31 @@
 }
 
 /* ── Row ──────────────────────────────────────────────────────────────────────
-   The 44px floor is a row, not a control: 28px of control and 2 × 8px of padding
-   is exactly 44, so a row with no hint and a row with one both meet it and the
-   control stays centred in either. On a phone the 36px control makes the row 52.
+   The 40px floor is a row, not a control: 24px of control and 2 × 8px of padding
+   is exactly 40, so a row with no hint and a row with one both meet it and the
+   control stays centred in either. On a phone the 36px control makes the row 52,
+   and the floor there is 44, for a row that holds only a Switch.
 
    The hairline between rows is a border, and a border is height: the second row
-   onward would be 45px beside a first row of 44, and a Switch row (24px, no
-   control to hold it up) would stay at 44 beside them. It takes a pixel of its
-   own padding back instead. */
+   onward would be 41px beside a first row of 40. It takes a pixel of its own
+   padding back instead. */
 .settings-view .srow {
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--set-control);
   align-items: center;
   column-gap: var(--sp-3);
-  min-height: 44px;
+  min-height: 40px;
   padding: var(--sp-2) var(--sp-3);
 }
 
 .settings-view .srow + .srow {
   padding-top: calc(var(--sp-2) - 1px);
   border-top: 1px solid var(--t-surface);
+}
+
+/* Only the desktop is compact: a row holding just a Switch keeps the touch floor. */
+:root[data-mobile='true'] .settings-view .srow {
+  min-height: 44px;
 }
 
 .settings-view .srow-label {

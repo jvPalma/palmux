@@ -1,29 +1,53 @@
+import { homedir } from 'node:os';
 import { describe, it, expect, vi } from 'vitest';
-import { buildShellEnv, PtySession, spawnSession } from './pty';
-import type { PtyTransport } from './pty-transport';
+import { buildShellEnv, prepareRestoreRing, PtySession, spawnSession } from './pty';
+import { spawnTransport, type PtyTransport } from './pty-transport';
 
-function mockTransport() {
-  let onData: Parameters<PtyTransport['onData']>[0] = () => {};
-  let onExit: Parameters<PtyTransport['onExit']>[0] = () => {};
+/** By default its titles are read from its output, as for a shell this process owns. */
+function mockTransport({ reportsTitles = false } = {}) {
+  const data = new Set<Parameters<PtyTransport['onData']>[0]>();
+  const exits = new Set<Parameters<PtyTransport['onExit']>[0]>();
+  type TitleCallback = Parameters<NonNullable<PtyTransport['onTitle']>>[0];
+  const titles = new Set<TitleCallback>();
   const transport = {
     pid: 123,
-    fd: 3,
     write: vi.fn<PtyTransport['write']>(),
     resize: vi.fn<PtyTransport['resize']>(),
     kill: vi.fn<PtyTransport['kill']>(),
     onData: (cb) => {
-      onData = cb;
+      data.add(cb);
+      return () => data.delete(cb);
     },
     onExit: (cb) => {
-      onExit = cb;
+      exits.add(cb);
+      return () => exits.delete(cb);
     },
+    ...(reportsTitles
+      ? {
+          onTitle: (cb: TitleCallback) => {
+            titles.add(cb);
+            return () => titles.delete(cb);
+          },
+        }
+      : {}),
   } satisfies PtyTransport;
   return {
     transport,
-    emit: (data: string) => onData(data),
-    exit: () => onExit(0, null),
+    emit: (chunk: string) => {
+      for (const cb of data) cb(chunk);
+    },
+    exit: () => {
+      for (const cb of exits) cb(0, null);
+    },
+    title: (title: string) => {
+      for (const cb of titles) cb(title);
+    },
   };
 }
+
+/** The mode sequences a replay ends with, for a whole ring that holds no queries. */
+const syncedModes = (session: PtySession): string =>
+  session.snapshot().subarray(session.ringBytes().length).toString();
 
 const DA1 = '\x1b[c';
 const DA1_ZERO = '\x1b[0c';
@@ -153,6 +177,317 @@ describe('PtySession restore state', () => {
   });
 });
 
+describe('PtySession seeded ring', () => {
+  const BLOCK = 64 * 1024;
+  const ring = Buffer.concat([...'abcdefgh'].map((c) => Buffer.alloc(BLOCK, c)));
+
+  it('keeps all but its oldest 64 KiB when the first live byte overflows it', () => {
+    const { transport, emit } = mockTransport();
+    const session = new PtySession({ transport, cols: 80, rows: 24, ring });
+    expect(session.ringBytes().equals(ring)).toBe(true);
+    emit('x');
+    const kept = Buffer.concat([ring.subarray(BLOCK), Buffer.from('x')]);
+    expect(session.ringBytes().equals(kept)).toBe(true);
+  });
+
+  it('keeps only the newest bytes of a seed over its limit, as a trimmed ring', () => {
+    const { transport } = mockTransport();
+    const seed = Buffer.concat([ring, Buffer.from('cut line\nkept\n')]);
+    const scrollbackBytes = 10;
+    const session = new PtySession({ transport, cols: 80, rows: 24, ring: seed, scrollbackBytes });
+    expect(session.ringBytes().toString()).toBe('line\nkept\n');
+    expect(session.snapshot().toString()).toBe('kept\n');
+  });
+
+  it('holds nothing of the buffer it was seeded from', () => {
+    const { transport } = mockTransport();
+    const seed = Buffer.from(ring);
+    const session = new PtySession({ transport, cols: 80, rows: 24, ring: seed });
+    seed.fill('z');
+    expect(session.ringBytes().equals(ring)).toBe(true);
+  });
+});
+
+describe('PtySession sequences cut between chunks', () => {
+  const create = (init: { ring?: Buffer; title?: string; modes?: [number, boolean][] } = {}) => {
+    const mock = mockTransport();
+    const session = new PtySession({ transport: mock.transport, cols: 80, rows: 24, ...init });
+    const titled = vi.fn();
+    session.onTitle(titled);
+    return { ...mock, session, titled };
+  };
+
+  it.each([
+    ['BEL', '\x1b]0;hello\x07\x1b[?1000;1006h', '\x1b[?1000h\x1b[?1006h'],
+    ['ST', '\x1b]2;hello\x1b\\\x1b[?1006;1000h', '\x1b[?1006h\x1b[?1000h'],
+  ])('applies a %s title and a mode set cut at any point, once', (_name, stream, modes) => {
+    for (let cut = 1; cut < stream.length; cut++) {
+      const { session, emit, titled } = create();
+      emit(stream.slice(0, cut));
+      emit(stream.slice(cut));
+      expect({ cut, title: session.title, calls: titled.mock.calls }).toEqual({
+        cut,
+        title: 'hello',
+        calls: [['hello']],
+      });
+      expect(syncedModes(session)).toBe(modes);
+    }
+  });
+
+  it('applies a mode reset cut in two', () => {
+    const { session, emit } = create();
+    emit('\x1b[?1000h');
+    emit('\x1b[?10');
+    emit('00l');
+    expect(syncedModes(session)).toBe('\x1b[?1000l');
+  });
+
+  it('keeps a sequence over as many chunks as it takes', () => {
+    const { session, emit, titled } = create();
+    for (const char of '\x1b]0;hello\x1b\\\x1b[?1000h') emit(char);
+    expect(titled.mock.calls).toEqual([['hello']]);
+    expect(syncedModes(session)).toBe('\x1b[?1000h');
+  });
+
+  it.each([
+    ['x'.repeat(252), true],
+    ['x'.repeat(253), false],
+    ['é'.repeat(126), true],
+    ['é'.repeat(127), false],
+  ])('holds at most 256 bytes of a cut sequence (%#)', (name, held) => {
+    const { session, emit } = create();
+    emit(`\x1b]0;${name}`);
+    emit('\x07');
+    expect(session.title).toBe(held ? name : '');
+  });
+
+  it('does not apply a finished sequence again with the next chunk', () => {
+    const { session, emit, titled } = create();
+    emit('\x1b]0;first\x07');
+    emit('\x1b]0;second\x07');
+    emit('more output');
+    expect(session.title).toBe('second');
+    expect(titled.mock.calls).toEqual([['first'], ['second']]);
+  });
+
+  it('finishes a mode reset the seeded ring cut short', () => {
+    const { session, emit } = create({
+      ring: Buffer.from('ready\r\n\x1b[?1000'),
+      modes: [[1000, true]],
+    });
+    emit('l');
+    expect(syncedModes(session)).toBe('\x1b[?1000l');
+  });
+
+  it('finishes a title the seeded ring cut short', () => {
+    const { session, emit } = create({ ring: Buffer.from('ready\r\n\x1b]0;ca') });
+    emit('fé\x07');
+    expect(session.title).toBe('café');
+  });
+
+  it('takes nothing that was already complete from the seeded ring', () => {
+    const { session, emit, titled } = create({
+      ring: Buffer.from('\x1b]0;old\x07\x1b[?1000h'),
+      title: 'current',
+      modes: [[1000, false]],
+    });
+    emit('after');
+    expect(session.title).toBe('current');
+    expect(titled).not.toHaveBeenCalled();
+    expect(syncedModes(session)).toBe('\x1b[?1000l');
+  });
+});
+
+describe('PtySession transport titles', () => {
+  it('applies a title the transport reports, once per change', () => {
+    const { transport, title } = mockTransport({ reportsTitles: true });
+    const session = new PtySession({ transport, cols: 80, rows: 24 });
+    const titled = vi.fn();
+    session.onTitle(titled);
+    title('host');
+    title('host');
+    expect(session.title).toBe('host');
+    expect(titled.mock.calls).toEqual([['host']]);
+  });
+
+  it.each([
+    ['cuts a long one', 'x'.repeat(1024), 'x'.repeat(1023)],
+    ['drops control characters', 'a\tb', 'ab'],
+  ])('announces a title once when the transport %s', (_name, printed, reported) => {
+    const { transport, emit, title } = mockTransport({ reportsTitles: true });
+    const session = new PtySession({ transport, cols: 80, rows: 24 });
+    const titled = vi.fn();
+    session.onTitle(titled);
+    emit(`\x1b]0;${printed}\x07`);
+    title(reported);
+    emit('more output');
+    expect(session.title).toBe(reported);
+    expect(titled.mock.calls).toEqual([[reported]]);
+  });
+});
+
+describe('PtySession that has ended', () => {
+  it('tells a client that attaches afterwards', () => {
+    const { transport, emit, exit } = mockTransport();
+    const session = new PtySession({ transport, cols: 80, rows: 24 });
+    emit('bye');
+    exit();
+    const told = vi.fn();
+    session.attach({}, '', vi.fn(), told, vi.fn());
+    expect(told.mock.calls).toEqual([[0, null]]);
+  });
+});
+
+describe('PtySession dispose', () => {
+  it.each([false, true])('goes deaf and leaves the shell running (titles: %s)', (reportsTitles) => {
+    vi.useFakeTimers();
+    try {
+      const { transport, emit, exit, title } = mockTransport({ reportsTitles });
+      const session = new PtySession({
+        transport,
+        cols: 80,
+        rows: 24,
+        restoreCommand: 'echo never',
+        answerDa1: true,
+      });
+      const onData = vi.fn();
+      const onExit = vi.fn();
+      const exited = vi.fn();
+      const titled = vi.fn();
+      session.attach({}, 'k', onData, onExit, () => {});
+      session.onExit(exited);
+      session.onTitle(titled);
+
+      session.dispose();
+      emit(`\x1b]0;late\x07\x1b[?1000h${DA1}`);
+      title('later');
+      exit();
+      vi.advanceTimersByTime(400);
+
+      for (const listener of [onData, onExit, exited, titled]) {
+        expect(listener).not.toHaveBeenCalled();
+      }
+      expect(session.ringBytes()).toHaveLength(0);
+      expect(session.snapshot()).toHaveLength(0);
+      expect(session.title).toBe('');
+      expect(session.alive).toBe(true);
+      // Neither the restore command nor a DA1 answer.
+      expect(transport.write).not.toHaveBeenCalled();
+      expect(transport.kill).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does nothing more with a chunk whose title made a listener drop it', () => {
+    const { transport, emit } = mockTransport();
+    const session = new PtySession({ transport, cols: 80, rows: 24, answerDa1: true });
+    const onData = vi.fn();
+    const nextTitled = vi.fn();
+    session.attach(
+      {},
+      'k',
+      onData,
+      () => {},
+      () => {},
+    );
+    let atDispose: Buffer | undefined;
+    session.onTitle(() => {
+      session.dispose();
+      atDispose = session.snapshot();
+    });
+    session.onTitle(nextTitled);
+
+    emit(`\x1b]0;bye\x07\x1b[?1000h${DA1}`);
+
+    expect(session.title).toBe('bye');
+    expect(session.snapshot()).toEqual(atDispose);
+    for (const listener of [onData, nextTitled, transport.write]) {
+      expect(listener).not.toHaveBeenCalled();
+    }
+  });
+
+  it('announces an exit to nobody else once a listener drops it', () => {
+    const { transport, exit } = mockTransport();
+    const session = new PtySession({ transport, cols: 80, rows: 24 });
+    const nextExited = vi.fn();
+    session.attach(
+      {},
+      'k',
+      () => {},
+      () => session.dispose(),
+      () => {},
+    );
+    session.onExit(nextExited);
+    exit();
+    expect(nextExited).not.toHaveBeenCalled();
+  });
+});
+
+describe('PtyTransport unsubscribe', () => {
+  it('stops calling a listener of a spawned shell', async () => {
+    const transport = spawnTransport('/bin/sh', [], {
+      cols: 80,
+      rows: 24,
+      cwd: homedir(),
+      env: buildShellEnv(),
+    });
+    try {
+      const gone = vi.fn();
+      const goneExit = vi.fn();
+      transport.onData(gone)();
+      transport.onExit(goneExit)();
+      let seen = '';
+      transport.onData((chunk) => {
+        seen += chunk;
+      });
+      const exited = new Promise<void>((resolve) => {
+        transport.onExit(() => resolve());
+      });
+      transport.write('exit\n');
+      await exited;
+      expect(seen).toContain('exit');
+      expect(gone).not.toHaveBeenCalled();
+      expect(goneExit).not.toHaveBeenCalled();
+    } finally {
+      transport.kill();
+    }
+  }, 5000);
+});
+
+const restored = (text: string): Buffer => prepareRestoreRing(Buffer.from(text));
+
+describe('prepareRestoreRing with a byte limit', () => {
+  it('leaves a ring that fits as it is', () => {
+    const ring = Buffer.from('one\r\ntwo\r\n');
+    const whole = prepareRestoreRing(ring);
+    expect(prepareRestoreRing(ring, whole.length)).toEqual(whole);
+  });
+
+  it('keeps the newest bytes from a line boundary, marker included in the limit', () => {
+    const ring = Buffer.from('first line\nsecond line\nthird line\n');
+    const newest = restored('third line\n');
+    // Three bytes to spare hold only a fragment of the second line.
+    expect(prepareRestoreRing(ring, newest.length + 3)).toEqual(newest);
+  });
+
+  it('keeps a line the cut falls exactly on', () => {
+    const newest = restored('second line\n');
+    const ring = Buffer.from('first line\nsecond line\n');
+    expect(prepareRestoreRing(ring, newest.length)).toEqual(newest);
+  });
+
+  it('keeps the newest bytes of a line longer than the limit', () => {
+    const newest = restored('xxxxxxxend');
+    const ring = Buffer.from(`${'x'.repeat(100)}end`);
+    expect(prepareRestoreRing(ring, newest.length)).toEqual(newest);
+  });
+
+  it('is empty when the limit leaves no room beside the marker', () => {
+    expect(prepareRestoreRing(Buffer.from('text\n'), 4)).toHaveLength(0);
+  });
+});
+
 describe('buildShellEnv', () => {
   it('strips multiplexer context so the shell is not seen as nested', () => {
     const env = buildShellEnv({
@@ -181,6 +516,22 @@ describe('buildShellEnv', () => {
     expect(env['TERM']).toBe('xterm-256color');
     expect(env['COLORTERM']).toBe('truecolor');
     expect(env['TERM_PROGRAM']).toBe('palmux');
+  });
+
+  it('names the terminal by its tab id and its generation', () => {
+    const env = buildShellEnv({}, undefined, '3', '0a1b2c3d');
+    expect(env['PALMUX_TAB_ID']).toBe('3');
+    expect(env['PALMUX_TAB_GEN']).toBe('0a1b2c3d');
+  });
+
+  it('never passes on the terminal a server was itself started from', () => {
+    const inherited = { PALMUX_TAB_ID: '7', PALMUX_TAB_GEN: 'ffffffff' };
+    const unnamed = buildShellEnv(inherited);
+    expect(unnamed).not.toHaveProperty('PALMUX_TAB_ID');
+    expect(unnamed).not.toHaveProperty('PALMUX_TAB_GEN');
+    const named = buildShellEnv(inherited, undefined, '3');
+    expect(named['PALMUX_TAB_ID']).toBe('3');
+    expect(named).not.toHaveProperty('PALMUX_TAB_GEN');
   });
 
   it('does not mutate the source environment object', () => {
@@ -240,13 +591,25 @@ describe('PtySession', () => {
       let evictedFirst = false;
       let evictedSecond = false;
 
-      session.attach({}, 'k1', (d) => first.push(d), noop, () => {
-        evictedFirst = true;
-      });
+      session.attach(
+        {},
+        'k1',
+        (d) => first.push(d),
+        noop,
+        () => {
+          evictedFirst = true;
+        },
+      );
       const sawOutput = new Promise<void>((resolve) => {
-        session.attach({}, 'k2', () => resolve(), noop, () => {
-          evictedSecond = true;
-        });
+        session.attach(
+          {},
+          'k2',
+          () => resolve(),
+          noop,
+          () => {
+            evictedSecond = true;
+          },
+        );
       });
 
       expect(evictedFirst).toBe(true); // the newcomer took the session

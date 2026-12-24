@@ -69,6 +69,8 @@ const PLANNED = [
   'git-branch',
   'undo',
   'comment',
+  // The rail's sidebar toggle.
+  'sidebar',
 ];
 
 // The solid glyphs: status marks that must not read as outlines. Everything else is
@@ -114,6 +116,15 @@ describe('the source-control glyphs', () => {
 
   it('keeps Undo apart from Back, the hook arrow that means "up a level"', () => {
     expect(shapes('undo')).not.toBe(shapes('back'));
+  });
+});
+
+describe('the sidebar glyph', () => {
+  // The split glyph is the same frame with its line in the middle: two panes, not a side column.
+  it('is drawn, and is not another icon’s shape', () => {
+    const own = shapes('sidebar');
+    expect(own).toBeTruthy();
+    expect(ICON_NAMES.filter((n) => n !== 'sidebar' && shapes(n) === own)).toEqual([]);
   });
 });
 

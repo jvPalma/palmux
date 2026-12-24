@@ -26,7 +26,13 @@ export type HostSession = SessionIdentity &
   };
 
 export type ServerMsg =
-  | { type: 'hello'; token: string; protocol: typeof PTY_HOST_PROTOCOL }
+  | {
+      type: 'hello';
+      token: string;
+      protocol: typeof PTY_HOST_PROTOCOL;
+      owner: string;
+      reconnect: boolean;
+    }
   | (SessionIdentity &
       Size & {
         type: 'spawn';
@@ -34,6 +40,7 @@ export type ServerMsg =
         cwd: string;
         env: Record<string, string>;
         restoreRingBytes: number;
+        restoreCommand?: string;
       })
   | (SessionIdentity & Size & { type: 'resize' })
   | (SessionIdentity & { type: 'close' })
@@ -42,7 +49,7 @@ export type ServerMsg =
   | { type: 'shutdown' };
 
 export type HostMsg =
-  | { type: 'welcome'; protocol: number; sessions: HostSession[] }
+  | { type: 'welcome'; protocol: number; scrollbackBytes?: number; sessions: HostSession[] }
   | (SessionIdentity & { type: 'ringEnd' })
   | { type: 'ready' }
   | (SessionIdentity & { type: 'spawned'; pid: number; cwdFallback: boolean })
@@ -57,11 +64,12 @@ export type HostMsg =
       error: 'source not live' | 'id in use';
     });
 
-// A reader must let the handshake distinguish a foreign version from a malformed hello.
+// A reader must let the handshake distinguish a foreign version from a malformed hello,
+// so the fields of this protocol are optional in the type and required by the codec.
 export type ControlMsg =
   | Exclude<ServerMsg, { type: 'hello' }>
   | HostMsg
-  | { type: 'hello'; token: string; protocol: number };
+  | { type: 'hello'; token: string; protocol: number; owner?: string; reconnect?: boolean };
 
 function checkFrameLength(length: number): void {
   if (length < 1 || length > MAX_FRAME_LENGTH)
@@ -248,6 +256,16 @@ function bool(value: unknown, field: string): boolean {
   return typeof value === 'boolean' ? value : invalidField(field);
 }
 
+function ownerId(value: unknown): string {
+  return typeof value === 'string' && /^[0-9a-f]{16}$/.test(value) ? value : invalidField('owner');
+}
+
+// The host types it into a shell, where a control character ends or rewrites the line.
+function commandLine(value: unknown): string {
+  const line = text(value, 'restoreCommand');
+  return /[\x00-\x1f\x7f]/.test(line) ? invalidField('restoreCommand') : line;
+}
+
 function readId(value: unknown, field = 'id'): string {
   idBytes(value, field);
   return value as string;
@@ -300,8 +318,19 @@ function controlMessage(value: unknown): ControlMsg {
   const msg = object(value, 'message');
   const { type } = msg;
   switch (type) {
-    case 'hello':
-      return { type, token: text(msg.token, 'token'), protocol: number(msg.protocol, 'protocol') };
+    case 'hello': {
+      const protocol = number(msg.protocol, 'protocol');
+      const current = protocol === PTY_HOST_PROTOCOL;
+      return {
+        type,
+        token: text(msg.token, 'token'),
+        protocol,
+        ...(current || msg.owner !== undefined ? { owner: ownerId(msg.owner) } : {}),
+        ...(current || msg.reconnect !== undefined
+          ? { reconnect: bool(msg.reconnect, 'reconnect') }
+          : {}),
+      };
+    }
     case 'spawn':
       return {
         type,
@@ -318,6 +347,9 @@ function controlMessage(value: unknown): ControlMsg {
           0,
           Number.MAX_SAFE_INTEGER,
         ),
+        ...(msg.restoreCommand === undefined
+          ? {}
+          : { restoreCommand: commandLine(msg.restoreCommand) }),
       };
     case 'resize':
       return { type, ...identity(msg), ...size(msg) };
@@ -335,12 +367,24 @@ function controlMessage(value: unknown): ControlMsg {
       }
       return { type, ...identity(msg), newId: readId(msg.newId, 'newId'), error };
     }
-    case 'welcome':
+    case 'welcome': {
+      const protocol = number(msg.protocol, 'protocol');
       return {
         type,
-        protocol: number(msg.protocol, 'protocol'),
+        protocol,
+        ...(protocol === PTY_HOST_PROTOCOL || msg.scrollbackBytes !== undefined
+          ? {
+              scrollbackBytes: integer(
+                msg.scrollbackBytes,
+                'scrollbackBytes',
+                0,
+                Number.MAX_SAFE_INTEGER,
+              ),
+            }
+          : {}),
         sessions: list(msg.sessions, 'sessions').map(session),
       };
+    }
     case 'spawned':
       return {
         type,

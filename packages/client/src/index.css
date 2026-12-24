@@ -56,7 +56,7 @@
   --r-2: 6px;
   --r-3: 10px;
   --r-pill: 999px;
-  --ctl-h: 28px;
+  --ctl-h: 24px;
   /* The gap between a group cluster's frame and its pills. Declared here as well as on the strip
      rule below because `--group-strip-h` (on `.content-area`) is built from it, and a custom
      property resolves where it is USED: the content area is not inside a strip. */

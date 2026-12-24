@@ -547,8 +547,8 @@ const GroupSection = ({
   // Rows are `--scm-row-h` tall (24px on a desktop and on a phone), so they are measured
   // rather than assumed; the default only sizes the scrollbar until they are.
   const rowHeight = useDynamicRowHeight({ defaultRowHeight: 24 });
-  // The header takes the kit's small step on a desktop and its extra-small step on a phone,
-  // so it is no taller than the rows it heads (24px either way).
+  // The header and its button take the kit's default size on a desktop and its extra-small step
+  // on a phone, so neither is taller than the rows they head (24px either way).
   const compact = useMobileLayer();
   const listRef = useListRef(null);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(
@@ -642,12 +642,12 @@ const GroupSection = ({
         </>
       }
       storageKey={`palmux-scm-group-${id}`}
-      size={compact ? 'xs' : 'sm'}
+      size={compact ? 'xs' : 'md'}
       actions={
         onOpenReview && (
           <IconButton
             label="Open review"
-            size={compact ? 'xs' : 'sm'}
+            size={compact ? 'xs' : 'md'}
             data-testid={`scm-open-review-${id}`}
             // A conflicted file is reviewed in Changes, so the merge group opens that review.
             {...pressMove(() => onOpenReview(id === 'staged' ? 'staged' : 'changes'))}

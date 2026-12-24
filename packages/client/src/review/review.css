@@ -20,7 +20,7 @@
  * the same numbers for the CSS that has to fit inside them. They are written from
  * the `--sp-*` scale, not as bare pixels, because a custom property is a declaration
  * `scale.test.ts` cannot see: spelled from the scale they cannot be off it. They are
- * not `--ctl-h`, which is 28px on a desktop and 36px on a phone, because the list's
+ * not `--ctl-h`, which is 24px on a desktop and 36px on a phone, because the list's
  * geometry is a number JavaScript must know and a class-dependent length would have to
  * be measured. `review-css.test.ts` resolves each one and holds it equal to its twin:
  * a row drawn taller than it was sized overlaps the next.

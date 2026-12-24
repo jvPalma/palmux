@@ -45,6 +45,8 @@ interface UseTabGroupsOptions {
   fullTabsRef?: MutableRefObject<TabMeta[]>;
   dirtyRef: MutableRefObject<{ [id: string]: boolean }>;
   wsRef: MutableRefObject<WsClient | null>;
+  /** The window's one way to kill a tab: what it holds for that tab goes with the kill. */
+  sendKill: (id: string) => void;
   showToast: (msg: string) => void;
 }
 
@@ -74,6 +76,7 @@ export function useTabGroups({
   fullTabsRef = tabsRef,
   dirtyRef,
   wsRef,
+  sendKill,
   showToast,
 }: UseTabGroupsOptions): TabGroupsApi {
   const [groups, setGroups] = useState<TabGroup[]>([]);
@@ -220,9 +223,9 @@ export function useTabGroups({
         `Close all ${members.length} tabs in this group?`,
       );
       if (!message || !window.confirm(message)) return;
-      for (const t of members) wsRef.current?.sendKill(t.id);
+      for (const t of members) sendKill(t.id);
     },
-    [tabsRef, dirtyRef, wsRef],
+    [tabsRef, dirtyRef, sendKill],
   );
 
   return {

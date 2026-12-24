@@ -10,6 +10,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FilePane } from './FilePane';
+import { htmlWrapper } from './html-preview';
 import { hasGoto, requestGoto, resetEditorGoto } from './editor-goto';
 
 const download = vi.hoisted(() => vi.fn<(path: string) => Promise<string | null>>());
@@ -716,5 +717,172 @@ describe('a viewer follows its file on disk', () => {
     await tick(30_000);
     expect(fetchMock).not.toHaveBeenCalled();
     expect(screen.getByTestId('file-pane-panel')).toBeTruthy();
+  });
+});
+
+describe('html files', () => {
+  const REPORT = '/repo/report.html';
+  const answer = (text: string, etag: string): Response =>
+    new Response(JSON.stringify({ text, etag }), { headers: { etag } });
+  const refusal = (status: number, error: string): Response =>
+    new Response(JSON.stringify({ error }), { status });
+  /** `/file` answering with whatever `next` returns at the time it is asked. */
+  const serve = (next: () => Response | Promise<Response>) => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => next());
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  };
+  const frame = () => screen.getByTestId('html-preview');
+  const drawn = (text: string) =>
+    waitFor(() => expect(frame().getAttribute('srcdoc')).toBe(htmlWrapper(text)));
+  const pane = (props: Partial<Parameters<typeof FilePane>[0]> = {}) => (
+    <FilePane path={REPORT} mode="read" onMode={() => {}} {...props} />
+  );
+
+  afterEach(() => vi.useRealTimers());
+
+  it.each([REPORT, '/repo/index.HTM'])(
+    'reads %s as the wrapper, in a frame that may only run scripts',
+    async (path) => {
+      const fetchMock = serve(() => answer('<h1>Report</h1>', '"a"'));
+      renderPane(path);
+      await drawn('<h1>Report</h1>');
+      expect(frame().getAttribute('sandbox')).toBe('allow-scripts');
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        `/file?path=${encodeURIComponent(path)}`,
+      ]);
+      expect(screen.getByTestId('file-pane-read').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('file-pane-mode-read')).not.toBeDisabled();
+      // Not a markdown document: nothing renders it as one, and nothing sizes it.
+      expect(screen.queryByTestId('mock-markdown')).toBeNull();
+      expect(screen.queryByRole('group', { name: 'Markdown font size' })).toBeNull();
+    },
+  );
+
+  it('keeps the editor as the source view', () => {
+    serve(() => answer('<p>x</p>', '"a"'));
+    renderPane(REPORT, { mode: 'edit' });
+    expect(screen.getByTestId('mock-editor')).toBeTruthy();
+    expect(screen.getByTestId('file-pane-edit').getAttribute('data-active')).toBe('true');
+    expect(screen.getByTestId('file-pane-read').getAttribute('data-active')).toBe('false');
+  });
+
+  it('asks nothing until Read is on screen', async () => {
+    const fetchMock = serve(() => answer('<p>x</p>', '"a"'));
+    const { rerender } = render(pane({ shown: false, fileEtags: true }));
+    rerender(pane({ mode: 'edit', fileEtags: true }));
+    rerender(pane({ mode: 'edit' }));
+    expect(fetchMock).not.toHaveBeenCalled();
+    rerender(pane());
+    await drawn('<p>x</p>');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  // A save made in Edit is what the next Read must show, with no ETag to ask about it.
+  it('reads again each time Read comes back without ETags, with a new frame for new text only', async () => {
+    let text = '<p>one</p>';
+    const fetchMock = serve(() => new Response(JSON.stringify({ text })));
+    const { rerender } = render(pane());
+    await drawn(text);
+    const first = frame();
+
+    rerender(pane({ mode: 'edit' }));
+    rerender(pane());
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(frame()).toBe(first);
+
+    text = '<p>two</p>';
+    rerender(pane({ mode: 'edit' }));
+    rerender(pane());
+    await drawn(text);
+    // Another element: a new srcdoc on a loaded frame can add a history entry.
+    expect(frame()).not.toBe(first);
+  });
+
+  it('follows the file with ETags while Read is shown', async () => {
+    vi.useFakeTimers();
+    let next = () => answer('<p>one</p>', '"a"');
+    const fetchMock = serve(() => next());
+    const { rerender } = render(pane({ fileEtags: true }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const first = frame();
+
+    next = () => new Response(null, { status: 304 });
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(fetchMock.mock.calls[1]?.[1]?.headers).toEqual({ 'if-none-match': '"a"' });
+    expect(frame()).toBe(first);
+
+    next = () => answer('<p>two</p>', '"b"');
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(frame().getAttribute('srcdoc')).toBe(htmlWrapper('<p>two</p>'));
+
+    const asked = fetchMock.mock.calls.length;
+    rerender(pane({ fileEtags: true, shown: false }));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(fetchMock).toHaveBeenCalledTimes(asked);
+  });
+
+  it('keeps the drawn report when a later read is refused', async () => {
+    let next = () => answer('<p>one</p>', '"a"');
+    const fetchMock = serve(() => next());
+    const { rerender } = render(pane());
+    await drawn('<p>one</p>');
+
+    next = () => refusal(404, 'not found');
+    rerender(pane({ mode: 'edit' }));
+    rerender(pane());
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(frame().getAttribute('srcdoc')).toBe(htmlWrapper('<p>one</p>'));
+    expect(screen.queryByTestId('html-preview-error')).toBeNull();
+  });
+
+  it.each([
+    ['the server’s reason', () => refusal(404, 'not found'), 'not found'],
+    [
+      'a dropped connection',
+      () => Promise.reject(new TypeError('offline')),
+      'could not read the file',
+    ],
+  ])('says why nothing is drawn: %s', async (_name, respond, message) => {
+    serve(respond);
+    renderPane(REPORT);
+    expect((await screen.findByTestId('html-preview-error')).textContent).toBe(message);
+    expect(screen.queryByTestId('html-preview')).toBeNull();
+  });
+
+  it('says a first read with ETags was dropped, and draws the file once a check reads it', async () => {
+    vi.useFakeTimers();
+    let next = (): Response | Promise<Response> => Promise.reject(new TypeError('offline'));
+    serve(() => next());
+    render(pane({ fileEtags: true }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByTestId('html-preview-error').textContent).toBe('could not read the file');
+
+    next = () => answer('<p>one</p>', '"a"');
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(frame().getAttribute('srcdoc')).toBe(htmlWrapper('<p>one</p>'));
+    expect(screen.queryByTestId('html-preview-error')).toBeNull();
+
+    next = () => Promise.reject(new TypeError('offline'));
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(frame().getAttribute('srcdoc')).toBe(htmlWrapper('<p>one</p>'));
+  });
+
+  it('draws the file the pane moved to, not a late answer about the one it left', async () => {
+    let release: (res: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const fetchMock = vi.fn(async (url: string) =>
+      url.includes('report') ? held : answer('<p>other</p>', '"o"'),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { rerender } = render(pane());
+    rerender(pane({ path: '/repo/other.html' }));
+    await drawn('<p>other</p>');
+    await act(async () => release(answer('<p>late</p>', '"l"')));
+    expect(frame().getAttribute('srcdoc')).toBe(htmlWrapper('<p>other</p>'));
   });
 });

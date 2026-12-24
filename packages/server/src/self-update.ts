@@ -23,6 +23,7 @@ import { APP_VERSION } from './version';
 export type UpdateOutcome =
   | 'disabled'
   | 'source-deployment'
+  | 'in-progress'
   | 'up-to-date'
   | 'no-release'
   | 'rejected-checksum'
@@ -132,13 +133,18 @@ const firstToken = (text: string): string => text.trim().split(/\s+/)[0] ?? '';
 export function createUpdater(
   cfg: SelfUpdateConfig,
   deps: UpdateDeps,
-  opts: { entry?: string } = {},
+  opts: {
+    entry?: string;
+    /** Called for each bundle staged, whether a boot or a scheduled check staged it. */
+    onStaged?: () => void;
+  } = {},
 ): { checkNow(): Promise<UpdateOutcome>; start(): void; stop(): void } {
   const entry = opts.entry ?? process.argv[1] ?? '';
   let timer: ReturnType<typeof setInterval> | null = null;
   let lastCheckAt = 0;
+  let checking = false;
 
-  const checkNow = async (): Promise<UpdateOutcome> => {
+  const runCheck = async (): Promise<UpdateOutcome> => {
     lastCheckAt = deps.now();
     if (!cfg.enabled) return 'disabled';
     if (isSourceDeployment(entry)) return 'source-deployment';
@@ -206,13 +212,32 @@ export function createUpdater(
     }
   };
 
+  const checkNow = async (): Promise<UpdateOutcome> => {
+    // Staging again before the health-check has answered would replace the bundle kept for the
+    // rollback with one nothing has validated.
+    if (checking) return 'in-progress';
+    checking = true;
+    try {
+      const outcome = await runCheck();
+      // Outside runCheck's catch: a fault in the caller's restart must not reach
+      // the clients as a failed update.
+      if (outcome === 'staged') opts.onStaged?.();
+      return outcome;
+    } finally {
+      checking = false;
+    }
+  };
+
   const start = (): void => {
     if (!cfg.enabled || timer) return;
     const every = clampIntervalMs(cfg.intervalHours);
     timer = setInterval(() => {
       // Something already polled recently (a manual check) — skip this tick.
       if (deps.now() - lastCheckAt < every / 2) return;
-      void checkNow();
+      // Nobody awaits a scheduled check, so its fault ends here, not as an unhandled rejection.
+      checkNow().catch((error: unknown) => {
+        console.error(`self-update: the scheduled check failed: ${String(error)}`);
+      });
     }, every);
     timer.unref();
   };

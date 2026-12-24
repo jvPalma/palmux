@@ -944,7 +944,7 @@ describe('context menu structure', () => {
   // The mobile long-press sheet reuses `.tab-menu-item` for its group rows. The
   // desktop sizing is scoped under `.tab-menu`, so it only reaches the sheet if
   // the sheet is ever rendered inside one — which would give a touch target the
-  // 28px desktop height.
+  // 24px desktop height.
   it("never puts the mobile sheet's rows under a .tab-menu ancestor", () => {
     render(
       <TabSheet
@@ -1016,8 +1016,8 @@ describe('context menu stylesheet', () => {
       return out;
     };
 
-    it('is 28px on a desktop: the control height the item sizes itself from', () => {
-      expect(atRest(':root').get('--ctl-h')).toBe('28px');
+    it('is 24px on a desktop: the control height the item sizes itself from', () => {
+      expect(atRest(':root').get('--ctl-h')).toBe('24px');
     });
 
     it('keeps the batch-1 entrance: micro tier, from the pointer corner, off under reduced motion', () => {
@@ -1086,7 +1086,7 @@ describe('context menu stylesheet', () => {
     });
 
     // The base rule is the sheet's, and it must stay free of anything that would
-    // make a touch row 28px: that is the whole reason the desktop row is scoped.
+    // make a touch row 24px: that is the whole reason the desktop row is scoped.
     it('leaves the unscoped row as the sheet needs it', () => {
       const base = atRest('.tab-menu-item');
       expect([...base.keys()].filter((k) => /height|display|gap|white-space/.test(k))).toEqual([]);
@@ -2242,5 +2242,90 @@ describe('what a tab drag carries', () => {
   it('is decided by the tab dragged, not by another tab’s unsaved text', () => {
     const setData = start({ '0': true });
     expect(setData.mock.calls).toEqual([[TAB_DND_TYPE, '2']]);
+  });
+});
+
+describe('attention mark', () => {
+  const MARKED: TabMeta[] = [
+    {
+      id: '0',
+      kind: 'terminal',
+      title: 'claude',
+      attention: { state: 'waiting', message: 'Permission: Bash' },
+    },
+    { id: '1', kind: 'terminal', title: 'build', color: 'red', attention: { state: 'done' } },
+    { id: '2', kind: 'terminal', title: 'tests', attention: { state: 'working' } },
+    { id: '3', kind: 'terminal', title: 'idle' },
+  ];
+  const pill = (id: string) => screen.getByTestId(`session-tab-${id}`);
+  const markIn = (id: string) => pill(id).querySelector('[data-testid="attention-mark"]');
+
+  it('marks the pills that need a look, with a label that includes the message', () => {
+    renderTabs({ tabs: MARKED });
+    expect(markIn('0')).toHaveAccessibleName('Waiting: Permission: Bash');
+    expect(markIn('1')).toHaveAccessibleName('Done');
+    expect(markIn('2')).toBeNull();
+    expect(markIn('3')).toBeNull();
+    // The pill takes its name from its content, so the message is read out with the tab.
+    expect(screen.getByRole('tab', { name: /Permission: Bash/ })).toBe(pill('0'));
+  });
+
+  it('is its own element beside the colour bar, and leaves the pill as it was', () => {
+    renderTabs({ tabs: MARKED, current: '1' });
+    const bar = pill('1').querySelector('.ctab-dot');
+    expect(bar).not.toBeNull();
+    expect(markIn('1')).not.toBe(bar);
+    expect(markIn('1')).not.toHaveClass('ctab-dot');
+    expect(pill('1').className).toBe('ctab active');
+    expect(pill('0').className).toBe('ctab');
+  });
+});
+
+describe('show as chat', () => {
+  const TERMINALS: TabMeta[] = [TABS[0]!, { id: '3', kind: 'terminal' }];
+  const open = (id: string) => fireEvent.contextMenu(screen.getByTestId(`session-tab-${id}`));
+  const item = () => screen.getByTestId('menu-chat');
+  const itemIcon = () => item().querySelector('svg')?.innerHTML;
+
+  it('leads the layout group for a terminal, toggles that tab and closes the menu', () => {
+    const onToggleChat = vi.fn();
+    renderTabs({ onToggleChat, onSplit: vi.fn() });
+    open('0');
+    expect(item()).toHaveTextContent('Show as chat');
+    expect(itemIcon()).toBe(iconPaths('comment'));
+    const order = [...screen.getByTestId('tab-menu').children].map(
+      (c) => (c as HTMLElement).dataset['testid'],
+    );
+    expect(order.slice(0, 4)).toEqual([
+      'menu-rename',
+      'tab-menu-sep',
+      'menu-chat',
+      'menu-split-right',
+    ]);
+
+    fireEvent.click(item());
+    expect(onToggleChat).toHaveBeenCalledWith('0');
+    expect(screen.queryByTestId('tab-menu')).toBeNull();
+  });
+
+  it('offers the way back on the tab that is shown as chat, and on no other', () => {
+    renderTabs({ tabs: TERMINALS, chatOn: new Set(['0']), onToggleChat: vi.fn() });
+    open('0');
+    expect(item()).toHaveTextContent('Show terminal');
+    expect(itemIcon()).toBe(iconPaths('terminal'));
+    open('3');
+    expect(item()).toHaveTextContent('Show as chat');
+  });
+
+  it.each(['1', '2'])('has no item for tab %s, which is not a terminal', (id) => {
+    renderTabs({ onToggleChat: vi.fn() });
+    open(id);
+    expect(screen.queryByTestId('menu-chat')).toBeNull();
+  });
+
+  it('has no item without a handler', () => {
+    renderTabs({ chatOn: new Set(['0']) });
+    open('0');
+    expect(screen.queryByTestId('menu-chat')).toBeNull();
   });
 });

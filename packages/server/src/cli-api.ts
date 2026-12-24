@@ -94,6 +94,8 @@ export interface CliStatusResult {
   version: string;
   /** Null: no palmux terminal is on the tty. Absent: the request named no tty. */
   terminal?: { id: string; window: string | null; attached: boolean } | null;
+  /** Where the shells run. Absent from an older server, and while a new one looks for its host. */
+  ptyHost?: { mode: 'process'; pid: number } | { mode: 'in-process' };
 }
 
 /** `wait`: the files that still have an editor tab, in request order. */
@@ -409,6 +411,11 @@ export function registerCliRoutes(
 
   function status(tty: string | undefined): Outcome {
     const result: CliStatusResult = { version: APP_VERSION };
+    const host = deps.registry.hostMode();
+    if (host) {
+      result.ptyHost =
+        host.type === 'process' ? { mode: host.type, pid: host.pid } : { mode: host.type };
+    }
     if (tty !== undefined) {
       const id = deps.registry.terminalOnTty(tty);
       result.terminal =
@@ -434,6 +441,8 @@ export function registerCliRoutes(
     const appearUntil = appear ? started + Math.min(CLI_APPEAR_MS, waitMs) : started;
     const seen = new Set<string>();
     const stillOpen = (): string[] => {
+      // Its tabs are not there yet, which says nothing about the files.
+      if (!deps.registry.ready()) return paths;
       // By `fileIdentity`, the one a window matches tabs by: it shows a file's existing tab when it
       // is opened under another spelling (`…/./x` for `…/x`), so that tab is the one this file waits
       // on. A `..` is kept: after a symlink, `link/../x` is another file than `x`.
@@ -455,7 +464,7 @@ export function registerCliRoutes(
       open = stillOpen();
     }
     // A path still waiting to appear when the window ends is reported only if it did appear.
-    open = open.filter((p) => seen.has(p) || Date.now() < appearUntil);
+    if (deps.registry.ready()) open = open.filter((p) => seen.has(p) || Date.now() < appearUntil);
     const result: CliWaitResult = { open };
     return { status: 200, body: { ...result }, log: `open=${open.length}` };
   }

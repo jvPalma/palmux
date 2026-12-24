@@ -74,6 +74,29 @@ export function isWindowId(s: unknown): s is string {
   return typeof s === 'string' && WINDOW_ID_RE.test(s);
 }
 
+/** What a terminal's programs or agents last said they are doing. */
+export type AttentionState = 'none' | 'working' | 'waiting' | 'done' | 'bell';
+
+export const ATTENTION_STATES: readonly AttentionState[] = [
+  'none',
+  'working',
+  'waiting',
+  'done',
+  'bell',
+];
+
+export function isAttentionState(v: unknown): v is AttentionState {
+  return typeof v === 'string' && (ATTENTION_STATES as readonly string[]).includes(v);
+}
+
+export interface TabAttention {
+  state: AttentionState;
+  message?: string;
+}
+
+// A terminal record's generation: 8 lowercase hex characters.
+const NONCE_RE = /^[0-9a-f]{8}$/;
+
 export interface TabMeta {
   /** Numeric-string workspace id — same id space as the URL path. */
   id: string;
@@ -95,6 +118,10 @@ export interface TabMeta {
   preview?: true;
   /** Set for one broadcast on a tab that replaced this id in place; never persisted. */
   replaces?: string;
+  /** The mark nobody has looked at yet (terminal tabs only); never persisted. */
+  attention?: TabAttention;
+  /** Names which terminal this is: ids are recycled, a nonce is not. */
+  nonce?: string;
 }
 
 /**
@@ -148,6 +175,11 @@ export interface ReadyMessage {
    * guard stand on.
    */
   fileEtags?: true;
+  /**
+   * Present (`true`) when the server answers a program's primary device attributes query itself, so
+   * the browser must not. Absent on an older server, where the browser still has to answer.
+   */
+  answersDa1?: true;
 }
 
 /** Current server-persisted settings. Sent on connect and after any change. */
@@ -167,6 +199,18 @@ export interface ExitMessage {
   type: 'exit';
   code: number | null;
   signal: number | null;
+}
+
+const SPAWN_ERROR_MAX = 500;
+
+/**
+ * The shell could not be started. The tab stays, so this is not an `exit`: the pane shows the
+ * reason and offers to try again instead of reconnecting by itself. Sent on the data socket.
+ */
+export interface SpawnFailedMessage {
+  type: 'spawnFailed';
+  /** Why, as the server's host reported it; the parser cuts it to `SPAWN_ERROR_MAX`. */
+  error: string;
 }
 
 /**
@@ -353,6 +397,7 @@ export type ServerMessage =
   | SettingsMessage
   | ExtraKeysMessage
   | ExitMessage
+  | SpawnFailedMessage
   | DetachedMessage
   | DownloadMessage
   | CliOpenMessage
@@ -491,11 +536,32 @@ export interface PingMessage {
   type: 'ping';
 }
 
-/** Import a colour theme from a URL (or a bare Gogh theme name). */
+/** Cap on a pasted theme file, in UTF-8 bytes. */
+export const MAX_THEME_CONTENT_BYTES = 64 * 1024;
+
+/** Import a colour theme from a URL (or a bare Gogh theme name), or from a pasted file. */
 export interface ImportThemeMessage {
   type: 'importTheme';
   /** Whatever the user pasted — the server resolves it to a fetchable URL. */
   source: string;
+  /** A theme file's own text, at most `MAX_THEME_CONTENT_BYTES`; nothing is fetched then. */
+  content?: string;
+}
+
+/**
+ * The tabs this window shows, one per pane, and whether someone can be looking: the document is
+ * visible and has focus. The server keeps it per control socket.
+ */
+export interface ViewingMessage {
+  type: 'viewing';
+  ids: string[];
+  visible: boolean;
+}
+
+/** The user pressed a key or a pointer in the pane showing tab `id`. */
+export interface InteractMessage {
+  type: 'interact';
+  id: string;
 }
 
 /** One path's outcome in a `cliResult`. */
@@ -533,6 +599,8 @@ export type ClientMessage =
   | MoveToWindowMessage
   | WindowClosingMessage
   | CliResultMessage
+  | ViewingMessage
+  | InteractMessage
   | PingMessage;
 
 // ── Encode / decode helpers ───────────────────────────────────────────────────
@@ -561,8 +629,15 @@ function copyStrings<K extends string>(
   return out;
 }
 
+function parseTabAttention(v: unknown): TabAttention | null {
+  if (!isRecord(v) || !isAttentionState(v['state'])) return null;
+  return { state: v['state'], ...copyStrings(v, ['message']) };
+}
+
 function parseTabMeta(v: unknown): TabMeta | null {
   if (!isRecord(v) || typeof v['id'] !== 'string' || !isTabKind(v['kind'])) return null;
+  const attention = parseTabAttention(v['attention']);
+  const nonce = v['nonce'];
   return {
     id: v['id'],
     kind: v['kind'],
@@ -573,7 +648,18 @@ function parseTabMeta(v: unknown): TabMeta | null {
     ...(isWindowId(v['window']) ? { window: v['window'] } : {}),
     ...(v['preview'] === true ? { preview: true as const } : {}),
     ...(typeof v['replaces'] === 'string' ? { replaces: v['replaces'] } : {}),
+    ...(attention ? { attention } : {}),
+    ...(typeof nonce === 'string' && NONCE_RE.test(nonce) ? { nonce } : {}),
   };
+}
+
+function isThemeContent(v: unknown): v is string {
+  // A string is never shorter in bytes than in UTF-16 units, so a huge one is not encoded to see it.
+  return (
+    typeof v === 'string' &&
+    v.length <= MAX_THEME_CONTENT_BYTES &&
+    new TextEncoder().encode(v).byteLength <= MAX_THEME_CONTENT_BYTES
+  );
 }
 
 function parseTabGroups(v: unknown): TabGroup[] {
@@ -663,6 +749,7 @@ export function parseServerMessage(data: string): ServerMessage | null {
           ...(raw['scmBatchWrites'] === true ? { scmBatchWrites: true as const } : {}),
           ...(raw['fileViewers'] === true ? { fileViewers: true as const } : {}),
           ...(raw['fileEtags'] === true ? { fileEtags: true as const } : {}),
+          ...(raw['answersDa1'] === true ? { answersDa1: true as const } : {}),
         };
       }
       return null;
@@ -680,6 +767,10 @@ export function parseServerMessage(data: string): ServerMessage | null {
         code: typeof raw['code'] === 'number' ? raw['code'] : null,
         signal: typeof raw['signal'] === 'number' ? raw['signal'] : null,
       };
+    case 'spawnFailed':
+      return typeof raw['error'] === 'string' && raw['error'] !== ''
+        ? { type: 'spawnFailed', error: raw['error'].slice(0, SPAWN_ERROR_MAX) }
+        : null;
     case 'detached':
       return raw['moved'] === true ? { type: 'detached', moved: true } : { type: 'detached' };
     case 'download': {
@@ -820,8 +911,20 @@ export function parseClientMessage(data: string): ClientMessage | null {
       return typeof raw['id'] === 'string' ? { type: 'kill', id: raw['id'] } : null;
     case 'importTheme':
       return typeof raw['source'] === 'string'
-        ? { type: 'importTheme', source: raw['source'] }
+        ? {
+            type: 'importTheme',
+            source: raw['source'],
+            ...(isThemeContent(raw['content']) ? { content: raw['content'] } : {}),
+          }
         : null;
+    case 'viewing': {
+      const ids = parseTabIdList(raw['ids']);
+      return ids !== null && typeof raw['visible'] === 'boolean'
+        ? { type: 'viewing', ids, visible: raw['visible'] }
+        : null;
+    }
+    case 'interact':
+      return isTabId(raw['id']) ? { type: 'interact', id: raw['id'] } : null;
     case 'createTab':
       if (!isTabKind(raw['kind'])) return null;
       return {

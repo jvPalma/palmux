@@ -363,6 +363,17 @@ describe('runCli', () => {
     expect(none.out.at(-1)).toBe('tty     pts/3: not a palmux terminal');
   });
 
+  it.each([
+    [{ mode: 'process', pid: 4711 }, ['pty-host  pid 4711']],
+    [{ mode: 'in-process' }, ['pty-host  in-process']],
+    // An older server does not say.
+    [undefined, []],
+  ])('status says where the shells run: %j', async (ptyHost, lines) => {
+    const h = harness(newServer({ version: '1.3.0+abc1234', terminal: null, ptyHost }));
+    expect(await runCli(['status'], h.deps)).toBe(0);
+    expect(h.out.filter((line) => line.startsWith('pty-host'))).toEqual(lines);
+  });
+
   it('status still prints this version when the server is down or predates it, and exits 1', async () => {
     const down = harness(new Error('connect ECONNREFUSED 127.0.0.1:44040'));
     expect(await runCli(['status'], down.deps)).toBe(1);

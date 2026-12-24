@@ -247,7 +247,9 @@
 .ui-input {
   min-height: var(--ctl-h);
   min-width: 0;
-  padding: var(--sp-1) var(--sp-2);
+  /* No vertical padding: the line box is the inherited 1.5 (18px at this size), and padding on
+     top of it would make the box taller than the control height on a desktop. */
+  padding: 0 var(--sp-2);
   border: 1px solid var(--t-surface);
   border-radius: var(--r-2);
   background: var(--t-base);
@@ -430,8 +432,7 @@
   min-height: calc(var(--ctl-h) - var(--sp-3));
 }
 
-/* The small step, Button's own: a header that heads rows one step below the control height
-   (Source Control's groups on a desktop, 24px). */
+/* The small step, Button's own: a header that heads rows one step below the control height. */
 .ui-collapsible-trigger-sm {
   min-height: calc(var(--ctl-h) - var(--sp-1));
 }
@@ -942,4 +943,14 @@
 
 :root[data-mobile='true'] .ui-virtual-list {
   scrollbar-width: none;
+}
+
+/* ── AttentionMark ───────────────────────────────────────────────────────────
+   Geometry only: the component picks the colour. It never stretches or shrinks, so the pill or
+   row that holds it keeps its size. */
+.ui-attention {
+  flex: 0 0 auto;
+  width: var(--sp-2);
+  height: var(--sp-2);
+  border-radius: 50%;
 }

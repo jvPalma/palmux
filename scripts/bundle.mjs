@@ -14,26 +14,34 @@
 // Run it on a build machine of the SAME os/arch as the target (the .node is native).
 //
 //   node scripts/bundle.mjs [--out <dir>] [--client-out <dir>]
+//
+// Both outputs are emptied. A custom one must therefore be missing, empty, or
+// hold the .palmux-bundle marker that an earlier run left there.
 
 import { build } from 'esbuild';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   cpSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const repo = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), '..'));
 const clientDir = join(repo, 'packages', 'client');
+const defaultBin = join(repo, 'bin');
+const defaultClientDist = join(clientDir, 'dist');
+const MARKER = '.palmux-bundle';
 const nativeDir = join(repo, 'native');
 const muslTarget = 'x86_64-unknown-linux-musl';
 const ptyRoot = join(repo, 'node_modules', 'node-pty');
@@ -80,7 +88,16 @@ function outputPath(flag, args, fallback) {
   if (contains(repo, real) && real !== fallback) {
     throw new Error(`--${flag} must use its default or a directory outside the repo: ${real}`);
   }
+  if (real !== fallback && existsSync(real) && readdirSync(real).length > 0) {
+    if (!lstatSync(join(real, MARKER), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`--${flag} must be missing, empty, or hold ${MARKER}: ${real}`);
+    }
+  }
   return real;
+}
+
+function mark(dir) {
+  if (dir !== defaultBin && dir !== defaultClientDist) writeFileSync(join(dir, MARKER), '');
 }
 
 function outputPaths() {
@@ -90,8 +107,8 @@ function outputPaths() {
       'client-out': { type: 'string', multiple: true },
     },
   });
-  const bin = outputPath('out', values.out, join(repo, 'bin'));
-  const clientDist = outputPath('client-out', values['client-out'], join(clientDir, 'dist'));
+  const bin = outputPath('out', values.out, defaultBin);
+  const clientDist = outputPath('client-out', values['client-out'], defaultClientDist);
   if (contains(bin, clientDist) || contains(clientDist, bin)) {
     throw new Error('--out and --client-out must not overlap');
   }
@@ -142,6 +159,20 @@ function bundlePtyHost(bin) {
   chmodSync(host, 0o755);
 }
 
+// fonts.ts loads fontkit through createRequire, which esbuild does not follow. Left
+// alone, the bundle would run only where a node_modules above it has fontkit.
+const inlineFontkit = {
+  name: 'inline-fontkit',
+  setup({ onLoad }) {
+    onLoad({ filter: /[\\/]server[\\/]src[\\/]fonts\.ts$/ }, ({ path }) => {
+      const source = readFileSync(path, 'utf8');
+      const call = "createRequire(import.meta.url)('fontkit')";
+      if (!source.includes(call)) throw new Error(`Cannot inline fontkit: ${path} lacks ${call}`);
+      return { contents: source.replace(call, "require('fontkit')"), loader: 'ts' };
+    });
+  },
+};
+
 const { bin, clientDist } = outputPaths();
 const { version } = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8'));
 if (typeof version !== 'string' || !version)
@@ -150,18 +181,28 @@ if (typeof version !== 'string' || !version)
 // 0. Clean slate.
 rmSync(bin, { recursive: true, force: true });
 mkdirSync(bin, { recursive: true });
+// Marked at once, so a build that fails part way can be run again.
+mark(bin);
 
 // 1. Build the web client (Vite) so bin/client is fresh.
 log('building web client (vite)…');
-execFileSync(
-  'yarn',
-  ['workspace', '@palmux/client', 'vite', 'build', '--outDir', clientDist, '--emptyOutDir'],
-  {
-    cwd: repo,
-    stdio: 'inherit',
-  },
-);
-cpSync(clientDist, join(bin, 'client'), { recursive: true });
+try {
+  execFileSync(
+    'yarn',
+    ['workspace', '@palmux/client', 'vite', 'build', '--outDir', clientDist, '--emptyOutDir'],
+    {
+      cwd: repo,
+      stdio: 'inherit',
+    },
+  );
+} finally {
+  // Vite empties its output, so this one is marked afterwards, finished or not.
+  if (existsSync(clientDist)) mark(clientDist);
+}
+cpSync(clientDist, join(bin, 'client'), {
+  recursive: true,
+  filter: (src) => basename(src) !== MARKER,
+});
 
 // 2. Bundle the server to a single ESM file. node-pty's JS is inlined; its
 //    native .node is required dynamically at runtime (kept out of the bundle).
@@ -176,6 +217,7 @@ await build({
   format: 'esm',
   outfile: join(bin, 'palmux.mjs'),
   define: { __PALMUX_VERSION__: JSON.stringify(version) },
+  plugins: [inlineFontkit],
   // ESM has no require/__dirname/__filename, but the inlined node-pty CJS needs
   // all three (require to load ./build/Release/pty.node, __dirname to resolve its
   // spawn-helper path). Recreate them relative to this bundle file.

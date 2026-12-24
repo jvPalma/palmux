@@ -131,6 +131,36 @@ describe('validateConfigText — the boot parser is the authority', () => {
   });
 });
 
+describe('validateConfigText — notify and publicUrl', () => {
+  const ntfy = { url: 'https://ntfy.example', topic: 'palmux', token: 'tk_secret' };
+
+  it('accepts them, whole or left partly to the env file', () => {
+    for (const config of [
+      { notify: { ntfy }, publicUrl: 'https://palmux.example' },
+      { notify: { ntfy: { url: ntfy.url, topic: ntfy.topic } } },
+      { notify: { ntfy: { url: ntfy.url } } },
+      { notify: {}, publicUrl: '' },
+    ]) {
+      expect(validateConfigText(JSON.stringify(config))).toEqual({ ok: true });
+    }
+  });
+
+  it('refuses a value the boot path would ignore, without repeating it', () => {
+    for (const [text, name] of [
+      ['{"notify": "ntfy"}', 'notify'],
+      ['{"notify": {"ntfy": {"url": 5}}}', 'notify.ntfy.url'],
+      ['{"notify": {"ntfy": {"token": 987654}}}', 'notify.ntfy.token'],
+      ['{"publicUrl": 5}', 'publicUrl'],
+    ] as const) {
+      const res = validateConfigText(text);
+      expect(res.ok, text).toBe(false);
+      if (res.ok) continue;
+      expect(res.error).toContain(name);
+      expect(res.error).not.toContain('987654');
+    }
+  });
+});
+
 describe('readConfigText / writeConfigText', () => {
   it('reads an absent file as empty, and round-trips verbatim at 0600', () => {
     expect(readConfigText()).toEqual({ text: '', path: appConfigPath() });
@@ -176,6 +206,24 @@ describe('GET/PUT /config-file', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ restartRequired: true });
     expect(readFileSync(appConfigPath(), 'utf8')).toBe('{"port": 5001}');
+  });
+
+  it('a save keeps notify and publicUrl as they were written', async () => {
+    const text = [
+      '{',
+      '  "port": 5002,',
+      '  "publicUrl": "https://palmux.example",',
+      '  "notify": { "ntfy": { "url": "https://ntfy.example", "topic": "palmux" } }',
+      '}',
+    ].join('\n');
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/config-file',
+      headers: { 'content-type': 'application/json' },
+      payload: text,
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(readFileSync(appConfigPath(), 'utf8')).toBe(text);
   });
 
   it('PUT WRITES NOTHING when the text is invalid', async () => {

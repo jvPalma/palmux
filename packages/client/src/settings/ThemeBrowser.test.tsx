@@ -516,6 +516,43 @@ describe('ThemeBrowser controls', () => {
       expect(onImport).not.toHaveBeenCalled();
     });
 
+    const paste = (text: string): boolean =>
+      fireEvent.paste(screen.getByTestId('set-theme-import'), {
+        clipboardData: { getData: (type: string) => (type === 'text/plain' ? text : '') },
+      });
+
+    // A single-line input drops line breaks, so the file would arrive as one unreadable line.
+    it('submits pasted text with line breaks as the theme file itself, whole', async () => {
+      const onImport = vi.fn();
+      mount(controls({ onImport }));
+      const field = screen.getByTestId('set-theme-import') as HTMLInputElement;
+      await userEvent.type(field, 'half a name');
+
+      const file = 'background = #000000\nforeground = #ffffff\npalette = 0=#111111\n';
+      expect(paste(file), 'the field must not take it too').toBe(false);
+      expect(onImport).toHaveBeenCalledTimes(1);
+      expect(onImport).toHaveBeenLastCalledWith('', file);
+      expect(field.value).toBe('');
+    });
+
+    // A line copied from a terminal often ends in a newline, and is still a name or an address.
+    it.each(['Tokyo Night', 'https://example.test/t.yml\n', 'Dracula\r\n'])(
+      'leaves the one-line paste %j to the field',
+      (text) => {
+        const onImport = vi.fn();
+        mount(controls({ onImport }));
+        expect(paste(text)).toBe(true);
+        expect(onImport).not.toHaveBeenCalled();
+      },
+    );
+
+    it('takes no pasted file while an import is in flight', () => {
+      const onImport = vi.fn();
+      mount(controls({ onImport, importing: true }));
+      expect(paste('background = #000000\nforeground = #ffffff')).toBe(false);
+      expect(onImport).not.toHaveBeenCalled();
+    });
+
     it('is absent when the host cannot import', () => {
       mount(controls({ onImport: undefined }));
       expect(screen.queryByTestId('set-theme-import')).toBeNull();

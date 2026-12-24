@@ -8,6 +8,7 @@
 
 export type Action =
   | 'commandPalette'
+  | 'quickOpen'
   | 'search'
   | 'newTab'
   | 'newEditorTab'
@@ -26,6 +27,7 @@ export type Action =
   | 'downloadFile'
   | 'splitRight'
   | 'splitDown'
+  | 'toggleSidebar'
   | 'openSourceControl'
   | 'scmNextChange'
   | 'scmPrevChange'
@@ -33,12 +35,14 @@ export type Action =
   | 'scmPrevFile'
   | 'scmReviewed'
   | 'toggleWrap'
+  | 'toggleChat'
   | 'increaseFontSize'
   | 'decreaseFontSize'
   | 'resetFontSize';
 
 export const ACTIONS: readonly Action[] = [
   'commandPalette',
+  'quickOpen',
   'search',
   'newTab',
   'newEditorTab',
@@ -57,6 +61,7 @@ export const ACTIONS: readonly Action[] = [
   'downloadFile',
   'splitRight',
   'splitDown',
+  'toggleSidebar',
   'openSourceControl',
   'scmNextChange',
   'scmPrevChange',
@@ -64,6 +69,7 @@ export const ACTIONS: readonly Action[] = [
   'scmPrevFile',
   'scmReviewed',
   'toggleWrap',
+  'toggleChat',
   'increaseFontSize',
   'decreaseFontSize',
   'resetFontSize',
@@ -71,6 +77,7 @@ export const ACTIONS: readonly Action[] = [
 
 export const ACTION_LABELS: Record<Action, string> = {
   commandPalette: 'Command palette',
+  quickOpen: 'Go to file',
   search: 'Search scrollback',
   newTab: 'New tab',
   newEditorTab: 'New editor tab',
@@ -89,6 +96,7 @@ export const ACTION_LABELS: Record<Action, string> = {
   downloadFile: 'Download from the server',
   splitRight: 'Split right',
   splitDown: 'Split down',
+  toggleSidebar: 'Toggle sidebar',
   openSourceControl: 'Open Source Control',
   scmNextChange: 'Review: next change',
   scmPrevChange: 'Review: previous change',
@@ -96,6 +104,7 @@ export const ACTION_LABELS: Record<Action, string> = {
   scmPrevFile: 'Review: previous file',
   scmReviewed: 'Review: Reviewed (Unstage in Staged)',
   toggleWrap: 'Toggle word wrap',
+  toggleChat: 'Toggle chat view',
   increaseFontSize: 'Increase font size',
   decreaseFontSize: 'Decrease font size',
   resetFontSize: 'Reset font size',
@@ -112,6 +121,7 @@ export interface Chord {
 
 export const DEFAULT_BINDINGS: Record<Action, Chord> = {
   commandPalette: { key: 'p', ctrl: true, shift: true },
+  quickOpen: { key: 'p', ctrl: true, alt: true },
   search: { key: 'f', ctrl: true, shift: true },
   newTab: { key: 't', ctrl: true, shift: true },
   closeTab: { key: 'w', ctrl: true, shift: true },
@@ -128,6 +138,7 @@ export const DEFAULT_BINDINGS: Record<Action, Chord> = {
   downloadFile: { key: 'k', ctrl: true, alt: true },
   splitRight: { key: 'd', ctrl: true, shift: true },
   splitDown: { key: 'e', ctrl: true, shift: true },
+  toggleSidebar: { key: 'b', ctrl: true, alt: true },
   // Ctrl+Alt+G, not VS Code's Ctrl+Shift+G: that one is `copyLastOutput` here, and
   // `matchAction` answers the first match, so reusing it would make one of the two
   // unreachable. The review keys are letters, not VS Code's F7: GNOME takes Alt+F7
@@ -143,6 +154,7 @@ export const DEFAULT_BINDINGS: Record<Action, Chord> = {
   newTerminalTab: { key: 'n', ctrl: true, alt: true, shift: true },
   scmReviewed: { key: 'Enter', ctrl: true, alt: true },
   toggleWrap: { key: 'z', alt: true },
+  toggleChat: { key: 'a', ctrl: true, alt: true },
   increaseFontSize: { key: '=', ctrl: true },
   decreaseFontSize: { key: '-', ctrl: true },
   resetFontSize: { key: '0', ctrl: true },

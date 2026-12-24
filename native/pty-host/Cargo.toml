@@ -12,7 +12,7 @@ test-hooks = []
 
 [dependencies]
 anyhow = "=1.0.105"
-rustix = { version = "=1.1.6", features = ["pty", "termios", "process", "fs"] }
+rustix = { version = "=1.1.6", features = ["pty", "termios", "process", "fs", "net"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 thiserror = "=2.0.21"

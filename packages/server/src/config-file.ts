@@ -59,11 +59,11 @@ export type ConfigValidation =
  * Keys whose default is an object the user may set PARTIALLY. The dropped-key
  * probe cannot serve them: `{"dictation": {"apiKey": ""}}` resolves to the
  * default and is not deep-equal to it, which reads as "dropped" when it was
- * honoured. All three self-report through the boot parser's own stderr, so the
+ * honoured. All of them self-report through the boot parser's own stderr, so the
  * probe skips them rather than risking a false rejection. A new STRUCTURED key
  * in AppConfig belongs on this list; a new scalar or string-array one does not.
  */
-const STRUCTURED_KEYS = new Set(['webApps', 'selfUpdate', 'dictation']);
+const STRUCTURED_KEYS = new Set(['webApps', 'selfUpdate', 'dictation', 'notify']);
 
 const KNOWN_KEYS = new Set(Object.keys(DEFAULT_APP_CONFIG));
 

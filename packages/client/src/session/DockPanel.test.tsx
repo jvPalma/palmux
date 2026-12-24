@@ -198,6 +198,54 @@ describe('the app menu at the top of the rail', () => {
   });
 });
 
+// ── The sidebar toggle ───────────────────────────────────────────────────────
+//
+// The tab list on the window's left edge opens and closes from the rail, right under the app menu.
+describe('the sidebar toggle', () => {
+  const menu = { items: [{ id: 'settings', label: 'Settings', onSelect: noop }] };
+
+  it('is not drawn without the prop', () => {
+    render(<DockPanel view={null} onView={noop} menu={menu} />);
+    expect(screen.queryByTestId('dock-rail-sidebar')).not.toBeInTheDocument();
+  });
+
+  it('sits between the app menu and New tab', () => {
+    render(
+      <DockPanel view={null} onView={noop} menu={menu} sidebar={{ open: true, onToggle: noop }} />,
+    );
+    const order = [...screen.getByTestId('dock-rail').children].map((el) =>
+      el.getAttribute('data-testid'),
+    );
+    expect(order.slice(0, 3)).toEqual(['app-menu-button', 'dock-rail-sidebar', 'dock-rail-newtab']);
+  });
+
+  it('keeps one name, and says whether the sidebar is open by its pressed state', () => {
+    const { rerender } = render(
+      <DockPanel view={null} onView={noop} sidebar={{ open: true, onToggle: noop }} />,
+    );
+    const button = screen.getByRole('button', { name: 'Sidebar' });
+    expect(button).toBe(screen.getByTestId('dock-rail-sidebar'));
+    expect(button).toHaveAttribute('aria-pressed', 'true');
+    expect(button).toHaveClass('on');
+    rerender(<DockPanel view={null} onView={noop} sidebar={{ open: false, onToggle: noop }} />);
+    expect(screen.getByRole('button', { name: 'Sidebar' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    expect(button).not.toHaveClass('on');
+  });
+
+  it('toggles the sidebar and never opens a dock view', async () => {
+    const onToggle = vi.fn();
+    const onView = vi.fn();
+    render(<DockPanel view={null} onView={onView} sidebar={{ open: false, onToggle }} />);
+    await userEvent.click(screen.getByTestId('dock-rail-sidebar'));
+    expect(onToggle).toHaveBeenCalledTimes(1);
+    expect(onView).not.toHaveBeenCalled();
+    expect(readDockView()).toBeNull();
+  });
+});
+
 // ── Rail actions ──────────────────────────────────────────────────────────────
 //
 // The desktop topbar used to carry ⬆ Upload, ⬇ Download, ? Tips and ⚙ Settings
@@ -220,13 +268,14 @@ describe('rail actions', () => {
 
   // Frequency of use, top to bottom: what you open mid-session, then the actions
   // behind their separator, then Settings alone at the bottom edge.
-  it('renders the menu, New tab, Explorer, Source Control, Dictation, a separator, Upload, Download, Settings', () => {
+  it('renders the menu, Sidebar, New tab, Explorer, Source Control, Dictation, a separator, Upload, Download, Settings', () => {
     const { container } = render(
       <DockPanel
         view={null}
         onView={noop}
         actions={[...actions(noop)]}
         menu={{ items: [{ id: 'settings', label: 'Settings', onSelect: noop }] }}
+        sidebar={{ open: true, onToggle: noop }}
       />,
     );
     const rail = screen.getByTestId('dock-rail');
@@ -235,6 +284,7 @@ describe('rail actions', () => {
     );
     expect(order).toEqual([
       'app-menu-button',
+      'dock-rail-sidebar',
       'dock-rail-newtab',
       'dock-rail-files',
       'dock-rail-scm',

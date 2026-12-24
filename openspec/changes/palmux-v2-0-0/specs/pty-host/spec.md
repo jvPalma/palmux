@@ -29,7 +29,7 @@ When the server process ends for any reason, every shell SHALL keep running in t
 - **THEN** the next server recovers it as a terminal tab with the same shell, and kills no shell
 
 #### Scenario: Connection lost while both run
-- **WHEN** the host closes the server's connection (its outbound queue passed 16 MiB) while the server keeps running
+- **WHEN** the host closes the server's connection (it stopped reading while output was queued) while the server keeps running
 - **THEN** the server reconnects to the same host, every shell keeps its PID, and no terminal is restored from a snapshot
 
 #### Scenario: systemd restart
@@ -95,6 +95,47 @@ When no PTY host answers on its socket and no host binary exists for the platfor
 #### Scenario: Binary present
 - **WHEN** the binary is found
 - **THEN** `palmux status` reports `pty-host  pid <n>`
+
+### Requirement: One stuck shell never delays the others
+Input for a shell that is not reading SHALL NOT delay another terminal's input or the closing of any terminal. The host SHALL bound what it queues for such a shell and drop the excess.
+
+#### Scenario: Very large output in one terminal
+- **WHEN** a program prints 100 MB in one terminal while another terminal is open
+- **THEN** both terminals stay connected, all of the output reaches the browser in order, and the other terminal keeps answering
+
+#### Scenario: Pasting into a stopped program
+- **WHEN** the owner pastes more than 8 MiB into a shell whose program does not read, then types in another terminal and closes the first one
+- **THEN** the other terminal answers at once, and the first shell is gone within 3 seconds
+
+### Requirement: A host that does not answer is not replaced while it lives
+The server SHALL NOT start new shells for its terminals while the process recorded as its host is still running.
+
+#### Scenario: Host suspended
+- **WHEN** the host process is stopped for longer than the reconnect window and then continues
+- **THEN** no second set of shells was started, and the terminals show their original shells again
+
+#### Scenario: Displaced server comes back
+- **WHEN** a server that was superseded while it was suspended resumes and tries to reconnect
+- **THEN** it is refused and exits, and the current server keeps every terminal
+
+### Requirement: A closed terminal's id is not reused while its shell is ending
+A new terminal SHALL NOT take the state of an older one with the same id, whichever of the two events arrives first: the older shell's exit or the new terminal's creation.
+
+#### Scenario: Last shell ends while the server is down
+- **WHEN** the only shell exits while no server is connected and the server starts again more than 60 seconds later
+- **THEN** that tab does not come back
+
+#### Scenario: Reopen at once
+- **WHEN** the owner closes a terminal whose shell traps SIGHUP and opens a new terminal within a second, and the new one is given the same id
+- **THEN** the new terminal gets its own fresh shell once the old one has ended, and the old shell's exit removes neither the new tab nor its saved state
+
+#### Scenario: Crash after an exit was processed
+- **WHEN** a shell exits, the server tells the host to forget it, and the server is killed at once
+- **THEN** the next server does not bring that tab back
+
+#### Scenario: A superseded server had unsaved changes
+- **WHEN** a server with a tab rename not yet on disk is superseded by another server
+- **THEN** it exits without writing `tabs.json`, `groups.json` or any snapshot
 
 ### Requirement: Killing a terminal ends its shell in the host
 Closing a terminal tab or the shell exiting SHALL end that PTY in the host and forget its replay ring, with the existing escalation from SIGHUP to SIGKILL after 3 seconds.

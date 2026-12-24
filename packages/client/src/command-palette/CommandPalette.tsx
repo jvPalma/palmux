@@ -1,5 +1,11 @@
 import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { initialVimState, vimKey, type VimState } from '../keybindings/vim-input';
+import { indexFiles, rankFiles } from './file-rank';
+import './palette-files.css';
+
+/** How many files the palette draws for a query. */
+const MAX_FILES = 50;
+const NO_ITEMS: PaletteItem[] = [];
 
 export interface PaletteItem {
   key: string;
@@ -9,11 +15,43 @@ export interface PaletteItem {
   run: () => void;
 }
 
-export interface CommandPaletteProps {
-  items: PaletteItem[];
+/** What Quick Open has to search: a project's files, or why there are none. */
+export type PaletteFiles =
+  | {
+      status: 'ready';
+      /** The project's absolute top. */
+      root: string;
+      /** Relative to `root`. */
+      files: string[];
+      /** The server stopped at a limit, so files are missing. */
+      truncated: boolean;
+    }
+  | { status: 'loading' }
+  | { status: 'no-project' }
+  | { status: 'failed'; error: string };
+
+export type CommandPaletteProps = {
   onClose: () => void;
   /** Modal (vim) editing of the query, per the `vimInputMode` setting. */
   vimMode?: boolean;
+} & (
+  | { items: PaletteItem[]; files?: undefined; onOpenFile?: undefined }
+  /** Quick Open: the palette lists files instead, and hands over the absolute path chosen. */
+  | { files: PaletteFiles; onOpenFile: (path: string) => void; items?: undefined }
+);
+
+/** What the list says when it has no row to show. */
+function emptyText(files: PaletteFiles | undefined): string {
+  switch (files?.status) {
+    case 'loading':
+      return 'Listing files…';
+    case 'no-project':
+      return 'Add a project in Source Control to search its files';
+    case 'failed':
+      return files.error;
+    default:
+      return 'No matches';
+  }
 }
 
 /** Subsequence fuzzy match: every query char appears in order within the text. */
@@ -28,11 +66,18 @@ export function fuzzyMatch(query: string, text: string): boolean {
   return q.length === 0;
 }
 
-export function CommandPalette({ items, onClose, vimMode = false }: CommandPaletteProps) {
+export function CommandPalette({
+  items = NO_ITEMS,
+  files,
+  onOpenFile,
+  onClose,
+  vimMode = false,
+}: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   const [vim, setVim] = useState<VimState>(() => initialVimState(''));
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
   // The reducer owns the caret while a key is handled; push it onto the DOM after
   // React has rendered the new text, or the browser would put it back at the end.
   const pendingCaret = useRef<number | null>(null);
@@ -44,11 +89,35 @@ export function CommandPalette({ items, onClose, vimMode = false }: CommandPalet
     inputRef.current?.setSelectionRange(at, at);
   });
 
-  const filtered = useMemo(
+  const commands = useMemo(
     () => (query ? items.filter((it) => fuzzyMatch(query, it.label)) : items),
     [query, items],
   );
+  // Two steps, so a keystroke ranks the listing without preparing it again and an arrow key does
+  // neither.
+  const listing = files?.status === 'ready' ? files : undefined;
+  const listed = listing?.files;
+  const index = useMemo(() => listed && indexFiles(listed), [listed]);
+  const paths = useMemo(() => (index ? rankFiles(index, query, MAX_FILES) : []), [index, query]);
+  const filtered: PaletteItem[] = listing
+    ? paths.map((path) => {
+        const cut = path.lastIndexOf('/');
+        return {
+          key: path,
+          label: path.slice(cut + 1),
+          ...(cut > 0 ? { hint: path.slice(0, cut) } : {}),
+          run: () => onOpenFile?.(`${listing.root}/${path}`),
+        };
+      })
+    : commands;
   const activeIdx = Math.min(active, Math.max(0, filtered.length - 1));
+
+  /** Choose a row from the keyboard, which may be scrolled out of the list. */
+  const moveTo = (to: number) => {
+    const next = Math.max(0, Math.min(to, filtered.length - 1));
+    setActive(next);
+    listRef.current?.children[next]?.scrollIntoView({ block: 'nearest' });
+  };
 
   const run = (item: PaletteItem | undefined) => {
     if (!item) return;
@@ -72,17 +141,17 @@ export function CommandPalette({ items, onClose, vimMode = false }: CommandPalet
         pendingCaret.current = state.caret;
         if (state.text !== query) {
           setQuery(state.text);
-          setActive(0);
+          moveTo(0);
         }
         return;
       }
     }
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setActive((a) => Math.min(a + 1, filtered.length - 1));
+      moveTo(activeIdx + 1);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setActive((a) => Math.max(a - 1, 0));
+      moveTo(activeIdx - 1);
     } else if (e.key === 'Enter') {
       e.preventDefault();
       run(filtered[activeIdx]);
@@ -98,7 +167,7 @@ export function CommandPalette({ items, onClose, vimMode = false }: CommandPalet
         className="palette"
         onPointerDown={(e) => e.stopPropagation()}
         role="dialog"
-        aria-label="Command palette"
+        aria-label={files ? 'Go to file' : 'Command palette'}
       >
         <div className="palette-input-row">
           <input
@@ -106,12 +175,12 @@ export function CommandPalette({ items, onClose, vimMode = false }: CommandPalet
             // eslint-disable-next-line jsx-a11y/no-autofocus
             autoFocus
             className="palette-input"
-            placeholder="Type a command…"
+            placeholder={files ? 'Type a file name…' : 'Type a command…'}
             value={query}
             onChange={(e) => {
               const text = e.target.value;
               setQuery(text);
-              setActive(0);
+              moveTo(0);
               // Keep the reducer's view of the text in sync with insert-mode typing.
               setVim((s) => ({ ...s, text, caret: e.target.selectionStart ?? text.length }));
             }}
@@ -124,11 +193,12 @@ export function CommandPalette({ items, onClose, vimMode = false }: CommandPalet
             </span>
           )}
         </div>
-        <ul className="palette-list">
+        <ul className="palette-list" ref={listRef}>
           {filtered.map((it, i) => (
             <li
               key={it.key}
-              className={`palette-item${i === activeIdx ? ' active' : ''}`}
+              className={`palette-item${files ? ' palette-file' : ''}${i === activeIdx ? ' active' : ''}`}
+              title={files ? it.key : undefined}
               data-testid={`palette-item-${it.key}`}
               onPointerEnter={() => setActive(i)}
               onPointerDown={(e) => {
@@ -142,7 +212,12 @@ export function CommandPalette({ items, onClose, vimMode = false }: CommandPalet
           ))}
           {filtered.length === 0 && (
             <li className="palette-item palette-empty" data-testid="palette-empty">
-              No matches
+              {emptyText(files)}
+            </li>
+          )}
+          {listing?.truncated && (
+            <li className="palette-item palette-empty" data-testid="palette-truncated">
+              The project has more files than palmux lists, so some are missing here
             </li>
           )}
         </ul>

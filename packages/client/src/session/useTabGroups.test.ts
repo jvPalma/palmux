@@ -27,7 +27,6 @@ const makeWs = () => {
         true
       ),
       sendGroupUpdate: (patch: unknown) => (calls.push(['update', patch]), true),
-      sendKill: (id: string) => (calls.push(['kill', id]), true),
     } as never,
   };
 };
@@ -57,6 +56,9 @@ const setup = (
     panes?.find((p) => p.includes(id)) ?? tabsRef.current.map((x) => x.id);
   const switchTo = vi.fn();
   const showToast = vi.fn();
+  const sendKill = (id: string) => {
+    calls.push(['kill', id]);
+  };
   const view = renderHook(
     (props: Props) =>
       useTabGroups({
@@ -67,6 +69,7 @@ const setup = (
         ...(fullTabsRef ? { fullTabsRef } : {}),
         dirtyRef,
         wsRef,
+        sendKill,
         showToast,
       }),
     { initialProps: { tabs, activeIds } satisfies Props },

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseServerMessage } from './protocol';
+import { MAX_THEME_CONTENT_BYTES, parseClientMessage, parseServerMessage } from './protocol';
 
 describe('parseServerMessage cli frames', () => {
   it('keeps the valid goto entries of a cliOpen and drops a malformed one', () => {
@@ -44,5 +44,154 @@ describe('parseServerMessage cli frames', () => {
       url: 'http://x/',
     });
     expect(parseServerMessage(JSON.stringify({ type: 'cliWeb', requestId: 'r' }))).toBeNull();
+  });
+});
+
+const spawnFailed = (error: unknown) =>
+  parseServerMessage(JSON.stringify({ type: 'spawnFailed', error }));
+
+describe('parseServerMessage spawnFailed', () => {
+  it('reads the error text', () => {
+    expect(spawnFailed('spawn /no/such/shell ENOENT')).toEqual({
+      type: 'spawnFailed',
+      error: 'spawn /no/such/shell ENOENT',
+    });
+  });
+
+  it('cuts a long error to 500 characters', () => {
+    expect(spawnFailed(`${'x'.repeat(500)}cut`)).toEqual({
+      type: 'spawnFailed',
+      error: 'x'.repeat(500),
+    });
+  });
+
+  it.each([
+    ['an empty', ''],
+    ['a missing', undefined],
+    ['a non-string', 12],
+  ])('refuses %s error', (_label, error) => {
+    expect(spawnFailed(error)).toBeNull();
+  });
+});
+
+const tabOf = (extra: object) => {
+  const tabs = [{ id: '0', kind: 'terminal', ...extra }];
+  const msg = parseServerMessage(JSON.stringify({ type: 'sessions', ids: ['0'], tabs }));
+  return msg?.type === 'sessions' ? msg.tabs[0] : undefined;
+};
+
+describe('parseServerMessage tab attention and nonce', () => {
+  it.each(['none', 'working', 'waiting', 'done', 'bell'])('keeps the state %s', (state) => {
+    expect(tabOf({ attention: { state } })?.attention).toEqual({ state });
+  });
+
+  it('keeps a message and a nonce', () => {
+    const attention = { state: 'waiting', message: 'Permission: Bash' };
+    expect(tabOf({ attention, nonce: '0f9a3c21' })).toEqual({
+      id: '0',
+      kind: 'terminal',
+      attention,
+      nonce: '0f9a3c21',
+    });
+  });
+
+  it.each([
+    ['an unknown state', { state: 'busy' }],
+    ['no state', { message: 'x' }],
+    ['a string', 'waiting'],
+    ['an array', ['waiting']],
+  ])('drops an attention with %s', (_label, attention) => {
+    expect(tabOf({ attention })).toEqual({ id: '0', kind: 'terminal' });
+  });
+
+  it('drops a message that is not text and keeps the state', () => {
+    expect(tabOf({ attention: { state: 'done', message: 4 } })?.attention).toEqual({
+      state: 'done',
+    });
+  });
+
+  it.each(['0F9A3C21', '0f9a3c2', '0f9a3c210', 'zzzzzzzz', 12345678])(
+    'drops the nonce %s',
+    (nonce) => {
+      expect(tabOf({ nonce })).toEqual({ id: '0', kind: 'terminal' });
+    },
+  );
+});
+
+const ready = (extra: object) =>
+  parseServerMessage(JSON.stringify({ type: 'ready', cols: 80, rows: 24, ...extra }));
+
+describe('parseServerMessage ready.answersDa1', () => {
+  it('keeps the flag only when it is true', () => {
+    expect(ready({ answersDa1: true })).toMatchObject({ answersDa1: true });
+    expect(ready({ answersDa1: 'yes' })).not.toHaveProperty('answersDa1');
+    expect(ready({})).not.toHaveProperty('answersDa1');
+  });
+});
+
+const client = (msg: object) => parseClientMessage(JSON.stringify(msg));
+
+describe('parseClientMessage viewing and interact', () => {
+  it('keeps the shown tabs and the visibility', () => {
+    expect(client({ type: 'viewing', ids: ['0', '3'], visible: true })).toEqual({
+      type: 'viewing',
+      ids: ['0', '3'],
+      visible: true,
+    });
+  });
+
+  it('keeps an empty list: a window that shows no tab has to say so', () => {
+    expect(client({ type: 'viewing', ids: [], visible: false })).toEqual({
+      type: 'viewing',
+      ids: [],
+      visible: false,
+    });
+  });
+
+  it.each([
+    ['no ids', { visible: true }],
+    ['an id that is no tab id', { ids: ['../1'], visible: true }],
+    ['ids that are not a list', { ids: '0', visible: true }],
+    ['no visible', { ids: ['0'] }],
+    ['a visible that is not a boolean', { ids: ['0'], visible: 1 }],
+  ])('refuses viewing with %s', (_label, fields) => {
+    expect(client({ type: 'viewing', ...fields })).toBeNull();
+  });
+
+  it('reads interact and refuses a bad id', () => {
+    expect(client({ type: 'interact', id: '3' })).toEqual({ type: 'interact', id: '3' });
+    expect(client({ type: 'interact', id: 3 })).toBeNull();
+    expect(client({ type: 'interact', id: 'x' })).toBeNull();
+    expect(client({ type: 'interact' })).toBeNull();
+  });
+});
+
+describe('parseClientMessage importTheme.content', () => {
+  const importOf = (content: unknown) => client({ type: 'importTheme', source: '', content });
+  const bare = { type: 'importTheme', source: '' };
+
+  it('keeps content up to the limit', () => {
+    const content = 'a'.repeat(MAX_THEME_CONTENT_BYTES);
+    expect(importOf(content)).toEqual({ ...bare, content });
+  });
+
+  it('counts bytes, not characters', () => {
+    const half = MAX_THEME_CONTENT_BYTES / 2;
+    expect(importOf('é'.repeat(half))).toHaveProperty('content');
+    expect(importOf('é'.repeat(half + 1))).toEqual(bare);
+  });
+
+  it.each([
+    ['content over the limit', 'a'.repeat(MAX_THEME_CONTENT_BYTES + 1)],
+    ['content that is not text', 12],
+  ])('drops %s and keeps the request', (_label, content) => {
+    expect(importOf(content)).toEqual(bare);
+  });
+
+  it('reads a request without content as before', () => {
+    expect(client({ type: 'importTheme', source: 'Dracula' })).toEqual({
+      type: 'importTheme',
+      source: 'Dracula',
+    });
   });
 });
