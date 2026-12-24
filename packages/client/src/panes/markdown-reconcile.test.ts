@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import {
+  lastText,
   loadMarkdown,
   MAX_BLOCKS,
   MAX_TEXT_BYTES,
@@ -484,6 +485,28 @@ describe('the proof', () => {
   // Indented code under a list is a paragraph of its last item: raw, the two would run together.
   const text = '    code\n\n__b__\n\n* a\n';
 
+  it('finds the last text there was before the pieces read as another document', () => {
+    const { doc, source } = load(text);
+    const [code, bold, list] = blocksOf(doc);
+    const edited = ['1', '2', '3', '4', '5'].map((key) => retyped(bold!, `b${key}`));
+    const good = edited.slice(0, 3).map((block) => docOf([code!, block, list!]));
+    const bad = edited.map((block) => docOf([block, list!, code!]));
+    expect(lastText(codec, source, [...good, ...bad])).toBe('    code\n\nb3\n\n* a\n');
+    expect(lastText(codec, source, good.slice(0, 1))).toBe('    code\n\nb1\n\n* a\n');
+    expect(lastText(codec, source, bad)).toBeNull();
+    expect(lastText(codec, source, [])).toBeNull();
+  });
+
+  // A block put back, or an undo, makes a document that has a text after ones that have none.
+  it('finds it also when an older arrangement had none', () => {
+    const { doc, source } = load(text);
+    const [code, bold, list] = blocksOf(doc);
+    const good = (typed: string) => docOf([code!, retyped(bold!, typed), list!]);
+    const bad = (typed: string) => docOf([retyped(bold!, typed), list!, code!]);
+    const history = [good('b1'), bad('b1'), bad('b2'), good('b3'), bad('b4')];
+    expect(lastText(codec, source, history)).toBe('    code\n\nb3\n\n* a\n');
+  });
+
   // Canonical markdown would say it, and would rewrite `__b__` and `* a`, which nobody edited.
   it('gives no text when the pieces read as another document', () => {
     const { doc, source } = load(text);
@@ -491,6 +514,40 @@ describe('the proof', () => {
     expect(reconcile(codec, source, docOf([bold!, list!, code!]))).toBeNull();
     // Back where it was, it is the file again.
     expect(reconcile(codec, source, docOf([code!, bold!, list!]))).toBe(text);
+  });
+
+  // Every key typed since is one more document whose blocks are all right and whose neighbours are not.
+  it('reads the whole text once, however many edits had none', () => {
+    const others = Array.from({ length: 200 }, (_, i) => `p${i}`).join('\n\n');
+    const { doc, source } = load(`${text}\n# end\n\n${others}\n`);
+    const [code, bold, list, ...rest] = blocksOf(doc);
+    const typed = Array.from({ length: 50 }, (_, i) => retyped(bold!, `b${i}`));
+    const good = docOf([code!, typed[0]!, list!, ...rest]);
+    const bad = typed.map((block) => docOf([block, list!, code!, ...rest]));
+    let whole = 0;
+    const counting: MarkdownCodec = {
+      ...codec,
+      lex: (md) => {
+        if (md.includes('p199')) whole += 1;
+        return codec.lex(md);
+      },
+      parse: (md) => {
+        if (md.includes('p199')) whole += 1;
+        return codec.parse(md);
+      },
+    };
+    expect(lastText(counting, source, [good, ...bad])).toContain('    code\n\nb0\n\n* a\n');
+    expect(whole).toBe(1);
+  });
+
+  // The copy is written as a new block, fenced: the author's own text of it goes out once.
+  it('knows a copy from the block it was made of', () => {
+    const { doc, source } = load(text);
+    const [code, bold, list] = blocksOf(doc);
+    const copied = docOf([code!, bold!, list!, code!]);
+    const written = `${text}\n\`\`\`\ncode\n\`\`\`\n`;
+    expect(reconcile(codec, source, copied)).toBe(written);
+    expect(lastText(codec, source, [doc, copied])).toBe(written);
   });
 
   it('gives no text when an edited block does not read back', () => {
@@ -511,6 +568,27 @@ describe('the gate', () => {
     ['yaml front matter after an empty line', '---\n\ntitle: Hello\n---\n\nBody'],
     ['the same with an empty line before its end', '---\n\ntags:\n  - a\n\n---\n\n# a\n'],
     ['the same with a comment first', '---\n\n# of the site\n"title": x\n...\n\n# a\n'],
+    ['a key that starts with a hyphen', '---\n\n-draft: true\n---\n\nBody'],
+    ['the same after a comment', '---\n\n  # c\n\n-draft: true\n...\n\nBody'],
+    ['an indented first key', '---\n\n  title: Hello\n  tags:\n---\n\nBody'],
+    ['a key that reads as a numbered item', '---\n\n1. a: b\n---\n\nBody'],
+    ['a key with its colon at the end of the line', '---\n\n-tags:\n- a\n---\n\nBody'],
+    ['a key and its value on lines of their own', '---\n\n? title\n---\n\nBody'],
+    ['yaml written as json', '---\n\n{"title":"x"}\n---\n\nBody'],
+    ['the same with a tag', '---\n\n!!map {"title":"x"}\n---\n\nBody'],
+    ['the same over several lines', '---\n\n{\n"tags":[\n"a"\n]\n}\n---\n\nBody'],
+    ['a value that goes on at the margin', '---\n\ntags: [\na,\nb\n]\n---\n\nBody'],
+    ['a quote in a value in quotes', '---\n\ntitle: "A \\"quote\\"\n*on*"\n---\n\nBody'],
+    ['the same in single quotes', "---\n\ntitle: 'It''s\n*on*'\n---\n\nBody"],
+    ['a backslash before the end of a value', '---\n\ntitle: "a\\\\"\n---\n\nBody'],
+    ['a value in quotes behind a tag', '---\n\ntitle: !!str "a\n*b*"\n---\n\nBody'],
+    ['a key in quotes with a colon in it', '---\n\n"a: \\"b": "c\n*d*"\n---\n\nBody'],
+    ['a list in a list that goes on', '---\n\ntags: [[a, b],\n*c*]\n---\n\nBody'],
+    ['the end of a list in quotes', '---\n\ntags: ["a]", it\'s,\n*b*]\n---\n\nBody'],
+    ['the end of a list in a comment', '---\n\ntags: [a, # no ]\n*b*]\n---\n\nBody'],
+    ['an item that goes on at the margin', '---\n\ntags:\n- "a\n*b*"\n---\n\nBody'],
+    ['a value that quotes code', '---\n\nhelp: |\n  ```\n  a\n  ```\n---\n\nBody'],
+    ['a value that is a link', '---\n\nhome: "[a](b)"\n---\n\nBody'],
     ['toml front matter after an empty line', '+++\n\n[params]\nx = 1\n+++\n\n# a\n'],
     ['a link definition', '[a][b]\n\n[b]: https://a.example\n'],
     ['an html block', '<details>\n<summary>x</summary>\ny\n</details>\n\ntext\n'],
@@ -525,6 +603,39 @@ describe('the gate', () => {
     ['a rule over a line that reads like metadata', '---\n\ntitle: Hello\n\nBody\n'],
     ['rules around text', '---\n\n# a\n\nSee https://a.example for it\n\n---\n\n- b\n'],
     ['rules around a list', '---\n\n- a: b\n\n---\n\nc\n'],
+    ['a list whose item goes on with a colon', '---\n\n- a: b\n  title: x\n---\n\nBody\n'],
+    ['rules around emphasis with a colon', '---\n\n*Note: run it first.*\n\n---\n\nc\n'],
+    ['the same with a space before the colon', '---\n\n**Note** : run it first.\n\n---\n\nc\n'],
+    ['rules around text under emphasis', '---\n\nTo do: this\n\n**Now**: that\n\n---\n\nc\n'],
+    ['rules around a word in brackets', '---\n\n[TODO]\n\n---\n\nc\n'],
+    ['rules around a link and a colon', '---\n\n[Setup](./setup.md): first\n\n---\n\nc\n'],
+    ['rules around text and a picture', '---\n\nSee: this\n\n![a](a.png)\n\n---\n\nc\n'],
+    ['rules around text and a link', '---\n\nSee: [a](a.md)\n\nThen go on.\n\n---\n\nc\n'],
+    ['rules around code and a colon', '---\n\n`a`: the first\n\n---\n\nc\n'],
+    ['rules around a table with a colon', '---\n\n| a: b |\n|---|\n| c |\n\n---\n\nc\n'],
+    ['rules around an entity on its own', '---\n\n&nbsp;\n\n---\n\nc\n'],
+    ['rules around a nested list', '---\n\n* a: b\n  - c: d\n\n---\n\nc\n'],
+    ['rules around a picture', '---\n\n![a](a.png)\n\n---\n\nc\n'],
+    ['rules around a link', '---\n\n[Setup](./setup.md)\n\n---\n\n# Next\n'],
+    ['rules around a link over two lines', '---\n\n[Set\nup](./setup.md): first\n\n---\n\nc\n'],
+    ['rules around text in brackets', '---\n\n[x] done\n\n---\n\nc\n'],
+    ['rules around a quote in a list', '---\n\n- "a\n  \\"b\\": c"\n- d\n\n---\n\nc\n'],
+    ['rules around a list with an apostrophe', "---\n\n- 'Twas the night\n- b\n\n---\n\nc\n"],
+    ['rules around an example of yaml', '---\n\n```yaml\ntitle: x\n```\n\n---\n\nc\n'],
+    [
+      'rules around a step with an example',
+      '---\n\n- Add this:\n\n  ```yaml\n  title: x\n  ```\n\n---\n\nc\n',
+    ],
+    ['rules around text with a colon', '---\n\nNote: run it first.\n\nThen go on.\n\n---\n\nc\n'],
+    ['the same with the colon further down', '---\n\nGo on.\n\nNote: it takes long.\n\n---\n\nc\n'],
+    ['rules around a bold word and a colon', '---\n\n**Note**: run it first.\n\n---\n\nc\n'],
+    ['rules around a quote', '---\n\n> Note: run it first.\n\n---\n\nc\n'],
+    ['rules around an entity', '---\n\n&copy; us\n\n---\n\nc\n'],
+    ['rules around an indented example', '---\n\n# Example\n\n    title: hello\n\n---\n\nBody\n'],
+    ['the same with a tab and more lines', '---\n\n\ta:\n\t  - b\n\n  \tc: d\n---\n\nBody\n'],
+    ['text under a value in quotes', '---\n\n-draft: "a\nb"\n\nPlain text.\n\n---\n\nBody\n'],
+    ['text under a link over two lines', '---\n\nSee: [the\nguide](a.md)\n\nGo on.\n\n---\n\nc\n'],
+    ['quotes in a text over two lines', '---\n\nNote: the "old\nway" is gone.\n\n---\n\nc\n'],
     ['two rules', '---\n\n---\n'],
     ['a placeholder in angle brackets', 'open <config> now\n'],
     ['tasks and bullets in one list', '- [ ] a\n- b\n* [x] c\n'],
@@ -533,6 +644,68 @@ describe('the gate', () => {
   ])('takes %s', (_name, text) => {
     const { doc, source } = load(text);
     expect(reconcile(codec, source, doc)).toBe(text);
+  });
+
+  // The parsers of YAML disagree on what a name, a line and a space are: the widest reading counts.
+  it.each([
+    ['an alias as a key', 'name: &key title\n\n*key : Sample'],
+    ['an alias right before its colon', 'name: &key title\n*key: Sample'],
+    ['an alias with nothing after its colon', 'name: &key title\n*key :\n  - a'],
+    ['an alias with an accent and a star', 'name: &é*è title\n*é*è : Sample'],
+    ['an alias behind the mark of a key', 'name: &key title\n? *key\n: Sample'],
+    ['an anchor over all of it', '&all\n# c\ntitle: x'],
+    ['an anchor and a tag on a key', '&a !!str title: x'],
+    ['an anchor that reads as an entity', '&copy; title: x'],
+    ['the same on its own line', '&nbsp;\ntitle: x'],
+    ['a tag further in than the keys', '  !!map\ntitle: |\n x'],
+    ['a tag in angle brackets', '!<tag:yaml.org,2002:str> title: x'],
+    ['a tag with no name', '! title: x'],
+    ['a set', '!!set\n? a\n? b'],
+    ['a merge key', 'a: &a {b: c}\n<<: *a\n<<: [*a, *a]'],
+    ['a list as a key', '? - a\n  - b\n: c'],
+    ['text over lines as a key', '? |\n  ```\n  a\n: b'],
+    ['a key and a value under their marks', '?\n  a\n:\n  b'],
+    ['a list in brackets as a key', '[a, b]: c'],
+    ['the same with a bracket in quotes', '["a]b", c] : d'],
+    ['a mapping in brackets as a key', '{a: b}: c'],
+    ...['|', '>', '|-', '>-', '|+', '>+', '|2', '>2-', '|+2'].map((mark) => [
+      `a block marked ${mark}`,
+      `a: ${mark} # c\n   # b\n  *b*\n\n  \`\`\`\nc: "d\n*e*"`,
+    ]),
+    ['a block that quotes fences', 'a: |\n  ```\n  ```js\n  ```\nb: "c\n*d*"'],
+    ['a block marked at the margin', 'title:\n|\n  a\nb: c'],
+    ['comments between keys', '# *a*\ntitle: x # b\n\n#c\n  # d\ne: f'],
+    ['a directive', '%YAML 1.2'],
+    ['a mapping in braces', '{ title: x, tags: [a, b] } # c'],
+    ['the same over lines', '{title: x,\n  *a*: b\n  }'],
+    ['the end of a list in single quotes', "tags: ['a]', 'it''s',\n  b]\nc: d"],
+    ['values over lines one after another', 'a: "b\n*c*"\nd: [e,\n*f*]\ng: \'h\n*i*\''],
+    ['a value that is not closed', 'title: "a\n*b*'],
+    ['a quote that is part of a word in brackets', 'a: [b "c, [d" ],\n*e*]'],
+    ['json with brackets in its quotes', '{"a":"]}",\n"b":["}"],\n"c":1}'],
+    ['a quote that is open in a text', 'a: |\n  say "b\nc: ["d",\n*e*]'],
+    ['the same beside a key', 'a:\n- b: |\n    "c\n  d: "e\n*f*"'],
+    ['a key far in under an anchor', '&a\n    title: x'],
+    ['quotes that close and then open', 'a: "b" # "c"\nd: "e \\\\\\"\n*f*"'],
+    ['keys with spaces', 'the first key: a\nthe second (key) : b'],
+    ['keys in other alphabets', 'título: a\n名前: b\n😀: c'],
+    ['keys of signs', '~: a\n=: b\n:c: d\n?e: f\n--g: h\n+ i: j\n<k>: l\n__m__: n'],
+    ['a key that reads as a fence', '~~~: x'],
+    ['a tab around the colon', 'title\t:\tx\ntags:\t"a\n*b*"'],
+    ['a key that starts with a no-break space', '\u00a0title: x'],
+    ['a no-break space behind a sign', '-\u00a0a: b\n\u00a0# c: d'],
+    ['the end of a document with a comment', 'title: x\n... # c\n*a*'],
+    ['the start of another', 'title: x\n--- # c\n*a*'],
+    ['line separators in a value', 'title: a\u2028b\u2029c\u0085d'],
+    ['a line separator in a key', 'a\u2028b: c'],
+  ])('refuses the yaml of %s', (_name, yaml) => {
+    expect(loadMarkdown(codec, `---\n\n${yaml}\n---\n\nBody\n`) === null).toBe(true);
+    expect(loadMarkdown(codec, `---\n\n${yaml}\n\n...\n\nBody\n`) === null).toBe(true);
+  });
+
+  it('refuses yaml that begins with its directives', () => {
+    const text = '%YAML 1.2\n%TAG ! !a\n---\n\ntitle: x\n---\n\nBody\n';
+    expect(loadMarkdown(codec, text) === null).toBe(true);
   });
 
   it('refuses a text over the size limit', () => {
@@ -574,4 +747,45 @@ it('writes a paragraph of 8,000 wrapped lines in under a second', () => {
   const took = performance.now() - start;
   expect(out).toBe(`${lines.join('\n')} and more\n`);
   expect(took).toBeLessThan(1000);
+});
+
+describe('code that holds backticks', () => {
+  const code = (text: string): ProseMirrorNode =>
+    codec.schema.nodes['codeBlock']!.create(null, codec.schema.text(text));
+  const inline = (text: string): ProseMirrorNode =>
+    codec.schema.nodes['paragraph']!.create(
+      null,
+      codec.schema.text(text, [codec.schema.marks['code']!.create()]),
+    );
+
+  it('is fenced by one more than its longest run, and by three at least', () => {
+    expect(codec.serialize(code('a `b` c'))).toBe('```\na `b` c\n```');
+    expect(codec.serialize(code('````` `'))).toBe('``````\n````` `\n``````');
+  });
+
+  it('is held inline by the first length it has no run of', () => {
+    expect(codec.serialize(inline('a `` b'))).toBe('`a `` b`');
+    expect(codec.serialize(inline('a ` b ``` c'))).toBe('``a ` b ``` c``');
+    // The reader takes one space off each end of a span that has one at both and more between them.
+    expect(codec.serialize(inline(' a '))).toBe('`  a  `');
+    expect(codec.serialize(inline(' a'))).toBe('` a`');
+    expect(codec.serialize(inline('  '))).toBe('`  `');
+  });
+
+  it('is written in under a second whatever its runs are', () => {
+    const many = '` '.repeat(100_000);
+    const block = code(`${many}${'`'.repeat(100_000)}`);
+    // Every length up to 800 is taken, and each is looked for among all the single ones.
+    const taken = Array.from({ length: 800 }, (_, i) => '`'.repeat(i + 1)).join(' ');
+    const span = inline(`${many}${taken}`);
+    const spaced = inline(` ${'a'.repeat(100_000)}`);
+    const start = performance.now();
+    const fence = codec.serialize(block).indexOf('\n');
+    const written = codec.serialize(span);
+    codec.serialize(spaced);
+    const took = performance.now() - start;
+    expect(fence).toBe(100_001);
+    expect(written.startsWith(`${'`'.repeat(801)} \``)).toBe(true);
+    expect(took).toBeLessThan(1000);
+  });
 });

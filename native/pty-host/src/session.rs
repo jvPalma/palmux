@@ -34,6 +34,10 @@ use crate::scan::Scanner;
 const INPUT_BYTES: usize = 8 * 1024 * 1024;
 // Charged per queued frame on top of its bytes, so tiny frames cannot grow the queue without bound.
 const ENTRY_BYTES: usize = 64;
+// Room of their own for replies about the terminal, so what is typed cannot crowd them out. They
+// join into one buffer, so only their bytes count, and so few of them fit that the entries they take
+// on the way there need no charge.
+const REPLY_BYTES: usize = 4 * 1024;
 const READ_BYTES: usize = 4096;
 const EXIT_DRAIN_READS: usize = 256;
 const SEED_CHUNK: usize = 64 * 1024;
@@ -158,7 +162,8 @@ pub struct SessionControl {
 
 impl SessionControl {
     /// Queues bytes without ever waiting, for the budget or for the kernel write. A frame that
-    /// does not fit in what is left of the 8 MiB budget is dropped whole. Closing the PTY
+    /// does not fit in what is left of the 8 MiB budget is dropped whole. A reply about the terminal
+    /// has a small budget of its own, and does not wait for the restore command. Closing the PTY
     /// discards any unwritten tail.
     pub fn input(&self, bytes: Vec<u8>) -> Result<(), ControlError> {
         if bytes.is_empty() {
@@ -240,12 +245,7 @@ pub fn start(
     if options.cols == 0 || options.rows == 0 {
         return Err(SpawnError::InvalidGeometry);
     }
-    let input_space = Arc::new(InputSpace {
-        bytes: Arc::new(Semaphore::new(INPUT_BYTES)),
-        dropping: AtomicBool::new(false),
-        #[cfg(test)]
-        read_eio: tokio::sync::Notify::new(),
-    });
+    let input_space = Arc::new(InputSpace::new());
     // The session types it itself, so no lost connection can drop it or send it twice.
     let restore = options
         .restore_command
@@ -282,7 +282,7 @@ pub fn start(
         exit: None,
     };
     let child = OwnedChild::new(child, pid);
-    let restore = restore.map(|line| (Instant::now() + RESTORE_DELAY, line));
+    let restore = restore.map(|line| (Instant::now() + RESTORE_DELAY, VecDeque::from([line])));
     tokio::spawn(run(master, child, rx, input_space, state, restore));
     Ok(StartedSession {
         pid: pid.as_raw_pid() as u32,
@@ -624,6 +624,7 @@ impl Ring {
 #[derive(Debug)]
 struct InputSpace {
     bytes: Arc<Semaphore>,
+    replies: Arc<Semaphore>,
     // Set by the first dropped frame and cleared once the queue drains: one report per episode.
     dropping: AtomicBool,
     #[cfg(test)]
@@ -631,19 +632,36 @@ struct InputSpace {
 }
 
 impl InputSpace {
+    fn new() -> Self {
+        Self {
+            bytes: Arc::new(Semaphore::new(INPUT_BYTES)),
+            replies: Arc::new(Semaphore::new(REPLY_BYTES)),
+            dropping: AtomicBool::new(false),
+            #[cfg(test)]
+            read_eio: tokio::sync::Notify::new(),
+        }
+    }
+
     /// Takes the room `bytes` needs for as long as the returned input exists.
     fn charge(&self, bytes: Vec<u8>) -> Result<Input, TryAcquireError> {
-        let charge = u32::try_from(bytes.len().saturating_add(ENTRY_BYTES)).unwrap_or(u32::MAX);
-        let permit = Arc::clone(&self.bytes).try_acquire_many_owned(charge)?;
+        let is_reply = is_device_reply(&bytes);
+        let (space, cost) = if is_reply {
+            (&self.replies, bytes.len())
+        } else {
+            (&self.bytes, bytes.len().saturating_add(ENTRY_BYTES))
+        };
+        let cost = u32::try_from(cost).unwrap_or(u32::MAX);
+        let charge = Arc::clone(space).try_acquire_many_owned(cost)?;
         Ok(Input {
-            bytes: bytes.into_boxed_slice(),
-            offset: 0,
-            _charge: permit,
+            bytes: bytes.into(),
+            is_reply,
+            charge,
         })
     }
 
     fn close(&self) {
         self.bytes.close();
+        self.replies.close();
     }
 
     fn is_closed(&self) -> bool {
@@ -652,9 +670,34 @@ impl InputSpace {
 }
 
 struct Input {
-    bytes: Box<[u8]>,
-    offset: usize,
-    _charge: OwnedSemaphorePermit,
+    // What is still to be written.
+    bytes: VecDeque<u8>,
+    is_reply: bool,
+    charge: OwnedSemaphorePermit,
+}
+
+/// Queues `next` behind everything else, a reply in the same buffer as the one before it.
+fn enqueue(queue: &mut VecDeque<Input>, next: Input) {
+    match queue.back_mut() {
+        Some(last) if last.is_reply && next.is_reply => {
+            last.bytes.extend(next.bytes);
+            last.charge.merge(next.charge);
+        }
+        _ => queue.push_back(next),
+    }
+}
+
+/// What the terminal says it is (`CSI ? 62 ; 4 c`). No key sends this, and the server passes on no
+/// browser's, so a frame that is one answers a program that asked.
+fn is_device_reply(bytes: &[u8]) -> bool {
+    bytes
+        .strip_prefix(b"\x1b[?")
+        .and_then(|rest| rest.strip_suffix(b"c"))
+        .is_some_and(|attributes| {
+            attributes
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || *byte == b';')
+        })
 }
 
 enum Control {
@@ -805,7 +848,7 @@ async fn write_master(
         if space.is_closed() {
             return Err(Errno::CANCELED);
         }
-        rustix::io::write(fd, &front.bytes[front.offset..])
+        rustix::io::write(fd, front.bytes.as_slices().0)
     })
     .await
 }
@@ -843,7 +886,8 @@ async fn run(
     mut rx: mpsc::UnboundedReceiver<Control>,
     input_space: Arc<InputSpace>,
     mut state: State,
-    mut restore: Option<(Instant, Input)>,
+    // The restore command, when it is due, and what was typed since the start.
+    mut restore: Option<(Instant, VecDeque<Input>)>,
 ) {
     let mut buf = [0; READ_BYTES];
     let mut input: VecDeque<Input> = VecDeque::new();
@@ -876,10 +920,14 @@ async fn run(
             },
             result = write_master(&master, input.front(), &input_space, &mut write_retry_at) => match result {
                 Ok(n) if n > 0 => if let Some(front) = input.front_mut() {
-                    front.offset += n;
-                    if front.offset == front.bytes.len() {
+                    front.bytes.drain(..n);
+                    if front.is_reply {
+                        // More replies may join it before it is written to its end.
+                        drop(front.charge.split(n));
+                    }
+                    if front.bytes.is_empty() {
                         input.pop_front();
-                        if input.is_empty() {
+                        if input.is_empty() && restore.is_none() {
                             input_space.dropping.store(false, Ordering::Relaxed);
                         }
                     }
@@ -896,7 +944,14 @@ async fn run(
             command = rx.recv(), if controls_open => match command {
                 Some(Control::Input(bytes)) => {
                     if !input_space.is_closed() {
-                        input.push_back(bytes);
+                        match &mut restore {
+                            // What is typed meanwhile waits for the restore command: in front of it, it
+                            // would become part of that line, or run in the login shell and not in what
+                            // the command starts. A program that asked what the terminal is waits for
+                            // the answer, and would read the command as one.
+                            Some((_, held)) if !bytes.is_reply => held.push_back(bytes),
+                            _ => enqueue(&mut input, bytes),
+                        }
                     }
                 }
                 Some(Control::Resize(size, reply)) => {
@@ -955,10 +1010,10 @@ async fn run(
             }
             () = wait_until(restore.as_ref().map(|&(at, _)| at)) => {
                 // A requested close or a broken PTY has closed the budget, and drops the command.
-                if let Some((_, line)) = restore.take()
+                if let Some((_, mut held)) = restore.take()
                     && !input_space.is_closed()
                 {
-                    input.push_back(line);
+                    input.append(&mut held);
                 }
             }
         }
@@ -1239,11 +1294,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn queued_input_is_not_written_once_a_close_was_requested() {
         let (master, slave) = open_pty(geometry(80, 24)).unwrap();
-        let space = InputSpace {
-            bytes: Arc::new(Semaphore::new(INPUT_BYTES)),
-            dropping: AtomicBool::new(false),
-            read_eio: tokio::sync::Notify::new(),
-        };
+        let space = InputSpace::new();
         let line = space.charge(b"queued\n".to_vec()).unwrap();
         space.close();
         assert!(
@@ -1592,7 +1643,7 @@ printf 'second=%s\n' "$second""#,
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_restore_command_is_typed_once_400_ms_after_the_start() {
+    async fn a_restore_command_is_typed_once_400_ms_after_the_start_in_front_of_any_input() {
         let fixture = Fixture::new(
             r#"/usr/bin/stty -echo; printf READY; while read -r line; do printf 'got:%s\n' "$line"; done"#,
         );
@@ -1602,19 +1653,181 @@ printf 'second=%s\n' "$second""#,
         let _clock = hold_clock();
         let session = start(options, Some(sink)).unwrap();
         output_until(&mut rx, b"READY").await;
+        // Half a line would become the start of the command.
+        session.control.input(b"ear".to_vec()).unwrap();
+        session.control.input(b"ly\n".to_vec()).unwrap();
+        let queued = session.control.input_space.bytes.available_permits();
         advance(Duration::from_millis(399)).await;
-        // Typed first, so the shell reads it first: the command is not there yet.
-        session.control.input(b"early\n".to_vec()).unwrap();
-        assert_eq!(output_until(&mut rx, b"\n").await, b"got:early\r\n");
+        settle().await;
+        let still_queued = session.control.input_space.bytes.available_permits();
+        assert_eq!(still_queued, queued, "input was written before the command");
         advance(Duration::from_millis(1)).await;
-        assert_eq!(output_until(&mut rx, b"\n").await, b"got:tmux attach\r\n");
+        assert_eq!(
+            output_until(&mut rx, b"got:early\r\n").await,
+            b"got:tmux attach\r\ngot:early\r\n"
+        );
         advance(Duration::from_secs(1)).await;
         session.control.input(b"last\n".to_vec()).unwrap();
         assert_eq!(output_until(&mut rx, b"\n").await, b"got:last\r\n");
     }
 
+    const DEVICE_REPLY: &[u8] = b"\x1b[?62;4;9;22c";
+    /// Reads exactly one device reply, and then lines.
+    const ASKS: &str = r#"/usr/bin/stty -echo -icanon; printf READY; printf 'reply:%s\n' "$(/usr/bin/head -c 13 | /usr/bin/tail -c 12)"; while read -r line; do printf 'got:%s\n' "$line"; done"#;
+
+    // What the shell starts by itself may ask what the terminal is, and wait for the answer.
     #[tokio::test(start_paused = true)]
-    async fn a_restore_command_is_dropped_by_close() {
+    async fn a_device_reply_waits_neither_for_the_restore_command_nor_behind_typed_input() {
+        let fixture = Fixture::new(ASKS);
+        let mut options = fixture.options();
+        options.restore_command = Some("tmux attach".into());
+        let (sink, mut rx, _rejected) = receiver();
+        let _clock = hold_clock();
+        let started = Instant::now();
+        let session = start(options, Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        session.control.input(b"early\n".to_vec()).unwrap();
+        session.control.input(DEVICE_REPLY.to_vec()).unwrap();
+        assert_eq!(
+            output_until(&mut rx, b"\n").await,
+            b"reply:[?62;4;9;22c\r\n"
+        );
+        assert_eq!(Instant::now(), started);
+        advance(RESTORE_DELAY).await;
+        assert_eq!(
+            output_until(&mut rx, b"got:early\r\n").await,
+            b"got:tmux attach\r\ngot:early\r\n"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_device_reply_is_written_however_much_input_is_held() {
+        const LINE: &str = "tmux attach";
+        let fixture = Fixture::new(ASKS);
+        let mut options = fixture.options();
+        options.restore_command = Some(LINE.into());
+        let (sink, mut rx, _rejected) = receiver();
+        let _clock = hold_clock();
+        let session = start(options, Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        let room = INPUT_BYTES - (LINE.len() + 1 + ENTRY_BYTES);
+        session
+            .control
+            .input(vec![b'x'; room - ENTRY_BYTES])
+            .unwrap();
+        assert!(matches!(
+            session.control.input(vec![b'y']),
+            Err(ControlError::InputDropped { first: true })
+        ));
+        session.control.input(DEVICE_REPLY.to_vec()).unwrap();
+        assert_eq!(
+            output_until(&mut rx, b"\n").await,
+            b"reply:[?62;4;9;22c\r\n"
+        );
+        // The reply went out, and the input it passed is still queued: the same episode.
+        assert!(matches!(
+            session.control.input(vec![b'y']),
+            Err(ControlError::InputDropped { first: false })
+        ));
+    }
+
+    // One read of the host's socket can bring the answers to many queries, all of them before the
+    // session runs again. What fits their room arrives, and the next burst finds the room free.
+    #[tokio::test]
+    async fn a_burst_of_device_replies_reaches_a_program_that_reads() {
+        const EACH: usize = REPLY_BYTES / DEVICE_REPLY.len() / 2;
+        let burst = [DEVICE_REPLY.repeat(EACH), b"typed".to_vec()].concat();
+        let burst = [burst.as_slice(), &DEVICE_REPLY.repeat(EACH)].concat();
+        let fixture = Fixture::new(&format!(
+            "/usr/bin/stty raw -echo; printf READY; for n in 1 2; do /usr/bin/head -c {} >got$n; printf DONE; done",
+            burst.len(),
+        ));
+        let (sink, mut rx, _rejected) = receiver();
+        let session = start(fixture.options(), Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        for n in 1..=2 {
+            for input in [DEVICE_REPLY; EACH]
+                .into_iter()
+                .chain([b"typed".as_slice()])
+                .chain([DEVICE_REPLY; EACH])
+            {
+                session.control.input(input.to_vec()).unwrap();
+            }
+            output_until(&mut rx, b"DONE").await;
+            assert!(fs::read(fixture.0.join(format!("got{n}"))).unwrap() == burst);
+        }
+    }
+
+    #[tokio::test]
+    async fn device_replies_are_held_to_a_room_of_their_own() {
+        let fixture = Fixture::new("/usr/bin/stty raw -echo; printf READY; while :; do :; done");
+        let (sink, mut rx, _rejected) = receiver();
+        let session = start(fixture.options(), Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        // More than the kernel buffers, so every reply stays behind it.
+        session.control.input(vec![b'x'; 1024 * 1024]).unwrap();
+        for _ in 0..200 {
+            session.control.input(DEVICE_REPLY.to_vec()).unwrap();
+        }
+        // Answered once the session has taken those in: they count until they are written.
+        session.control.resize(80, 24).await.unwrap();
+        let more = (0..REPLY_BYTES)
+            .take_while(|_| session.control.input(DEVICE_REPLY.to_vec()).is_ok())
+            .count();
+        // 4 KiB of them, whatever they are joined into.
+        assert_eq!(200 + more, 315);
+        assert!(matches!(
+            session.control.input(DEVICE_REPLY.to_vec()),
+            Err(ControlError::InputDropped { .. })
+        ));
+        session.control.input(b"typed".to_vec()).unwrap();
+        session.control.close().await.unwrap();
+        assert!(matches!(
+            session.control.input(DEVICE_REPLY.to_vec()),
+            Err(ControlError::Closed)
+        ));
+    }
+
+    // Replies join the buffer that is being written, so it may never be written to its end.
+    #[tokio::test]
+    async fn device_replies_leave_their_room_as_they_are_written() {
+        const TYPED: usize = 1024 * 1024;
+        const READ: usize = 100;
+        let fixture = Fixture::new(&format!(
+            "/usr/bin/stty raw -echo; printf READY; /usr/bin/head -c {} >/dev/null; printf DONE; while :; do :; done",
+            TYPED + READ * DEVICE_REPLY.len(),
+        ));
+        let (sink, mut rx, _rejected) = receiver();
+        let session = start(fixture.options(), Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        session.control.input(vec![b'x'; TYPED]).unwrap();
+        let fill = || {
+            (0..REPLY_BYTES)
+                .take_while(|_| session.control.input(DEVICE_REPLY.to_vec()).is_ok())
+                .count()
+        };
+        assert_eq!(fill(), REPLY_BYTES / DEVICE_REPLY.len());
+        output_until(&mut rx, b"DONE").await;
+        assert!(fill() >= READ);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_does_not_wait_where_there_is_no_restore_command() {
+        let fixture = Fixture::new(
+            r#"/usr/bin/stty -echo; printf READY; read -r line; printf 'got:%s\n' "$line""#,
+        );
+        let (sink, mut rx, _rejected) = receiver();
+        let _clock = hold_clock();
+        let started = Instant::now();
+        let session = start(fixture.options(), Some(sink)).unwrap();
+        output_until(&mut rx, b"READY").await;
+        session.control.input(b"now\n".to_vec()).unwrap();
+        assert_eq!(output_until(&mut rx, b"\n").await, b"got:now\r\n");
+        assert_eq!(Instant::now(), started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_command_and_the_input_behind_it_are_dropped_by_close() {
         // The tty echoes what is written to it, whether or not the program reads.
         let fixture = Fixture::new("trap '' HUP; printf READY; while read -r line; do :; done");
         let mut options = fixture.options();
@@ -1623,6 +1836,7 @@ printf 'second=%s\n' "$second""#,
         let _clock = hold_clock();
         let session = start(options, Some(sink)).unwrap();
         output_until(&mut rx, b"READY").await;
+        session.control.input(b"held\n".to_vec()).unwrap();
         session.control.close().await.unwrap();
         advance(Duration::from_millis(400)).await;
         // One more actor turn, so a command wrongly queued at the deadline is written.
@@ -1633,7 +1847,9 @@ printf 'second=%s\n' "$second""#,
         let (bytes, _) = collect_exit(&mut after).await;
         let ring = replay(&session.control.snapshot(None).await.unwrap());
         for seen in [bytes, ring] {
-            assert!(!seen.windows(11).any(|window| window == b"never-typed"));
+            for dropped in [b"never-typed".as_slice(), b"held"] {
+                assert!(!seen.windows(dropped.len()).any(|window| window == dropped));
+            }
         }
     }
 
@@ -1648,6 +1864,7 @@ printf 'second=%s\n' "$second""#,
             let _clock = hold_clock();
             let session = start(options, Some(sink)).unwrap();
             output_until(&mut rx, b"READY").await;
+            session.control.input(b"held\n".to_vec()).unwrap();
             // This task runs before the session it wakes, so the session finds both.
             advance(RESTORE_DELAY).await;
             session.control.close().await.unwrap();
@@ -1662,10 +1879,11 @@ printf 'second=%s\n' "$second""#,
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_restore_command_is_charged_to_the_input_budget_until_it_is_written_or_dropped() {
+    async fn a_restore_command_and_the_input_behind_it_are_charged_until_written_or_dropped() {
         const LINE: &str = "tmux attach";
+        const HELD: &str = "held\n";
         let fixture = Fixture::new(
-            r#"/usr/bin/stty -echo; printf READY; while read -r line; do printf 'got:%s\n' "$line"; [ "$line" = quit ] && exit; done"#,
+            r#"/usr/bin/stty -echo; printf READY; while read -r line; do printf 'got:%s\n' "$line"; done"#,
         );
         let free = |session: &StartedSession| session.control.input_space.bytes.available_permits();
         let charged = INPUT_BYTES - (LINE.len() + 1 + ENTRY_BYTES);
@@ -1677,15 +1895,22 @@ printf 'second=%s\n' "$second""#,
             let session = start(options, Some(sink)).unwrap();
             assert_eq!(free(&session), charged, "{ending}");
             output_until(&mut rx, b"READY").await;
+            session.control.input(HELD.into()).unwrap();
+            let behind = HELD.len() + ENTRY_BYTES;
+            assert_eq!(free(&session), charged - behind, "{ending}");
             match ending {
                 "written" => {
                     advance(RESTORE_DELAY).await;
-                    assert_eq!(output_until(&mut rx, b"\n").await, b"got:tmux attach\r\n");
+                    assert_eq!(
+                        output_until(&mut rx, b"got:held\r\n").await,
+                        b"got:tmux attach\r\ngot:held\r\n"
+                    );
                 }
                 "closed" => session.control.close().await.unwrap(),
                 _ => {
-                    session.control.input(b"quit\n".to_vec()).unwrap();
-                    collect_exit(&mut rx).await;
+                    let shell = Pid::from_raw(session.pid as i32).unwrap();
+                    process::kill_process(shell, Signal::KILL).unwrap();
+                    assert!(collect_exit(&mut rx).await.0.is_empty());
                 }
             }
             assert_eq!(free(&session), INPUT_BYTES, "{ending}");

@@ -9,6 +9,7 @@
 // null focused API.
 
 import type { Terminal } from '@xterm/xterm';
+import type { Destination } from './destination';
 
 export type SlotId = string;
 
@@ -16,9 +17,12 @@ export type SlotId = string;
 export interface PaneApi {
   /** Raw bytes to this pane's PTY (false = socket not open, frame dropped). */
   sendInput(text: string): boolean;
-  /** Paste text into this pane's PTY (bracketed-paste aware).
-   *  False = data socket down, the text was DROPPED. */
-  paste(text: string): boolean;
+  /** Where what is given to this pane right now goes, for an action that ends later. */
+  destination(): Destination;
+  /** Paste text into this pane's PTY (bracketed-paste aware), or into the message of the chat over it;
+   *  with `to`, where the pane was then, whatever is over the terminal by now.
+   *  False = the data socket is down or the pane is on another terminal, and the text was DROPPED. */
+  paste(text: string, to?: Destination): boolean;
   /** Upload an image file and inject its path (the mobile clipboard/paste path). */
   pasteImage(file: File): void;
   /** Open this pane's any-file picker (upload targets THIS session). Returns

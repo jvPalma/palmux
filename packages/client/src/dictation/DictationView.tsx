@@ -22,9 +22,9 @@
 // left a long dictation a ~150px column that wrapped at every other word and ran
 // the card to the height of the dock.
 //
-// The record button drives its OWN useDictation. This view is self-contained by
-// design (its props are just the two sinks, Copy and Insert); a host that owns
-// the recorder should lift that state rather than run a second recorder.
+// THE RECORDER IS THE APP'S, and this view only shows and toggles it. A view is
+// unmounted when the dock shows another one, and a recorder of its own would go
+// on listening with no Stop on screen.
 
 import {
   type SyntheticEvent,
@@ -36,7 +36,7 @@ import {
 } from 'react';
 import { Button, IconButton } from '../ui';
 import { Icon } from '../ui/icons';
-import { useDictation } from './useDictation';
+import type { DictationState } from './useDictation';
 import './dictation-view.css';
 
 interface Entry {
@@ -50,9 +50,13 @@ interface Entry {
 }
 
 export interface DictationViewProps {
+  /** What the app's recorder is doing. */
+  state: DictationState;
+  /** Start recording, or stop and transcribe. */
+  onToggle: () => void;
   /** Copy to the OS clipboard; the caller owns the toast. */
   onCopy: (text: string) => void;
-  /** Paste into the focused terminal; the caller owns failure feedback. */
+  /** Paste a stored entry into the focused terminal; the caller owns failure feedback. */
   onInsert: (text: string) => void;
 }
 
@@ -125,7 +129,7 @@ function Transcript({ name, text }: { name: string; text: string }) {
   );
 }
 
-export function DictationView({ onCopy, onInsert }: DictationViewProps) {
+export function DictationView({ state, onToggle, onCopy, onInsert }: DictationViewProps) {
   const [entries, setEntries] = useState<Entry[] | null>(null);
   const [error, setError] = useState('');
   /** Entry id currently being transcribed — at most one at a time (it is paid). */
@@ -149,6 +153,7 @@ export function DictationView({ onCopy, onInsert }: DictationViewProps) {
       if (!res.ok) throw new Error(String(res.status));
       const json = (await res.json()) as { entries: Entry[] };
       setEntries(json.entries);
+      setError('');
     } catch {
       setError('Could not load history');
     }
@@ -158,21 +163,15 @@ export function DictationView({ onCopy, onInsert }: DictationViewProps) {
     void load();
   }, [load]);
 
-  const dictation = useDictation({
-    onText: (text) => {
-      onInsert(text);
-      // The clip is now on disk, so the list is stale the moment this returns.
-      void load();
-    },
-    onError: (message) => setError(message),
-    onAutoStop: () => setError('Recording hit the 5 minute limit — transcribing what there is'),
-    // 0 = no client-side pre-reject; the server owns the cap and answers 413.
-    // The recorder is already time-capped, which is the limit that actually bites.
-    maxBytes: 0,
-  });
+  // The server keeps the clip before it asks for the words, so the list is stale however it ended.
+  const lastState = useRef(state);
+  useEffect(() => {
+    if (state === 'idle' && lastState.current !== 'idle') void load();
+    lastState.current = state;
+  }, [state, load]);
 
-  const recording = dictation.state === 'recording';
-  const working = dictation.state === 'working';
+  const recording = state === 'recording';
+  const working = state === 'working';
 
   const transcribe = async (name: string): Promise<void> => {
     setBusy(name);
@@ -213,7 +212,7 @@ export function DictationView({ onCopy, onInsert }: DictationViewProps) {
         className="dictation-record"
         data-testid="dictation-record"
         disabled={working}
-        onClick={dictation.toggle}
+        onClick={onToggle}
       >
         <Icon name={recording ? 'stop' : 'mic'} size={14} />
         {recording ? 'Stop' : working ? 'Transcribing…' : 'Record'}

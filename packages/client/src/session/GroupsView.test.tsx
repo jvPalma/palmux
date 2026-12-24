@@ -92,10 +92,12 @@ const chatThrows = { now: false };
 vi.mock('../agent/ChatView', () => ({
   ChatView: ({
     tabId,
+    nonce,
     visible,
     onOpenTerminal,
   }: {
     tabId: string;
+    nonce: string | undefined;
     visible: boolean;
     onOpenTerminal: () => void;
   }) => {
@@ -103,6 +105,7 @@ vi.mock('../agent/ChatView', () => ({
     return (
       <button
         data-testid={`chat-${tabId}`}
+        data-nonce={nonce}
         data-visible={String(visible)}
         onClick={onOpenTerminal}
       />
@@ -196,7 +199,6 @@ const props = (layout: PaneLayout | null, tabs: TabMeta[], over: Partial<Props> 
     onAutoCopy: noop,
     onTransferError: noop,
     onFocusRequest: noop,
-    takeSpawnTmux: () => undefined,
     terminalGestures: {} as never,
     tabs,
     webApps: [],
@@ -397,6 +399,23 @@ describe('GroupsView chat over a terminal', () => {
     expect(screen.queryByTestId('chat-0')).toBeNull();
   });
 
+  // Under one id the list can have a terminal the pane was never let in to.
+  it('is for the terminal its pane was on last, and for a new one only once that is named', () => {
+    const tabs = [meta('0'), { ...meta('1'), nonce: 'bbbb0001' }];
+    const nonce = () => screen.getByTestId('chat-1').dataset['nonce'];
+    const told = { chatOn, openedNonces: new Map([['1', 'aaaa0001']]) };
+    const { rerender } = render(<GroupsView {...props(beside(), tabs, { chatOn })} />);
+    expect(nonce()).toBeUndefined();
+    expect(wired.get('p1')?.nonce).toBe('bbbb0001');
+    rerender(<GroupsView {...props(beside(), tabs, told)} />);
+    expect(nonce()).toBe('aaaa0001');
+    const asked = { nonce: undefined };
+    rerender(
+      <GroupsView {...props(beside(), tabs, { ...told, newTerminals: new Map([['1', asked]]) })} />,
+    );
+    expect(nonce()).toBeUndefined();
+  });
+
   it('is not drawn for a tab no pane shows, nor for one that is no terminal', () => {
     const both = new Set(['1', '2']);
     const layout = singleLeaf([ref('0'), ref('1'), ref('2', 'web')], '0');
@@ -470,13 +489,6 @@ describe('GroupsView what a terminal is told', () => {
       onIdTaken,
     });
     rerender(<GroupsView {...props(activate(layout, 'p0', '1'), tabs, told)} />);
-    expect(wired.get('p0')?.nonce).toBeUndefined();
-  });
-
-  it('is no nonce for a terminal it has yet to create, whatever the list has under the id', () => {
-    const tabs = [{ ...meta('0'), nonce: 'aaaa0000' }];
-    const layout = singleLeaf([ref('0')], '0');
-    render(<GroupsView {...props(layout, tabs, { creates: (id) => id === '0' })} />);
     expect(wired.get('p0')?.nonce).toBeUndefined();
   });
 });

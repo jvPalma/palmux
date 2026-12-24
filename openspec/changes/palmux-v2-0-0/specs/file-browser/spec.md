@@ -7,7 +7,8 @@
 Opening a file SHALL present a single pane with a **Read / Edit** toggle rather than two different tab
 kinds. In Read mode a markdown file SHALL render formatted and be editable in place (see
 markdown-rich-editor); in Edit mode the same file SHALL open in the Monaco editor. Toggling SHALL NOT
-create a second tab and SHALL preserve unsaved edits for the duration of the pane's life. A file with no
+create a second tab and SHALL preserve unsaved edits for the duration of the pane's life, except a formatted edit markdown cannot
+hold, which it SHALL ask about before discarding (see markdown-rich-editor). A file with no
 meaningful rendered form SHALL open in Edit mode with the Read option unavailable rather than showing an
 empty reader.
 

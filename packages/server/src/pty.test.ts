@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { buildShellEnv, prepareRestoreRing, PtySession, spawnSession } from './pty';
 import { spawnTransport, type PtyTransport } from './pty-transport';
 
@@ -215,6 +215,101 @@ describe('PtySession restore state', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe('input before the restore command', () => {
+    const restoring = () => {
+      const mock = mockTransport();
+      const session = new PtySession({
+        transport: mock.transport,
+        cols: 80,
+        rows: 24,
+        restoreCommand: 'tmux attach',
+        answerDa1: true,
+      });
+      return { ...mock, session, written: () => mock.transport.write.mock.calls.map(([d]) => d) };
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('goes out right behind it, each write on its own and in order', () => {
+      const { session, written } = restoring();
+      session.write('x');
+      session.write('make\r');
+      vi.advanceTimersByTime(399);
+      expect(written()).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(written()).toEqual(['tmux attach\r', 'x', 'make\r']);
+      session.write('y');
+      expect(written().slice(3)).toEqual(['y']);
+    });
+
+    // A startup file that asks what the terminal is reads until it has an answer, and what it read
+    // instead would be the command.
+    it('does not hold up what the terminal says it is, however much is held', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { session, emit, written } = restoring();
+      session.write('x');
+      emit(DA1);
+      expect(written()).toEqual([DA1_REPLY]);
+      session.write('y'.repeat(8 * 1024 * 1024));
+      expect(warn).toHaveBeenCalledTimes(1);
+      emit(DA1);
+      expect(written()).toEqual([DA1_REPLY, DA1_REPLY]);
+      vi.advanceTimersByTime(400);
+      expect(written().slice(2)).toEqual(['tmux attach\r', 'x']);
+      warn.mockRestore();
+    });
+
+    it('is dropped when the shell ends or the mirror is given up', () => {
+      const ended = restoring();
+      const disposed = restoring();
+      for (const { session } of [ended, disposed]) session.write('rm -r build\r');
+      ended.exit();
+      disposed.session.dispose();
+      vi.advanceTimersByTime(400);
+      expect([...ended.written(), ...disposed.written()]).toEqual([]);
+    });
+
+    it('ends before the write that brings it over 8 MiB, which nothing follows', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const [full, over] = [restoring(), restoring()];
+      // Each one costs its bytes and 64 more.
+      const half = 'é'.repeat(2 * 1024 * 1024 - 32);
+      for (const input of [half, half]) full.session.write(input);
+      expect(warn).not.toHaveBeenCalled();
+      for (const input of [half, `${half}!`, '\r']) over.session.write(input);
+      expect(warn).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(400);
+      over.session.write('y');
+      const lengths = ({ written }: typeof full) => written().map((data) => data.length);
+      expect(lengths(full)).toEqual([12, half.length, half.length]);
+      expect(lengths(over)).toEqual([12, half.length, 1]);
+      warn.mockRestore();
+    });
+
+    it('is bounded in how many writes it keeps, and an empty one is none', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { session, written } = restoring();
+      for (let i = 0; i < 200_000; i += 1) session.write('');
+      for (let i = 0; i < 200_000; i += 1) session.write('x');
+      vi.advanceTimersByTime(400);
+      session.write('');
+      expect(written()).toHaveLength(1 + Math.floor((8 * 1024 * 1024) / 65));
+      expect(written()).not.toContain('');
+      warn.mockRestore();
+    });
+
+    it('does not wait where there is none', () => {
+      const { transport } = mockTransport();
+      new PtySession({ transport, cols: 80, rows: 24 }).write('x');
+      expect(transport.write.mock.calls).toEqual([['x']]);
+    });
   });
 });
 

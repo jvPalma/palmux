@@ -33,7 +33,7 @@ import { languageOf } from '@palmux/shared';
 import { Icon } from '../ui/icons';
 import { editorLayoutOptions, observeEditorWidth } from './editor-layout';
 import { registerEditor, unregisterEditor } from './editor-registry';
-import { onGoto, takeGoto } from './editor-goto';
+import type { EditorGoto } from './editor-goto';
 import { onTabFocusRequest, takeTabFocus } from '../session/tab-focus';
 import { useFileWatch } from './file-watch';
 
@@ -41,9 +41,6 @@ const AUTOSAVE_MS = 2000;
 
 /** How long after the last edit of the formatted view its text is written into the buffer. */
 const LAND_MS = 300;
-
-/** The formatted view holds an edit its file cannot: a list in a table's cell, say. */
-const UNWRITABLE = 'markdown cannot hold this edit; undo it or edit the file as source';
 
 /**
  * The terminal's own family, and it must be set explicitly. Monaco's default
@@ -106,7 +103,7 @@ export interface EditorConflict {
 
 /**
  * This pane's buffer, for the formatted view of the same file. The view writes its text into the model
- * itself, when this pane tells it to: `setFlush` hands over how.
+ * itself, when this pane tells it to: `setView` hands over how.
  */
 export interface RichBufferApi {
   model: () => Monaco.editor.ITextModel;
@@ -124,10 +121,29 @@ export interface RichBufferApi {
    * or shows the buffer.
    */
   noteEdit: () => void;
+  /**
+   * Write that text now. False when markdown has none for the edit (a list in a table's cell, say): the
+   * view keeps it, and the host is told (`onUnwritable`).
+   */
+  land: () => boolean;
+  /**
+   * Throw away the edit `land` answered false for, and what was typed after it. What was typed before it
+   * is an edit of the buffer like any other, and the view shows the buffer again.
+   */
+  discardEdit: () => void;
+  /** The buffer changed under an edit markdown has no text for, and the view let that edit go. */
+  editLost: () => void;
   /** Ctrl+S. */
   save: () => void;
-  /** `flush` answers false when markdown has no text for the edit, and has then written nothing. */
-  setFlush: (flush: (() => boolean) | null) => void;
+  setView: (view: RichView | null) => void;
+}
+
+/** What the formatted view does with an edit the model does not have yet. */
+interface RichView {
+  /** Write it. False when markdown has no text for it, and then nothing was written. */
+  flush: () => boolean;
+  /** Let one go that was refused, and write what there was a text for before it. */
+  discard: () => void;
 }
 
 interface EditorPaneProps {
@@ -142,6 +158,11 @@ interface EditorPaneProps {
    * report "saved" over a write the server refused. `null` clears it.
    */
   onSaveError?: ((message: string | null) => void) | undefined;
+  /**
+   * True while the formatted view has, or has just lost, an edit markdown has no text for. A state of
+   * its own: the file can be in a conflict, or its last save have failed, at the same time.
+   */
+  onUnwritable?: ((unwritable: boolean) => void) | undefined;
   /**
    * A save landed (2xx, autosave included), or Ctrl+S was pressed on a clean
    * buffer. A host that previews the tab pins it on this.
@@ -166,6 +187,8 @@ interface EditorPaneProps {
   onConflict?: ((conflict: EditorConflict | null) => void) | undefined;
   /** The buffer once it holds the text, and `null` when it goes (an unmount, another file). */
   onApi?: ((api: RichBufferApi | null) => void) | undefined;
+  /** Put the cursor here, once for each object: now, or when the text is there. */
+  goTo?: EditorGoto | null | undefined;
 }
 
 /** `clean`: nothing to write. `started`: a PUT began. `queued`: one is in flight, re-run after it. */
@@ -184,7 +207,9 @@ export const EditorPane = ({
   watching = true,
   fileEtags = false,
   onConflict,
+  onUnwritable,
   onApi,
+  goTo = null,
 }: EditorPaneProps) => {
   const hostRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -202,6 +227,8 @@ export const EditorPane = ({
   onUnreadableRef.current = onUnreadable;
   const onConflictRef = useRef(onConflict);
   onConflictRef.current = onConflict;
+  const onUnwritableRef = useRef(onUnwritable);
+  onUnwritableRef.current = onUnwritable;
   const onApiRef = useRef(onApi);
   onApiRef.current = onApi;
   // Read at load: a file loaded before the server's `ready` said it has versions is not conditional.
@@ -220,8 +247,6 @@ export const EditorPane = ({
   useEffect(() => {
     let disposed = false;
     let stopWidthWatch: (() => void) | null = null;
-    let stopGoto: (() => void) | null = null;
-    let waitLayout: { dispose(): void } | null = null;
     let instance: Monaco.editor.IStandaloneCodeEditor | undefined;
     let autosave: ReturnType<typeof setTimeout> | undefined;
     let landing: ReturnType<typeof setTimeout> | undefined;
@@ -235,6 +260,7 @@ export const EditorPane = ({
     onDirtyRef.current(tabId, false);
     onSaveErrorRef.current?.(null);
     onConflictRef.current?.(null);
+    onUnwritableRef.current?.(false);
 
     void (async () => {
       try {
@@ -328,14 +354,15 @@ export const EditorPane = ({
         let generation = 0;
         // A reload from disk writes the model, which is not an edit.
         let applying = false;
-        // The formatted view holds an edit the model does not have yet, and how to write it there.
+        // The formatted view, and whether it holds an edit the model does not have yet.
+        let richView: RichView | null = null;
         let pending = false;
-        let flush: (() => boolean) | null = null;
-        // That edit has no text in markdown, and the host was told.
+        // That edit has no text in markdown, and the host was told. Still true once the edit was lost to
+        // a change of the buffer, until the next edit: nothing else would say that it is gone.
         let unwritable = false;
         // Of the file as last read or written, which the model alone cannot tell.
         let mixedEndings = hasMixedEndings(content);
-        let onEndingsSettled: (() => void) | null = null;
+        let reread: (() => void) | null = null;
 
         const isClean = () => !pending && model.getAlternativeVersionId() === savedVersion;
 
@@ -343,6 +370,12 @@ export const EditorPane = ({
           const isDirty = !isClean();
           setDirty(isDirty);
           onDirtyRef.current(tabId, isDirty);
+        };
+
+        const setUnwritable = (next: boolean) => {
+          if (unwritable === next) return;
+          unwritable = next;
+          onUnwritableRef.current?.(next);
         };
 
         // An edit, wherever it was made.
@@ -360,14 +393,12 @@ export const EditorPane = ({
         const land = (): boolean => {
           clearTimeout(landing);
           if (!pending) return true;
-          if (flush?.() === false) {
-            unwritable = true;
-            onSaveErrorRef.current?.(UNWRITABLE);
+          if (richView?.flush() === false) {
+            setUnwritable(true);
             return false;
           }
           pending = false;
-          if (unwritable) onSaveErrorRef.current?.(null);
-          unwritable = false;
+          setUnwritable(false);
           markDirty();
           return true;
         };
@@ -416,7 +447,7 @@ export const EditorPane = ({
             editor.restoreViewState(view);
           }
           pending = false;
-          unwritable = false;
+          setUnwritable(false);
           savedVersion = model.getAlternativeVersionId();
           generation += 1;
           markDirty();
@@ -540,7 +571,7 @@ export const EditorPane = ({
                 savedVersion = version;
                 if (mixedEndings) {
                   mixedEndings = false;
-                  onEndingsSettled?.();
+                  reread?.();
                 }
                 leaveConflict();
                 markDirty();
@@ -679,7 +710,9 @@ export const EditorPane = ({
         pollRef.current = ask;
 
         model.onDidChangeContent(() => {
-          if (!applying) edited();
+          if (applying) return;
+          if (!pending) setUnwritable(false);
+          edited();
         });
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
           if (save() === 'clean') onSavedRef.current?.();
@@ -690,10 +723,10 @@ export const EditorPane = ({
           mixedEndings: () => mixedEndings,
           onModelContentChange: (cb) => {
             const sub = model.onDidChangeContent(cb);
-            onEndingsSettled = cb;
+            reread = cb;
             return () => {
               sub.dispose();
-              onEndingsSettled = null;
+              reread = null;
             };
           },
           hasTextFocus: () => editor.hasTextFocus(),
@@ -704,38 +737,31 @@ export const EditorPane = ({
             clearTimeout(landing);
             landing = setTimeout(land, LAND_MS);
           },
+          land,
+          discardEdit: () => {
+            clearTimeout(landing);
+            pending = false;
+            richView?.discard();
+            setUnwritable(false);
+            // The autosave of an earlier edit may have come due while this one held every save up.
+            if (isClean()) markDirty();
+            else edited();
+          },
+          editLost: () => {
+            // Thrown away because somebody asked: a Reload.
+            if (applying) return;
+            clearTimeout(landing);
+            pending = false;
+            setUnwritable(true);
+            markDirty();
+          },
           save: () => {
             if (save() === 'clean') onSavedRef.current?.();
           },
-          setFlush: (next) => {
-            flush = next;
+          setView: (next) => {
+            richView = next;
           },
         });
-        // `palmux open file:line`: a request made before the text loaded, or any later one.
-        if (filePath) {
-          const go = () => {
-            const at = takeGoto(filePath);
-            if (!at) return;
-            const position = { lineNumber: at.line, column: at.column ?? 1 };
-            editor.setPosition(position);
-            // A hidden pane has no height to centre in, so it scrolls when it is first laid out.
-            waitLayout?.dispose();
-            waitLayout = null;
-            if (editor.getLayoutInfo().height > 0) {
-              editor.revealPositionInCenter(position);
-              return;
-            }
-            const sub = editor.onDidLayoutChange((info) => {
-              if (info.height <= 0) return;
-              sub.dispose();
-              waitLayout = null;
-              editor.revealPositionInCenter(position);
-            });
-            waitLayout = sub;
-          };
-          go();
-          stopGoto = onGoto(filePath, go);
-        }
       } catch (e) {
         if (!disposed) {
           setFailure(e instanceof Error ? e.message : String(e));
@@ -757,8 +783,6 @@ export const EditorPane = ({
       onApiRef.current?.(null);
       document.removeEventListener('visibilitychange', onHide);
       stopWidthWatch?.();
-      stopGoto?.();
-      waitLayout?.dispose();
       pollRef.current = async () => {};
       saveRef.current = () => 'queued';
       editorRef.current = null;
@@ -773,6 +797,24 @@ export const EditorPane = ({
     (signal) => pollRef.current(signal),
     src,
   );
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (goTo === null || state !== 'ready' || !editor) return;
+    const position = { lineNumber: goTo.line, column: goTo.column ?? 1 };
+    editor.setPosition(position);
+    if (editor.getLayoutInfo().height > 0) {
+      editor.revealPositionInCenter(position);
+      return;
+    }
+    // A hidden pane has no height to centre in, so it scrolls when it is first laid out.
+    const sub = editor.onDidLayoutChange((info) => {
+      if (info.height <= 0) return;
+      sub.dispose();
+      editor.revealPositionInCenter(position);
+    });
+    return () => sub.dispose();
+  }, [goTo, state]);
 
   // Follow the code size (the terminal's, until one is set) live: settings pub/sub
   // → updateOptions.

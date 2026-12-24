@@ -70,7 +70,7 @@ import {
   TabMenu,
   type TabGrouping,
 } from './session/SessionTabs';
-import { displayTitle, pruneRecord, reorderIds } from './session/tab-meta';
+import { displayTitle, neighborAfterClose, pruneRecord, reorderIds } from './session/tab-meta';
 import {
   decideGroupDrop,
   groupEdgeTarget,
@@ -78,7 +78,7 @@ import {
   outsideForeignGroup,
   type GroupEdge,
 } from './session/tab-groups';
-import { useTabGroups } from './session/useTabGroups';
+import { useTabGroups, type SendKill } from './session/useTabGroups';
 import { SessionDrawer, type DrawerActions, type DrawerView } from './session/SessionDrawer';
 import {
   accepts,
@@ -117,7 +117,8 @@ import {
   writeSelection,
   type WindowSelection,
 } from './session/window-selection';
-import { createSplitRegistry } from './session/SplitFocusContext';
+import { createSplitRegistry, type PaneApi } from './session/SplitFocusContext';
+import { sameDestination, sameTerminal, type Destination } from './session/destination';
 import { requestTabFocus, takeTabFocus } from './session/tab-focus';
 import { useDictation } from './dictation/useDictation';
 import { DictationHistory } from './dictation/DictationHistory';
@@ -129,6 +130,7 @@ import {
   leafOf as leafHolding,
   leaves,
   moveTab,
+  removeTab,
   resizeSash,
   splitPane,
   swapTab,
@@ -143,9 +145,17 @@ import { decide, type WorkspaceEffect, type WorkspaceEvent } from './session/wor
 import { GroupDropOverlay } from './session/GroupDropOverlay';
 import { GroupsView } from './session/GroupsView';
 import { ComposerBar } from './agent/ComposerBar';
-import { onChatTabsStored, pruneChatTabs, readChatTabs, writeChatTab } from './agent/chat-tabs';
-import { messageOf, useListed } from './agent/shown-session';
-import { type MobileGestures, type TakeSpawnTmux } from './terminal/TerminalPane';
+import {
+  isChatTab,
+  onChatTabsStored,
+  readChatTabs,
+  settleChatTabs,
+  writeChatTab,
+  type ChatTabs,
+} from './agent/chat-tabs';
+import { useListed } from './agent/shown-session';
+import { type AskedTerminal, type MobileGestures } from './terminal/TerminalPane';
+import { cancelCreation, creationOf } from './terminal/creating';
 import { downloadFromServer } from './terminal/download';
 import { NewTabChooser } from './panes/NewTabChooser';
 import type { DropdownMenuItemSpec } from './ui';
@@ -258,9 +268,32 @@ const NO_RECLAIM: ReadonlySet<string> = new Set();
 const NONE_ENDED: ReadonlySet<string> = new Set();
 const NONE_ATTACHED: ReadonlyMap<string, string> = new Map();
 
+/** A terminal this window picked an id for, until a list has it. Once the server has made it, its name
+ *  (`nonce`) is all that is held. Until then the list says nothing about it: another window can have
+ *  picked the same id, and what is listed under it is that window's terminal. */
+interface NewTerminal extends AskedTerminal {
+  /** Whether it is shown as chat. Not in the storage, which says it of the terminal that is listed. */
+  readonly isChat?: boolean;
+  /** The user has closed it: it goes as soon as it has a name to be closed by. */
+  readonly isClosing?: boolean;
+}
+const NO_NEW_TERMINALS: ReadonlyMap<string, NewTerminal> = new Map();
+
 /** A tab the full list knows and this window does not show: another window holds it. */
 const heldElsewhere = (full: TabMeta[], visible: TabMeta[], id: string): boolean =>
   full.some((t) => t.id === id) && !visible.some((t) => t.id === id);
+
+/** The tab under `id`, as far as anything has said it. */
+function tabNamed(
+  tabs: TabMeta[],
+  newTerminals: ReadonlyMap<string, NewTerminal>,
+  id: string,
+): TabMeta {
+  const asked = newTerminals.get(id);
+  const listed = asked ? undefined : tabs.find((t) => t.id === id);
+  if (listed) return listed;
+  return { id, kind: 'terminal', ...(asked?.nonce === undefined ? {} : { nonce: asked.nonce }) };
+}
 
 function downloadText(filename: string, text: string): void {
   const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
@@ -682,33 +715,20 @@ export function App() {
     sessionIdRef.current = id;
     setSessionIdRef.current(id);
   }, []);
-  // Terminal tabs chosen "open in tmux <name>": id → session name, or null for a
-  // new unnamed one. The pane on that id reads it for each socket it opens and
-  // takes it once the shell has shown that it started, because a failed spawn is
-  // tried again with it. It also goes when the tab leaves the list and when a new
-  // terminal is given the id, so a recycled id never inherits a previous target.
-  // `closed`: this window sent the tab's close, so no pane gets the name.
-  const pendingTmuxRef = useRef(new Map<string, { name: string | null; closed?: true }>());
-  // The ids this window picked for new terminals, until the server has said that it created them:
-  // `picked` while no pane has asked for one (see `GroupsView`'s `creates`), `asked` from then on. A pane
-  // peeks at its target as it opens its connection.
-  const newTerminalsRef = useRef(new Map<string, 'picked' | 'asked'>());
-  const creates = useCallback((id: string) => newTerminalsRef.current.get(id) === 'picked', []);
-  const takeSpawnTmux = useCallback<TakeSpawnTmux>((id, peek) => {
-    if (newTerminalsRef.current.has(id)) newTerminalsRef.current.set(id, 'asked');
-    const target = pendingTmuxRef.current.get(id);
-    if (peek === undefined) pendingTmuxRef.current.delete(id);
-    return target?.closed ? undefined : target?.name;
+  // The terminals this window asked for, by the id it picked for each. The ref is ahead of the render,
+  // as `tabsRef` is: a pane reads it as it opens its connection, and a name can have come by then.
+  const [newTerminals, setNewTerminals] = useState(NO_NEW_TERMINALS);
+  const newTerminalsRef = useRef(newTerminals);
+  const holdNewTerminal = useCallback((id: string, terminal: NewTerminal | null) => {
+    const next = new Map(newTerminalsRef.current);
+    if (terminal) next.set(id, terminal);
+    else next.delete(id);
+    newTerminalsRef.current = next;
+    setNewTerminals(next);
   }, []);
-  // Every close goes through here. The tmux target goes with the kill, not with the next
-  // broadcast: another terminal can have the id by then, and the list never shows it missing.
-  // Sent is not done, though: a kill lost with its connection leaves the tab, and its target.
-  // `nonce` is the terminal's, read BEFORE the user is asked: by the answer another device can have
-  // closed it, and the id can be a terminal nobody asked about.
-  const sendKill = useCallback((id: string, nonce: string | undefined) => {
-    if (!wsControlRef.current?.sendKill(id, nonce)) return;
-    const target = pendingTmuxRef.current.get(id);
-    if (target) pendingTmuxRef.current.set(id, { ...target, closed: true });
+  const askedTerminal = useCallback((id: string) => newTerminalsRef.current.get(id), []);
+  const sendKill = useCallback<SendKill>(({ id, nonce }) => {
+    wsControlRef.current?.sendKill(id, nonce);
   }, []);
 
   // The LATEST tab list, ahead of React: whatever changes the list (a `sessions`
@@ -1078,29 +1098,66 @@ export function App() {
   // This device's own choice (agent/chat-tabs.ts). The ref is ahead of the render, as `tabsRef` is.
   const [chatTabs, setChatTabs] = useState(readChatTabs);
   const chatTabsRef = useRef(chatTabs);
-  const holdChatTabs = useCallback((next: ReadonlySet<string>) => {
+  const holdChatTabs = useCallback((next: ChatTabs) => {
     chatTabsRef.current = next;
     setChatTabs(next);
   }, []);
   useEffect(() => onChatTabsStored(holdChatTabs), [holdChatTabs]);
+  const chatIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const id of new Set([...chatTabs.keys(), ...newTerminals.keys()])) {
+      const tab = tabNamed(tabs, newTerminals, id);
+      if (newTerminals.get(id)?.isChat ?? isChatTab(chatTabs, tab)) ids.add(id);
+    }
+    return ids;
+  }, [chatTabs, newTerminals, tabs]);
+  const tabOf = useCallback(
+    (id: string) => tabNamed(tabsRef.current, newTerminalsRef.current, id),
+    [],
+  );
+  const isChat = useCallback(
+    (id: string) =>
+      newTerminalsRef.current.get(id)?.isChat ?? isChatTab(chatTabsRef.current, tabOf(id)),
+    [tabOf],
+  );
+  // The terminal under an id has a name, by its own connection or, from a server that names none, by the
+  // list that has it: what waited for one is done with it.
+  const nameNewTerminal = useCallback(
+    (id: string, nonce: string | undefined) => {
+      const asked = newTerminalsRef.current.get(id);
+      const listed = tabsRef.current.find((t) => t.id === id);
+      if (!asked && listed) return;
+      const isListed = nonce === undefined || listed?.nonce === nonce;
+      holdNewTerminal(id, isListed ? null : { nonce });
+      const tab = { id, kind: 'terminal' as const, ...(nonce === undefined ? {} : { nonce }) };
+      if (asked?.isClosing) sendKill(tab);
+      if (asked?.isChat) holdChatTabs(writeChatTab(chatTabsRef.current, tab, true));
+    },
+    [holdNewTerminal, holdChatTabs, sendKill],
+  );
   // The keyboard follows the switch of the tab that has it, and only once the switch is on screen:
   // asked before, the terminal would still count itself as the one on show and keep it.
   const switchedChatRef = useRef<string | null>(null);
   const toggleChat = useCallback(
     (id: string) => {
       if (id === sessionIdRef.current && !mobileActiveRef.current) switchedChatRef.current = id;
-      holdChatTabs(writeChatTab(chatTabsRef.current, id, !chatTabsRef.current.has(id)));
+      const asked = newTerminalsRef.current.get(id);
+      if (asked && asked.nonce === undefined) {
+        holdNewTerminal(id, { ...asked, isChat: !asked.isChat });
+        return;
+      }
+      holdChatTabs(writeChatTab(chatTabsRef.current, tabOf(id), !isChat(id)));
     },
-    [holdChatTabs],
+    [holdChatTabs, holdNewTerminal, isChat, tabOf],
   );
   useEffect(() => {
     const id = switchedChatRef.current;
     switchedChatRef.current = null;
     if (id !== null) requestTabFocus(id);
-  }, [chatTabs]);
+  }, [chatIds]);
   // On a phone the composer takes the extra-keys bar's place, and the soft keyboard types in it.
   const chatShown =
-    mobileActive && !onChooserPage && activeKind === 'terminal' && chatTabs.has(activeTab.id);
+    mobileActive && !onChooserPage && activeKind === 'terminal' && chatIds.has(activeTab.id);
   const chatShownRef = useRef(chatShown);
   chatShownRef.current = chatShown;
 
@@ -1371,44 +1428,38 @@ export function App() {
   // Dictated text goes in through `paste`, never `sendInput`: paste is
   // bracketed-paste aware, so even if a line break survived the server's
   // sanitiser the shell would insert it rather than RUN the line.
-  // Words dictated in a chat are for the message being written there, which is settled as the recording
-  // starts: by the time they come the owner may be back at the terminal, where they would be typed into
-  // a shell, or on another conversation.
-  const dictatedMessageRef = useRef<((text: string) => boolean) | null>(null);
+  // Where the words go is settled as the recording is asked for: by the time they come the owner may be
+  // at another terminal, or back from a chat, whose message would be typed into a shell.
+  const beginDictation = () => registry.focusedApi()?.destination() ?? null;
+  const onDictated = (text: string, to: Destination | null | undefined) => {
+    // Every failure leaves the text ONLY in the server-side history — say
+    // so, or a 5-minute dictation silently evaporates.
+    const keep = (why: string) => showToast(`${why} — saved to dictation history`, historyAction);
+    if (!to) {
+      keep('No focused terminal');
+      return;
+    }
+    if (to.message) {
+      if (!to.message(text)) keep('No conversation');
+      return;
+    }
+    const shownIn: PaneApi[] = [];
+    registry.forEachApi((api) => {
+      if (sameTerminal(api.destination().terminal, to.terminal)) shownIn.push(api);
+    });
+    if (!shownIn[0]) keep('Session changed');
+    else if (!shownIn[0].paste(text, to)) keep('Terminal not connected');
+  };
   const dictation = useDictation({
-    onText: (text) => {
-      const message = dictatedMessageRef.current;
-      if (message) {
-        if (!message(text))
-          showToast('No conversation — saved to dictation history', historyAction);
-        return;
-      }
-      const api = registry.focusedApi();
-      // Either failure leaves the text ONLY in the server-side history — say
-      // so, or a 5-minute dictation silently evaporates.
-      if (!api) showToast('No focused terminal — saved to dictation history', historyAction);
-      else if (!api.paste(text)) {
-        showToast('Terminal not connected — saved to dictation history', historyAction);
-      }
-    },
+    begin: beginDictation,
+    onText: onDictated,
     // A failed transcription KEPT the clip, so the toast offers the way back to
     // it — the message alone was unusable at 1.4s (the action holds it for 6).
     onError: (msg, recoverable) => showToast(msg, recoverable ? historyAction : undefined),
     onAutoStop: () => showToast('Time limit reached — transcribing what was recorded'),
     maxBytes: maxUploadBytes,
   });
-  const { state: dictationState, toggle: toggleRecording } = dictation;
-  const toggleDictation = useCallback(() => {
-    if (dictationState === 'idle') {
-      const id = sessionIdRef.current;
-      const inChat =
-        activeKindRef.current === 'terminal' &&
-        !onChooserPageRef.current &&
-        chatTabsRef.current.has(id);
-      dictatedMessageRef.current = inChat ? messageOf(id) : null;
-    }
-    toggleRecording();
-  }, [dictationState, toggleRecording]);
+  const { toggle: toggleDictation } = dictation;
 
   // The dictation notification pins to the FOCUSED pane's corner — in split
   // mode it must identify which terminal the text will land in.
@@ -1493,6 +1544,16 @@ export function App() {
     pressEditorKey(sessionIdRef.current, name, mods);
     return true;
   }, []);
+  // What a key of the bar is for is the tab under the finger as it lands: that one can close, and the next
+  // take its place, before the finger lifts.
+  const holdKeyTarget = useCallback(() => {
+    const tab = sessionIdRef.current;
+    const to = registry.focusedApi()?.destination();
+    return () => {
+      const now = registry.focusedApi()?.destination();
+      return sessionIdRef.current === tab && (to && now ? sameDestination(to, now) : to === now);
+    };
+  }, [registry]);
   const onPasteImage = useCallback(
     (file: File) => registry.focusedApi()?.pasteImage(file),
     [registry],
@@ -1506,10 +1567,12 @@ export function App() {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const barRef = useRef<ExtraKeysBarHandle>(null);
   const getMods = useCallback(() => barRef.current?.takeMods() ?? { ...NO_MODS }, []);
+  const getTerminal = useCallback(() => registry.focusedApi()?.destination().terminal, [registry]);
   const kbd = useSoftKeyboard({
     taRef,
     active: mobileActive,
     sendInput,
+    getTerminal,
     getMods,
     isBlocked: kbdBlocked,
     pasteText,
@@ -1692,16 +1755,71 @@ export function App() {
   // The ids the server refused since the last list: another window's terminals, which this list cannot
   // name yet. Two of them would be asked for in turn, without end and each at once.
   const refusedIdsRef = useRef(new Set<string>());
-  const freshTerminalId = useCallback((listed: TabMeta[] = tabsRef.current): string => {
-    const exclude = [...listed.map((t) => t.id), ...refusedIdsRef.current, sessionIdRef.current];
-    const current = layoutRef.current;
-    if (current) for (const l of leaves(current)) for (const t of l.tabs) exclude.push(t.id);
-    const id = nextFreeId(exclude);
-    // A terminal whose shell never started can leave its tmux target under an id that is free again.
-    pendingTmuxRef.current.delete(id);
-    newTerminalsRef.current.set(id, 'picked');
-    return id;
+  const freshTerminalId = useCallback(
+    (asked: NewTerminal = { isChat: false }, listed: TabMeta[] = tabsRef.current): string => {
+      const exclude = [
+        ...listed.map((t) => t.id),
+        ...refusedIdsRef.current,
+        ...newTerminalsRef.current.keys(),
+        sessionIdRef.current,
+      ];
+      const current = layoutRef.current;
+      if (current) for (const l of leaves(current)) for (const t of l.tabs) exclude.push(t.id);
+      const id = nextFreeId(exclude);
+      holdNewTerminal(id, asked);
+      return id;
+    },
+    [holdNewTerminal],
+  );
+  /** The tab that the pane which holds `id` shows; the window's, where no pane holds it: on the phone,
+   *  and before the first layout is drawn. */
+  const shownBeside = useCallback((id: string): string | null => {
+    const layout = groupsEnabledRef.current ? layoutRef.current : null;
+    const held = layout && leafHolding(layout, id);
+    return held ? held.active : sessionIdRef.current;
   }, []);
+  // The server is to make no terminal for this window under the id any more: what it was to run, and a
+  // connection that may still ask for it, go with it.
+  const giveUpNewTerminal = useCallback(
+    (id: string) => {
+      cancelCreation(id);
+      holdNewTerminal(id, null);
+    },
+    [holdNewTerminal],
+  );
+  // A new terminal that was closed goes from this window alone. The tab the list may have under the id
+  // is another window's, and stays.
+  const dropNewTerminal = useCallback(
+    (id: string) => {
+      const isShown = shownBeside(id) === id;
+      giveUpNewTerminal(id);
+      pendingTabs.delete(id);
+      if (groupsEnabledRef.current) {
+        commitLayout((current) => removeTab(current, id, tabOrder()));
+        return;
+      }
+      if (!isShown) return;
+      const others = visibleTabsRef.current.map((t) => t.id).filter((other) => other !== id);
+      const next = neighborAfterClose([...others, id], id, new Set(others));
+      if (next === null) setChooserPage(true);
+      else showTab(next);
+    },
+    [shownBeside, giveUpNewTerminal, pendingTabs, commitLayout, tabOrder, showTab],
+  );
+  // Every close goes through here. `tab` is read BEFORE the user is asked: by the answer another device
+  // can have closed it, and the id can be a terminal nobody asked about. A new terminal is closed by the
+  // name its own connection gave it, whatever is listed under the id. While that one has not said it the
+  // close waits, and where no connection has asked for the terminal yet there is nothing to close.
+  const killTab = useCallback<SendKill>(
+    (tab) => {
+      const asked = tab.kind === 'terminal' ? newTerminalsRef.current.get(tab.id) : undefined;
+      if (!asked) sendKill(tab);
+      else if (asked.nonce !== undefined) sendKill({ ...tab, nonce: asked.nonce });
+      else if (creationOf(tab.id)) holdNewTerminal(tab.id, { ...asked, isClosing: true });
+      else dropNewTerminal(tab.id);
+    },
+    [sendKill, holdNewTerminal, dropNewTerminal],
+  );
 
   // Another window picked the same id and the server gave it that one, so this window's terminal gets
   // another: in the same pane, for the same tmux session. The tab under the old id is left alone.
@@ -1716,18 +1834,21 @@ export function App() {
         takenInDragRef.current.push(taken);
         return;
       }
-      newTerminalsRef.current.delete(taken);
-      const held =
-        groupsEnabledRef.current && layoutRef.current && leafHolding(layoutRef.current, taken);
-      // No pane holds it on the phone, nor before the first layout is drawn: the selection says it.
-      if ((held ? held.active : sessionIdRef.current) !== taken) return;
-      const id = freshTerminalId(listed);
+      const asked = newTerminalsRef.current.get(taken);
+      // It was made after all, while the drag went on.
+      if (asked?.nonce !== undefined) return;
+      if (asked?.isClosing) {
+        dropNewTerminal(taken);
+        return;
+      }
+      giveUpNewTerminal(taken);
+      if (shownBeside(taken) !== taken) return;
+      const id = freshTerminalId(asked, listed);
       seenTermIdsRef.current.delete(id);
-      const target = pendingTmuxRef.current.get(taken);
-      pendingTmuxRef.current.delete(taken);
-      if (target) pendingTmuxRef.current.set(id, target);
       if (takeTabFocus(taken)) requestTabFocus(id);
       pendingTabs.delete(taken);
+      const held =
+        groupsEnabledRef.current && layoutRef.current && leafHolding(layoutRef.current, taken);
       if (!held) {
         showTab(id);
         return;
@@ -1736,7 +1857,15 @@ export function App() {
       if (sessionIdRef.current === taken) sessionIdRef.current = id;
       commitLayout((current) => swapTab(current, taken, { id, kind: 'terminal' }));
     },
-    [freshTerminalId, showTab, pendingTabs, commitLayout],
+    [
+      freshTerminalId,
+      showTab,
+      pendingTabs,
+      commitLayout,
+      giveUpNewTerminal,
+      dropNewTerminal,
+      shownBeside,
+    ],
   );
 
   // Apply one declarative effect from the workspace controller.
@@ -1859,18 +1988,26 @@ export function App() {
   // list cannot: under one id it can name a terminal the pane is not on, given that id while this window
   // was offline or created by another window that picked the same one, and nobody has seen that one here.
   const [paneNonces, setPaneNonces] = useState(NONE_ATTACHED);
+  // The last one each was let in to, kept while its connection is down or ended: its chat goes on.
+  const [openedNonces, setOpenedNonces] = useState(NONE_ATTACHED);
   // `null` is a pane whose connection is down or ended: its last screen stays up, and what the terminal
   // does now is not on it.
-  const onTerminalAttached = useCallback((id: string, nonce: string | null) => {
-    if (nonce !== null) newTerminalsRef.current.delete(id);
-    setPaneNonces((prev) => {
-      if ((prev.get(id) ?? null) === nonce) return prev;
-      const next = new Map(prev);
-      if (nonce === null) next.delete(id);
-      else next.set(id, nonce);
-      return next;
-    });
-  }, []);
+  const onTerminalAttached = useCallback(
+    (id: string, nonce: string | null) => {
+      if (nonce !== null) {
+        nameNewTerminal(id, nonce);
+        setOpenedNonces((prev) => (prev.get(id) === nonce ? prev : new Map(prev).set(id, nonce)));
+      }
+      setPaneNonces((prev) => {
+        if ((prev.get(id) ?? null) === nonce) return prev;
+        const next = new Map(prev);
+        if (nonce === null) next.delete(id);
+        else next.set(id, nonce);
+        return next;
+      });
+    },
+    [nameNewTerminal],
+  );
   // A terminal under its end card is not being looked at: it runs on elsewhere, or another one has its
   // id, and what either does is to be told.
   const [endedIds, setEndedIds] = useState<ReadonlySet<string>>(NONE_ENDED);
@@ -1974,7 +2111,7 @@ export function App() {
     fullTabsRef: tabsRef,
     dirtyRef,
     wsRef: wsControlRef,
-    sendKill,
+    sendKill: killTab,
     showToast,
   });
   const {
@@ -2362,9 +2499,6 @@ export function App() {
     // long blip), so the first `sessions` after EVERY open is the one it takes them back on.
     ws.onOpen(() => {
       awaitingReclaimRef.current = true;
-      // A close sent on the connection before may never have arrived, so its tab can be started
-      // again. If it did arrive, the list that follows leaves the tab out and drops the target.
-      for (const [id, { name }] of pendingTmuxRef.current) pendingTmuxRef.current.set(id, { name });
       sendViewing();
     });
     // A detached window takes back the tabs its layout holds that `list` shows with no owner
@@ -2492,16 +2626,12 @@ export function App() {
         // controller reads seenTermIds); `setTabs` is async so `tabsRef.current`
         // is still the OLD list the close-nav decision needs.
         for (const t of msg.tabs) if (t.kind === 'terminal') seenTermIdsRef.current.add(t.id);
-        // A tab that left the list takes its tmux target with it: the id can come back as another
-        // terminal. Only a tab that WAS listed: a new one is not until its attach creates it.
-        for (const { id } of tabsRef.current) {
-          if (!msg.tabs.some((t) => t.id === id)) pendingTmuxRef.current.delete(id);
-        }
         // An id whose pane went before it asked for the terminal is anyone's again.
         for (const id of newTerminalsRef.current.keys()) {
           const kept = layoutRef.current && leafHolding(layoutRef.current, id);
           const selected = id === sessionIdRef.current && !onChooserPageRef.current;
-          if (!kept && !selected) newTerminalsRef.current.delete(id);
+          const listed = msg.tabs.some((t) => t.id === id);
+          if (!kept && !selected && !listed && !creationOf(id)) holdNewTerminal(id, null);
         }
         // A terminal this window picked an id for is pending until a broadcast lists it, and from
         // then on the server's list is the truth. The layout hook forgets the ids it RENDERS with
@@ -2517,22 +2647,23 @@ export function App() {
           // A tab of another kind under the id of a terminal this window asked for is another's too,
           // and the pane would become that tab before the server has refused the terminal.
           const elsewhere = (t.window ?? null) !== myWindow;
-          const awaited = newTerminalsRef.current.has(t.id);
-          if (elsewhere ? awaited || pendingTabs.has(t.id) : awaited && t.kind !== 'terminal')
+          const asked = newTerminalsRef.current.get(t.id);
+          // It has been made, and what the list says is what became of it.
+          if (asked?.nonce !== undefined) holdNewTerminal(t.id, null);
+          else if (elsewhere ? asked || pendingTabs.has(t.id) : asked && t.kind !== 'terminal')
             onIdTaken(t.id, msg.tabs);
           // A server that names no terminals tells no pane that its own was created.
-          else if (awaited && t.nonce === undefined) newTerminalsRef.current.delete(t.id);
+          else if (asked && t.nonce === undefined) nameNewTerminal(t.id, undefined);
           const held = layoutRef.current && leafHolding(layoutRef.current, t.id);
           const heldKind = held ? held.tabs.find((r) => r.id === t.id)?.kind : undefined;
           if (heldKind === undefined || heldKind === t.kind) pendingTabs.delete(t.id);
         }
-        // Ids are recycled, so a closed terminal takes its place among the chats with it. Read from
-        // the whole list: a terminal another window shows is still open.
+        // Read from the whole list: a terminal another window shows is still open.
         holdChatTabs(
-          pruneChatTabs(
+          settleChatTabs(
             chatTabsRef.current,
-            (id) =>
-              pendingTabs.has(id) || msg.tabs.some((t) => t.id === id && t.kind === 'terminal'),
+            msg.tabs,
+            (id) => pendingTabs.has(id) || newTerminalsRef.current.has(id),
           ),
         );
         // Group model + collapse pruning is owned by useTabGroups. An older server
@@ -2572,6 +2703,7 @@ export function App() {
             // A legacy `/<id>` names its tab outright: nothing else tells the layout to show it.
             // An id the list lacks is a fresh terminal, as it always was. One another window holds
             // falls through to a plain `/` resolve.
+            if (!shown.some((t) => t.id === boot.id)) holdNewTerminal(boot.id, { isChat: false });
             showTab(boot.id);
           } else {
             // A detached window was opened for a tab (`?tab=`), which wins when this window shows it.
@@ -2737,6 +2869,8 @@ export function App() {
     heldTabIds,
     sendViewing,
     holdChatTabs,
+    holdNewTerminal,
+    nameNewTerminal,
     onIdTaken,
   ]);
 
@@ -2885,12 +3019,12 @@ export function App() {
       if (spec.kind === 'terminal') {
         // The id excludes every tab and every pane member (any may not be broadcast yet), so the
         // fresh one can never collide with an existing tab.
-        const id = freshTerminalId();
+        //
         // A terminal is not created through the server at all — the client picks
         // a free id and the PTY spawns on the first /ws attach. So a tmux target
-        // cannot be sent with a create message; it waits here for the pane that
-        // is about to mount on this id to collect it.
-        if (spec.tmux !== undefined) pendingTmuxRef.current.set(id, { name: spec.tmux });
+        // cannot be sent with a create message; it is held for the pane that is
+        // about to mount on this id.
+        const id = freshTerminalId({ tmux: spec.tmux, isChat: false });
         if (takeFocus) requestTabFocus(id);
         selectTab(id);
         return true;
@@ -2914,9 +3048,8 @@ export function App() {
   // Close = kill, with kind-appropriate confirmation owned here.
   const closeTab = useCallback(
     (id: string) => {
-      const tab = tabsRef.current.find((t) => t.id === id);
-      const kind = tab?.kind ?? 'terminal';
-      if (kind === 'terminal') {
+      const tab = tabOf(id);
+      if (tab.kind === 'terminal') {
         if (
           !window.confirm(
             `Kill terminal ${id}? The shell and everything running in it will be terminated.`,
@@ -2924,12 +3057,12 @@ export function App() {
         ) {
           return;
         }
-      } else if (kind === 'editor' && dirtyRef.current[id]) {
+      } else if (tab.kind === 'editor' && dirtyRef.current[id]) {
         if (!window.confirm('This editor tab has unsaved changes. Close and discard them?')) return;
       }
-      sendKill(id, tab?.nonce);
+      killTab(tab);
     },
-    [sendKill],
+    [killTab, tabOf],
   );
 
   // Ctrl+W / Cmd+W never closes the app window: see `close-key.ts`. Capture
@@ -2976,9 +3109,9 @@ export function App() {
         `Close ${victims.length} tab${victims.length > 1 ? 's' : ''}?`,
       );
       if (!message || !window.confirm(message)) return;
-      for (const { id, nonce } of victims) sendKill(id, nonce);
+      victims.forEach(killTab);
     },
-    [sendKill],
+    [killTab],
   );
 
   // Reload app, behind the same discard confirm closing a dirty editor gets.
@@ -3049,8 +3182,9 @@ export function App() {
   const confirmMove = useCallback(
     (ids: string[], leaving: boolean): boolean => {
       const listed = tabsRef.current;
-      // The server knows a terminal only once its pane attaches: a pending one has nothing to move.
-      if (ids.some((id) => !listed.some((t) => t.id === id))) {
+      // The server knows a terminal only once its pane attaches: a pending one has nothing to move, and
+      // what is listed under its id by then can be another window's.
+      if (ids.some((id) => newTerminalsRef.current.has(id) || !listed.some((t) => t.id === id))) {
         showToast('Wait for the terminal to start');
         return false;
       }
@@ -4038,7 +4172,7 @@ export function App() {
         onReorder={handlers.onReorder}
         onDropFromOtherPane={handlers.onDropFromOtherPane}
         grouping={handlers.grouping}
-        chatOn={chatTabs}
+        chatOn={chatIds}
         onToggleChat={toggleChat}
       />
     );
@@ -4105,16 +4239,17 @@ export function App() {
               onCliGit={onCliGit}
               onCliWeb={onCliWeb}
               onFocusRequest={focusLeafById}
-              takeSpawnTmux={takeSpawnTmux}
+              askedTerminal={askedTerminal}
               terminalGestures={terminalGestures}
               window={myWindow}
               onTerminalEndCard={onTerminalEndCard}
               onIdTaken={onIdTaken}
               onTerminalAttached={onTerminalAttached}
-              creates={creates}
-              chatOn={chatTabs}
+              openedNonces={openedNonces}
+              chatOn={chatIds}
               onToggleChat={toggleChat}
               tabs={visibleTabs}
+              newTerminals={newTerminals}
               webApps={webApps}
               quickLinks={settings.quickLinks}
               onCreate={createChosenTab}
@@ -4252,6 +4387,8 @@ export function App() {
             )}
             {dockView === 'dictation' && (
               <DictationView
+                state={dictation.state}
+                onToggle={toggleDictation}
                 onCopy={(text) => void copyText(text).then(() => showToast('Copied'))}
                 onInsert={(text) => {
                   const api = registry.focusedApi();
@@ -4353,6 +4490,8 @@ export function App() {
                 ? {
                     viewContent: (
                       <DictationView
+                        state={dictation.state}
+                        onToggle={toggleDictation}
                         onCopy={(text) => void copyText(text).then(() => showToast('Copied'))}
                         onInsert={(text) => {
                           closeDrawer();
@@ -4389,7 +4528,7 @@ export function App() {
           onRecolor={recolorTab}
           onSplit={doSplit}
           onPopout={popout}
-          chatOn={chatTabs}
+          chatOn={chatIds}
           onToggleChat={toggleChat}
           onClose={closeTab}
           onCloseMany={closeMany}
@@ -4406,7 +4545,7 @@ export function App() {
           onRemoveFromGroup={removeFromGroup}
           onCloseTab={closeTab}
           onPin={pinTab}
-          chatOn={chatTabs.has(sheetTabId)}
+          chatOn={chatIds.has(sheetTabId)}
           onToggleChat={toggleChat}
           onDismiss={() => setSheetTabId(null)}
         />
@@ -4452,6 +4591,7 @@ export function App() {
           send={sendInput}
           sendKey={sendKeyToEditor}
           isBlocked={barBlocked}
+          holdTarget={holdKeyTarget}
           onHeightChange={onBarHeight}
           onAction={(a) => {
             if (a === 'keyboard') kbd.toggle();

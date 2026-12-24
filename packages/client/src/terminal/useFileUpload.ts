@@ -12,6 +12,7 @@
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { DEFAULT_MAX_UPLOAD_BYTES } from '@palmux/shared';
+import { sameTerminal, type Destination } from '../session/destination';
 import { extractPasteImage, firstFile } from './pasteFile';
 
 interface UseFileUploadParams {
@@ -21,16 +22,10 @@ interface UseFileUploadParams {
    */
   sendToPty: (text: string) => boolean;
   /**
-   * What takes the paths instead of the PTY: the message being written in the chat over it. Asked as
-   * an upload starts, because the POST can outlast the chat, or the conversation it is on.
+   * Where a file given to the pane right now goes. Asked at the gesture (the paste, the drop, the click
+   * that opens a picker), and again as the path arrives: the pane can be on another terminal by then.
    */
-  getMessage?: () => ((text: string) => boolean) | null;
-  sessionId: string;
-  /**
-   * Which terminal `sessionId` names (`TabMeta.nonce`), for ids are given out again. Asked as an upload
-   * starts and again as its path arrives. None when the server names no terminals.
-   */
-  getNonce?: () => string | undefined;
+  destination: () => Destination;
   /** Server-enforced size cap (bytes); the client rejects oversize files early. */
   maxBytes: number;
   /** The `.term-wrap` element — the drop target. */
@@ -42,9 +37,10 @@ interface UseFileUploadParams {
    *  paste to the FOCUSED pane, not the first-registered one. Default focused. */
   getFocused?: () => boolean;
   /**
-   * Called after a path is injected. Used to return keyboard focus to the
-   * terminal — otherwise the picker button keeps focus and the Enter meant to
-   * submit the path re-triggers the button.
+   * Called after a path is injected, while the keyboard is still where it was
+   * as the upload began, or nowhere. Used to return it to the terminal —
+   * otherwise the picker button keeps focus and the Enter meant to submit the
+   * path re-triggers the button.
    */
   onUploaded?: () => void;
   /** Upload feedback (e.g. a toast). */
@@ -71,8 +67,9 @@ export interface UseFileUploadResult {
    * result and `onReturn` as `openPicker`.
    */
   openImagePicker: (onReturn?: () => void) => boolean;
-  /** Upload one file and inject its path (extra entry points, e.g. Ctrl+Shift+V). */
-  uploadFile: (file: File) => Promise<boolean>;
+  /** Upload one file and inject its path (extra entry points, e.g. Ctrl+Shift+V), at `to` when the
+   *  gesture was earlier than this. */
+  uploadFile: (file: File, to?: Destination) => Promise<boolean>;
 }
 
 /**
@@ -88,37 +85,30 @@ const formatSize = (bytes: number): string => {
   return mb >= 1 ? `${Math.round(mb)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 };
 
-/** Where the files of one pick go, whatever is on screen when they are done. */
-interface Destination {
-  sessionId: string;
-  nonce: string | undefined;
-  /** Null: the PTY of `sessionId`. */
-  message: ((text: string) => boolean) | null;
-}
-
-const destinationOf = ({ sessionId, getNonce, getMessage }: UseFileUploadParams): Destination => ({
-  sessionId,
-  nonce: getNonce?.(),
-  message: getMessage?.() ?? null,
-});
-
 export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult {
   const [dragActive, setDragActive] = useState(false);
   const paramsRef = useRef(params);
   paramsRef.current = params;
   const inputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  // Where the files of each input's picker go: where the owner was as they opened it.
+  const openedForRef = useRef(new Map<HTMLInputElement, Destination>());
   // Ends the picker currently awaiting its return (calling its `onReturn`).
   const settlePickerRef = useRef<(() => void) | null>(null);
 
   /**
    * Upload one file and type its path. `prefix` separates it from a path
    * already typed by an earlier file in the same batch — without it two paths
-   * would run together into one unusable token. Returns whether a path landed.
+   * would run together into one unusable token. `from` had the keyboard as the
+   * upload, or its batch, began. Returns whether a path landed.
    */
   const upload = useCallback(
-    async (file: File, prefix = '', to?: Destination): Promise<boolean> => {
-      const { sessionId, nonce, message } = to ?? destinationOf(paramsRef.current);
+    async (
+      file: File,
+      to = paramsRef.current.destination(),
+      prefix = '',
+      from = document.activeElement,
+    ): Promise<boolean> => {
       const { maxBytes, onError } = paramsRef.current;
       // 0 is the server saying the user took the limit OFF (maxUploadBytes: 0), so
       // it must NOT fall back to the default — that would keep rejecting files the
@@ -130,7 +120,7 @@ export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult 
         onError?.(`File too large (max ${formatSize(cap)})`);
         return false;
       }
-      const query = new URLSearchParams({ session: sessionId });
+      const query = new URLSearchParams({ session: to.terminal.id });
       if (file.name) query.set('filename', file.name);
       let res: Response;
       try {
@@ -160,26 +150,28 @@ export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult 
         onError?.('Upload failed — bad server response');
         return false;
       }
-      if (message) {
-        if (message(prefix + path)) return true;
+      if (to.message) {
+        if (to.message(prefix + path)) return true;
         paramsRef.current.onError?.(`No conversation — path not inserted (${path})`);
         return false;
       }
       // Re-read params: the user may have switched sessions while the POST was in
       // flight — injecting into the *new* session's PTY would type into whatever
-      // runs there, so drop with an explicit message instead. The same id is no proof
-      // of the same terminal: another may have been given it since.
-      const { sendToPty, getNonce, onUploaded, onError: err } = paramsRef.current;
-      if (paramsRef.current.sessionId !== sessionId || getNonce?.() !== nonce) {
+      // runs there, so drop with an explicit message instead. A chat that has come over
+      // the terminal since is no other terminal: the path is typed under it.
+      const { sendToPty, destination, onUploaded, onError: err } = paramsRef.current;
+      if (!sameTerminal(destination().terminal, to.terminal)) {
         err?.(`Session changed — path not inserted (${path})`);
         return false;
       }
       // No trailing newline — the user reviews and submits the path.
       if (!sendToPty(prefix + path)) {
-        err?.('Disconnected — path not inserted');
+        err?.(`Disconnected — path not inserted (${path})`);
         return false;
       }
-      onUploaded?.();
+      // Somewhere else, the user went there meanwhile and types there.
+      const now = document.activeElement;
+      if (now === null || now === document.body || now === from) onUploaded?.();
       return true;
     },
     [],
@@ -189,11 +181,11 @@ export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult 
   // upload lands, so the order the user picked in is the order they arrive in —
   // firing the POSTs in parallel would let a small file overtake a large one.
   const uploadAll = useCallback(
-    async (files: File[]) => {
-      const to = destinationOf(paramsRef.current);
+    async (files: File[], to: Destination) => {
+      const from = document.activeElement;
       let typed = false;
       for (const file of files) {
-        if (await upload(file, typed ? ' ' : '', to)) typed = true;
+        if (await upload(file, to, typed ? ' ' : '', from)) typed = true;
       }
     },
     [upload],
@@ -276,7 +268,8 @@ export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult 
       input.addEventListener('change', () => {
         const files = Array.from(input.files ?? []);
         input.value = ''; // allow re-picking the same file
-        if (files.length) void uploadAll(files);
+        const to = openedForRef.current.get(input);
+        if (to && files.length) void uploadAll(files, to);
       });
       document.body.appendChild(input);
       return input;
@@ -334,6 +327,7 @@ export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult 
   const launch = useCallback(
     (input: HTMLInputElement | null, onReturn?: () => void): boolean => {
       if (!input) return false;
+      openedForRef.current.set(input, paramsRef.current.destination());
       // A new launch means the user got past the previous dialog, so its return
       // is already due: settle it rather than leave a listener nobody will hear.
       settlePickerRef.current?.();

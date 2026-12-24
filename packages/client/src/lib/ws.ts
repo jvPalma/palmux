@@ -26,6 +26,8 @@ const RECONNECT_CAP_MS = 4000;
 // frame comes back within the window, the socket is dead → close → reconnect.
 const HEARTBEAT_MS = 15000;
 const PONG_TIMEOUT_MS = 4000;
+/** What the server keeps of the same input while the shell starts (`EARLY_INPUT_MAX`). */
+const HELD_INPUT_MAX = 64 * 1024;
 
 export class WsClient {
   private ws: WebSocket | null = null;
@@ -36,10 +38,15 @@ export class WsClient {
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   private pongTimer: ReturnType<typeof setTimeout> | undefined;
 
-  private readonly binaryHandlers: BinaryHandler[] = [];
-  private readonly messageHandlers: MessageHandler[] = [];
-  private readonly openHandlers: VoidHandler[] = [];
-  private readonly closeHandlers: VoidHandler[] = [];
+  // One of each: a connection has one owner at a time, and the next one's take the place of its own.
+  private binaryHandler: BinaryHandler | undefined;
+  private messageHandler: MessageHandler | undefined;
+  private openHandler: VoidHandler | undefined;
+  private closeHandler: VoidHandler | undefined;
+
+  /** What was typed for the terminal this connection is to create, until the server has named it. */
+  private held: ArrayBuffer[] | null = null;
+  private heldRoom = 0;
 
   private readonly onOnline = () => this.reconnectNow();
   private readonly onVisible = () => {
@@ -65,7 +72,7 @@ export class WsClient {
     // "opened somewhere else" for a session this client never lost. That it is over is said here
     // when the browser has not: a closing handshake can wait long after the network came back.
     if (this.abandon()) {
-      this.closeHandlers.forEach((h) => h());
+      this.closeHandler?.();
       if (this.destroyed || this.stopped) return;
     }
     try {
@@ -75,24 +82,24 @@ export class WsClient {
       this.ws.onopen = () => {
         this.reconnectDelay = RECONNECT_BASE_MS;
         this.startHeartbeat();
-        this.openHandlers.forEach((h) => h());
+        this.openHandler?.();
       };
 
       this.ws.onmessage = (ev) => {
         this.markAlive(); // any inbound frame proves the socket is alive
         if (ev.data instanceof ArrayBuffer) {
-          this.binaryHandlers.forEach((h) => h(ev.data as ArrayBuffer));
+          this.binaryHandler?.(ev.data);
         } else if (typeof ev.data === 'string') {
           const msg = parseServerMessage(ev.data);
           if (!msg || msg.type === 'pong') return; // pong is an internal liveness reply
-          this.messageHandlers.forEach((h) => h(msg));
+          this.messageHandler?.(msg);
         }
       };
 
       this.ws.onclose = () => {
         this.ws = null;
         this.stopHeartbeat();
-        this.closeHandlers.forEach((h) => h());
+        this.closeHandler?.();
         if (!this.destroyed && !this.stopped) {
           const wait = Math.random() * this.reconnectDelay;
           clearTimeout(this.reconnectTimer);
@@ -137,26 +144,31 @@ export class WsClient {
   }
 
   /**
-   * Later reconnects of this client ask for no tmux session. The URL names one only so that the
-   * attach which starts the shell can open it; once the shell is up, asking again could run it over
-   * a newer restore snapshot after a server restart.
+   * This connection is to create a terminal: what is typed for it waits until `nameTerminal`, through
+   * a reconnect as well, because until then the server may still refuse the creation.
    */
-  dropTmuxTarget(): void {
-    this.url = this.url.replace(/&tmux=[^&]*/, '');
+  holdInput(): void {
+    this.held = [];
+    this.heldRoom = HELD_INPUT_MAX;
   }
 
   /**
-   * Later reconnects of this client name the terminal they are for. A terminal this window creates
-   * has no nonce until the server's greeting on this socket brings one, and without one a reconnect
-   * would start a new shell under the id once the shell is gone.
+   * The server has said which terminal this is, undefined where it names none. Later reconnects ask for
+   * that one, and no more for what a new one was to run, which is the server's to keep from here on.
+   * What was typed for it goes out.
    */
-  setNonce(nonce: string): void {
-    this.url = `${this.url.replace(/&nonce=[^&]*/, '')}&nonce=${nonce}`;
+  nameTerminal(nonce: string | undefined): void {
+    const url = this.url.replace(/&(?:tmux|nonce)=[^&]*/g, '');
+    this.url = nonce === undefined ? url : `${url}&nonce=${nonce}`;
+    const held = this.held ?? [];
+    this.held = null;
+    for (const data of held) this.sendBinary(data);
   }
 
   /** Halt auto-reconnect (e.g. after the PTY exits). A full reload restarts it. */
   stopReconnect(): void {
     this.stopped = true;
+    this.held = null;
     this.stopHeartbeat();
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
@@ -215,16 +227,16 @@ export class WsClient {
   }
 
   onBinary(h: BinaryHandler): void {
-    this.binaryHandlers.push(h);
+    this.binaryHandler = h;
   }
   onMessage(h: MessageHandler): void {
-    this.messageHandlers.push(h);
+    this.messageHandler = h;
   }
   onOpen(h: VoidHandler): void {
-    this.openHandlers.push(h);
+    this.openHandler = h;
   }
   onClose(h: VoidHandler): void {
-    this.closeHandlers.push(h);
+    this.closeHandler = h;
   }
 
   /** Whether a frame sent now would go out (the socket is open). */
@@ -237,8 +249,16 @@ export class WsClient {
     return this.sendBinary(new TextEncoder().encode(text).buffer);
   }
 
-  /** Returns false when the socket isn't open and the frame was dropped. */
+  /** Returns false when the frame was dropped: the socket isn't open, or what is held is full. */
   sendBinary(data: ArrayBuffer): boolean {
+    if (this.held) {
+      // Once a frame does not fit, none after it does either: without the paste before it, a command
+      // would be another one.
+      this.heldRoom -= data.byteLength;
+      if (this.heldRoom < 0) return false;
+      this.held.push(data);
+      return true;
+    }
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     this.ws.send(data);
     return true;
@@ -346,6 +366,7 @@ export class WsClient {
    */
   retire(): void {
     this.destroyed = true;
+    this.held = null;
     this.stopHeartbeat();
     clearTimeout(this.reconnectTimer);
     window.removeEventListener('online', this.onOnline);

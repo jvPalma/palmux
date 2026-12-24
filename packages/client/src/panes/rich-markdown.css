@@ -3,7 +3,8 @@
    editing library needs of its box, and the markup it writes in another shape than the viewer's.
    And the diagrams of both views (mermaid.ts), which load this sheet with their first one. */
 
-/* Why a file opened in Edit: under the pane's header (FilePane.tsx), once this chunk has said so. */
+/* What the formatted view says of the file, under the pane's header (FilePane.tsx): why it opened in
+   Edit, or that its text cannot hold an edit. This chunk is loaded by the time there is either. */
 .rich-md-note {
   flex: 0 0 auto;
   margin: 0;
@@ -12,6 +13,9 @@
   border-bottom: 1px solid var(--t-surface);
   color: var(--t-subtext);
   font-size: var(--fs-1);
+}
+.rich-md-note[data-tone='error'] {
+  color: var(--t-accent-alt);
 }
 
 .md-body.rich-md {

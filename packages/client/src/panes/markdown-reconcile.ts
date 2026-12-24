@@ -82,17 +82,134 @@ export const SrcIndex = Extension.create({
 const EDGE_NEWLINES = /^\n+|\n+$/g;
 
 // Read as markdown it is a rule and a heading, which count and round-trip like any others: the
-// formatted view would then offer the metadata as prose to edit.
-const FRONT_MATTER = /^(---|\+\+\+)[ \t]*\n([\s\S]*?\n)(?:\1|\.\.\.)[ \t]*(?:\n|$)/;
+// formatted view would then offer the metadata as prose to edit. YAML may have directives above it.
+const FRONT_MATTER = /^(?:%.*\n\s*)*(---|\+\+\+)[ \t]*\n([\s\S]*?\n)(?:\1|\.\.\.)[ \t]*(?:\n|$)/;
 
-/** A key, on the first line that is neither empty nor a comment. */
-const STARTS_WITH_KEY = /^(?:[ \t]*(?:#.*)?\n)*[^\s-].*:\s/;
+/** One YAML ends a line at these and another has them in a text. */
+const ODD_LINE_ENDS = /[\u0085\u2028\u2029]/;
 
-/** With an empty line under it `---` can be a rule too, and what follows says which. `+++` never is one. */
+/** Nothing, a comment (a heading here), or an anchor of what is on the lines below (an entity here). */
+const SAYS_NOTHING = /^(?:&\S*[ \t]*)?(?:#.*)?$/;
+
+/**
+ * A key and its colon. An alias and a list in brackets can be one, and are emphasis and a link otherwise.
+ * No other key begins with their signs, nor with those of a quote, a table, code and a picture.
+ */
+const YAML_KEY = /^(?:\*(?:[\w-]+|\S+\s+)|\[.*\]\s*|(?![*[>|`@]|!\[).*):(?:\s|$)/;
+
+/**
+ * What else a mapping has at its margin: an item, a marked key, the end of a document, a directive, the
+ * mark of a block, a tag, and a mapping in braces.
+ */
+const YAML_MARK =
+  /^(?:(?:[-?]|---|\.\.\.)(?:\s|$)|%|[|>][-+\d]*\s*(?:#.*)?$|(?:(?!!\[)[!&]\S*(?:\s+|$))*(?:[{#]|$))/;
+
+/** What no mapping begins with: an item, a block, and emphasis, since an alias has its anchor above it. */
+const NOT_FIRST = /^(?:-(?:[ \t]|$)|[|>]|\*.*\*)/;
+
+/** The end of a document, which a line of any kind can follow. */
+const DOCUMENT_END = /^(?:---|\.\.\.)\s/;
+
+/** Far enough in for code, unless it goes on with the text above it. */
+const CODE = /^(?: {4}| {0,3}\t)/;
+const HEADING = /^ {0,3}#{1,6}(?:\s|$)/;
+
+/** What a value can have before it on its line: the mark of an item or of a key, a tag, an anchor, a key. */
+const BEFORE_VALUE = /[^\S\n]+|[-?](?=\s)|[!&]\S*|(?!["'[{#])(?:(?!\s#).)*?:(?=\s)/y;
+const COLON = /[^\S\n]*:(?=\s)/y;
+
+/**
+ * One part of a value in quotes or brackets: all that is in quotes, a comment, a tag or an anchor, a sign,
+ * or a word, which can have a quote inside.
+ */
+const PART =
+  /"(?:[^"\\]|\\[\s\S])*"|'(?:[^']|'')*'(?!')|(?<=\s)#.*|!<[^\s<>]*>|[!&][^\s,[\]{}]*|[\s,:?[\]{}]|[^\s"'#,:?[\]{}](?:[^,:#[\]{}]|:(?=[^\s,[\]{}])|(?<=\S)#)*/y;
+
+const partAt = (part: RegExp, body: string, at: number): string | undefined => {
+  part.lastIndex = at;
+  return part.exec(body)?.[0];
+};
+
+/** Where the quote or the bracket at `start` is closed. Null when it is not. */
+function closedAt(body: string, start: number): number | null {
+  let at = start;
+  let depth = 0;
+  do {
+    const part = partAt(PART, body, at);
+    if (part === undefined) return null;
+    if (part === '[' || part === '{') depth += 1;
+    if (part === ']' || part === '}') depth -= 1;
+    at += part.length;
+  } while (depth > 0);
+  return at;
+}
+
+/**
+ * Follow the line at `start` to where its value ends, which can be lines below. `owner` is where the
+ * item or the key of that value begins, if it has one. Null for a value that is not closed.
+ */
+function followValue(body: string, start: number): { end: number; owner?: number } | null {
+  let owner = start;
+  let at = start;
+  for (;;) {
+    const before = partAt(BEFORE_VALUE, body, at);
+    if (before !== undefined) {
+      if (!/^[\s!&]/.test(before)) owner = at;
+      at += before.length;
+      continue;
+    }
+    const first = body.charAt(at);
+    if (first === '\n' || first === '#') return { end: at };
+    if (!/["'[{]/.test(first)) return { end: at, owner };
+    const end = closedAt(body, at);
+    if (end === null) return null;
+    const colon = partAt(COLON, body, end);
+    if (colon === undefined) return { end, owner };
+    owner = at;
+    at = end + colon.length;
+  }
+}
+
+/**
+ * Whether the text between the fences can be a YAML mapping: it begins as one, and no line at its margin
+ * is one that only markdown has. The lines that a value goes on over are not looked at.
+ */
+function isMetadata(body: string): boolean {
+  let margin = Infinity;
+  let isUnderText = false;
+  /** Lines further in than this are the text of the last value. */
+  let valueMargin = Infinity;
+  for (let at = 0; at < body.length; at = body.indexOf('\n', at) + 1) {
+    const line = body.slice(at, body.indexOf('\n', at));
+    if (margin === Infinity && !isUnderText && CODE.test(line)) continue;
+    const text = line.replace(/^[ \t]+/, '');
+    if (SAYS_NOTHING.test(text)) {
+      isUnderText = text !== '' && !HEADING.test(line);
+      continue;
+    }
+    const indent = line.length - text.length;
+    if (indent > valueMargin) continue;
+    if (margin === Infinity && NOT_FIRST.test(text)) return false;
+    margin = Math.min(margin, indent);
+    if (indent === margin && !YAML_KEY.test(text) && !YAML_MARK.test(text)) return false;
+    if (DOCUMENT_END.test(text)) return true;
+    const value = followValue(body, at + indent);
+    if (value === null) return true;
+    valueMargin = value.owner === undefined ? Infinity : value.owner - at;
+    at = value.end;
+  }
+  return margin < Infinity;
+}
+
+/**
+ * With an empty line under it `---` can be a rule too, and what is between it and the next one says
+ * which. Text that can be both is taken for metadata, since a refusal costs the formatted view and a
+ * mistake the metadata. `+++` never is a rule.
+ */
 function hasFrontMatter(text: string): boolean {
   const [, fence, body] = FRONT_MATTER.exec(text) ?? [];
   if (body === undefined) return false;
-  return fence === '+++' || !body.startsWith('\n') || STARTS_WITH_KEY.test(body);
+  return fence === '+++' || !body.startsWith('\n') || ODD_LINE_ENDS.test(body) || isMetadata(body);
 }
 
 /**
@@ -161,6 +278,69 @@ export function reconcile(
     return untouched || BLANK_LINE.test(own) ? own : '\n\n';
   });
   return reads(apart) ? apart : null;
+}
+
+/**
+ * The newest text among an editor's documents, one after each edit and oldest first. Null when none of
+ * them has one. An undo, or a block put back, makes one that has a text after others that had none, so
+ * what one of them answers says nothing of the next.
+ *
+ * What markdown cannot write mostly is in one block, or in two that mean something else side by side.
+ * Those read back alone tell, for nearly nothing, and most of them are the same in every document. Only
+ * one whose every block and every pair passes is read as a whole.
+ */
+export function lastText(
+  codec: MarkdownCodec,
+  source: MarkdownSource,
+  docs: readonly ProseMirrorNode[],
+): string | null {
+  const kept = remembered((node: ProseMirrorNode) => {
+    const index = indexOf(node);
+    return index !== null && isUnchanged(codec, source, index, node);
+  });
+  const writable = remembered(
+    (node: ProseMirrorNode) =>
+      kept(node) || sameContent(codec.parse(codec.serialize(node)), [node]),
+  );
+  const besides = remembered((above: ProseMirrorNode) =>
+    remembered((below: ProseMirrorNode) => {
+      // Neighbours in the source that nobody edited are written as they stand there.
+      if (kept(above) && kept(below) && indexOf(below) === indexOf(above)! + 1) return true;
+      const pair = codec.schema.topNodeType.create(null, [above, below]);
+      return reconcile(codec, source, pair) !== null;
+    }),
+  );
+  const blank = remembered(isBlank);
+  const asNew = remembered((node: ProseMirrorNode) =>
+    node.type.create({ ...node.attrs, srcIndex: null }, node.content, node.marks),
+  );
+  for (const doc of docs.toReversed()) {
+    if (!doc.children.every(writable)) continue;
+    // As `keptTexts` has it: the author's text of a block goes out once, and a copy is a new block.
+    const written = new Set<number>();
+    const blocks = doc.children
+      .filter((node) => !blank(node))
+      .map((node) => {
+        const index = kept(node) ? indexOf(node) : null;
+        if (index === null) return node;
+        if (written.has(index)) return asNew(node);
+        written.add(index);
+        return node;
+      });
+    if (!blocks.every((node, at) => at === 0 || besides(blocks[at - 1]!)(node))) continue;
+    const text = reconcile(codec, source, doc);
+    if (text !== null) return text;
+  }
+  return null;
+}
+
+/** `answer`, worked out once for each block. */
+function remembered<T>(answer: (node: ProseMirrorNode) => T): (node: ProseMirrorNode) => T {
+  const answers = new Map<ProseMirrorNode, T>();
+  return (node) => {
+    if (!answers.has(node)) answers.set(node, answer(node));
+    return answers.get(node)!;
+  };
 }
 
 /** For every block that still is what was read, its own text. */

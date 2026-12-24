@@ -392,6 +392,85 @@ describe('an armed modifier survives one key’s whole event burst', () => {
 
 // Press feedback is driven by the gesture, not `:active`: the cap shows
 // "pressed" exactly while the press would still fire a key.
+// Another device can close the terminal under the finger, and the pane then shows the next one.
+describe('a key is for what was on screen when it was pressed', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const setup = () => {
+    const send = vi.fn();
+    let shown = 'first';
+    const layout = [['b', { macro: 'CTRL b' }, { key: 'x', popup: 'y' }, 'CTRL']];
+    render(
+      <ExtraKeysBar
+        config={{ enabled: true, layout }}
+        visible
+        send={send}
+        onHeightChange={() => {}}
+        holdTarget={() => {
+          const pressedOver = shown;
+          return () => shown === pressedOver;
+        }}
+      />,
+    );
+    return { send, showNext: () => (shown = 'second') };
+  };
+  const down = (el: HTMLElement) => fireEvent.pointerDown(el, { clientX: 0, clientY: 0 });
+  const up = (el: HTMLElement) => fireEvent.pointerUp(el, { clientX: 0, clientY: 0 });
+
+  it.each([
+    ['a key', 'extra-key-b'],
+    ['a macro', 'extra-key-CTRL b'],
+    ['a key with a popup', 'extra-key-x'],
+  ])('%s lifted over another terminal is not sent', (_label, testId) => {
+    const { send, showNext } = setup();
+    const key = screen.getByTestId(testId);
+    down(key);
+    showNext();
+    up(key);
+    expect(send).not.toHaveBeenCalled();
+    tap(key);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('nor is a popup whose hold ends there', () => {
+    const { send, showNext } = setup();
+    const key = screen.getByTestId('extra-key-x');
+    down(key);
+    showNext();
+    act(() => {
+      vi.advanceTimersByTime(400);
+    });
+    up(key);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('a held key stops repeating there, and leaves an armed modifier armed', () => {
+    const { send, showNext } = setup();
+    const key = screen.getByTestId('extra-key-b');
+    down(key);
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    const sent = send.mock.calls.length;
+    expect(sent).toBeGreaterThan(0);
+    showNext();
+    const other = { pointerId: 9, clientX: 0, clientY: 0 };
+    fireEvent.pointerDown(screen.getByTestId('extra-key-CTRL'), other);
+    fireEvent.pointerUp(screen.getByTestId('extra-key-CTRL'), other);
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    up(key);
+    expect(send).toHaveBeenCalledTimes(sent);
+    expect(screen.getByTestId('extra-key-CTRL').className).toContain('armed');
+  });
+});
+
 describe('ExtraKeysBar press feedback', () => {
   const setup = () => {
     render(<ExtraKeysBar config={CONFIG} visible send={vi.fn()} onHeightChange={() => {}} />);

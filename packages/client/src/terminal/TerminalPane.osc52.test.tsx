@@ -102,6 +102,7 @@ const view = (sessionId: string) => (
   <TerminalPane
     slot="p0"
     sessionId={sessionId}
+    nonce={sessionId.repeat(8)}
     registry={createSplitRegistry()}
     settings={DEFAULTS}
     mobileActive={false}

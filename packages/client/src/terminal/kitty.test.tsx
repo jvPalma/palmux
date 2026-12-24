@@ -393,6 +393,55 @@ describe('the images a program shows with and without an id', () => {
     await redrawn(['4,6', '6,9', '8,12', '9,1']);
   });
 
+  /**
+   * A cell that shows placement `id` of image 7: the colour names the image, the underline's the
+   * placement. It is underlined as well, because xterm keeps no underline colour for a cell that is not.
+   */
+  const cellOf = (id: number, row: number, col: number): string =>
+    `\x1b[${row};${col}H\x1b[4;38;5;7;58;5;${id}m\u{10eeee}\u0305\u0305\x1b[0m`;
+
+  it('moves a placement on the screen to its placeholder cells, and only that one', async () => {
+    render(<Harness mobile={false} />);
+    await placeThree();
+    const before = held();
+    await write(command('a=p,i=7,p=1,U=1,c=1,r=1,q=2') + cellOf(1, 8, 2));
+    expect(held()).toEqual(before);
+    await redrawn(['4,6', '6,9', '8,2']);
+  });
+
+  it('moves a placement from its placeholder cells to the screen, and only that one', async () => {
+    render(<Harness mobile={false} />);
+    await show('i=7,a=t');
+    await write(command('a=p,i=7,p=1,U=1,c=1,r=1,q=2') + command('a=p,i=7,p=2,U=1,c=1,r=1,q=2'));
+    await write(cellOf(1, 8, 2) + cellOf(2, 9, 4));
+    await redrawn(['8,2', '9,4']);
+    await write(`\x1b[2;3H${command('a=p,i=7,p=1,q=2')}`);
+    await redrawn(['2,3', '9,4']);
+  });
+
+  it('keeps a placement that has no id beside the one its image gets at placeholder cells', async () => {
+    render(<Harness mobile={false} />);
+    await placeThree();
+    await write(command('a=p,i=7,U=1,c=1,r=1,q=2') + cellOf(0, 8, 2));
+    await redrawn(['2,3', '4,6', '6,9', '8,2']);
+    await write(`\x1b[9;1H${command('a=p,i=7,q=2')}`);
+    await redrawn(['2,3', '4,6', '6,9', '8,2', '9,1']);
+  });
+
+  it('leaves a placement where it is when the one to take its place is refused', async () => {
+    render(<Harness mobile={false} />);
+    await placeThree();
+    await write(command('a=p,i=7,p=1,U=1,c=1,r=1,x=999') + cellOf(1, 8, 2));
+    await redrawn(['2,3', '4,6', '6,9']);
+    await write(command('a=p,i=7,p=5,U=1,c=1,r=1,q=2') + cellOf(5, 8, 2));
+    await write(`\x1b[9;1H${command('a=p,i=7,p=5,x=999')}`);
+    await redrawn(['2,3', '4,6', '6,9', '8,2']);
+    expect(sent).toEqual([
+      '\x1b_Gi=7,p=1;EINVAL:image rendering failed\x1b\\',
+      '\x1b_Gi=7,p=5;EINVAL:image rendering failed\x1b\\',
+    ]);
+  });
+
   it('forgets the file of an image with the last placement that is deleted', async () => {
     render(<Harness mobile={false} />);
     await show('i=7,a=T,p=1');
@@ -417,7 +466,7 @@ describe('the images a program shows with and without an id', () => {
 });
 
 // What `chafa -f kitty` 1.14 prints for a 2×2 picture: the keys come in a chunk of their own and so does
-// the end, neither with a `;`.
+// the end, neither with a `;`. Other programs send the same chunks with one.
 describe('a transfer that opens and closes with no payload', () => {
   const pixels = base64(new Uint8Array(16 * 8 * 4).fill(255));
 
@@ -437,6 +486,31 @@ describe('a transfer that opens and closes with no payload', () => {
     await write(placeholders(2, 3));
     await vi.waitFor(() => expect(cellsDrawn()).toEqual(['2,3', '2,4']));
     expect(sent).toEqual([]);
+  });
+
+  describe.each([
+    ['no separator', bare],
+    ['a separator', (keys: string) => command(keys)],
+  ])('with %s in its empty chunks', (_name, empty) => {
+    const open = empty('a=T,i=7,f=24,s=1,v=1,m=1');
+
+    it.each([
+      ['all of it in the last chunk', open + command('m=0', 'AAAA')],
+      [
+        'empty chunks around the one with the pixel',
+        open + empty('m=1') + command('m=1', 'AAAA') + empty('m=1') + empty('m=0'),
+      ],
+    ])('is drawn wherever the output is cut, %s', async (_what, transfer) => {
+      render(<Harness mobile={false} />);
+      for (let cut = 0; cut < transfer.length; cut += 1) {
+        sent = [];
+        await write(transfer.slice(0, cut));
+        await write(transfer.slice(cut));
+        expect(sent, `cut at ${cut}`).toEqual(['\x1b_Gi=7;OK\x1b\\']);
+        expect(held(), `cut at ${cut}`).toEqual({ decoded: 4, retained: 3, pending: 0 });
+        await write(command('a=d,d=I,i=7'));
+      }
+    });
   });
 
   it('leaves the other commands with no payload as they were', async () => {
@@ -508,6 +582,22 @@ describe('a transfer whose every chunk is padded', () => {
     render(<Harness mobile={false} />);
     const bytes = noise(size * count);
     await write(transfer(`i=9,a=t,f=32,s=${size / 4},v=${count}`, bytes, size));
+    expect(await isKept(bytes)).toBe(true);
+    expect(sent).toEqual(['\x1b_Gi=9;OK\x1b\\']);
+  });
+
+  it.each([
+    ['no separator', bare],
+    ['a separator', (keys: string) => command(keys)],
+  ])('keeps every byte with empty chunks in between, with %s', async (_name, empty) => {
+    render(<Harness mobile={false} />);
+    const bytes = noise(512 * 5);
+    const chunks = [0, 1, 2, 3, 4].map((at) =>
+      command('m=1', base64(bytes.subarray(at * 512, (at + 1) * 512))),
+    );
+    await write(
+      empty('i=9,a=t,f=32,s=128,v=5,m=1') + chunks.join(empty('m=1').repeat(2)) + empty('m=0'),
+    );
     expect(await isKept(bytes)).toBe(true);
     expect(sent).toEqual(['\x1b_Gi=9;OK\x1b\\']);
   });

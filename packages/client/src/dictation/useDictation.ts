@@ -15,9 +15,14 @@ import { useCallback, useRef, useState } from 'react';
 /** idle → recording (mic hot) → working (uploading + transcribing) → idle. */
 export type DictationState = 'idle' | 'recording' | 'working';
 
-interface UseDictationParams {
+interface UseDictationParams<Place> {
+  /**
+   * Asked as a recording is asked for: where its words are to go. `onText` gets the answer back with
+   * them, since by then the owner can be somewhere else.
+   */
+  begin?: () => Place;
   /** Receives the cleaned line. Never called with an empty string. */
-  onText: (text: string) => void;
+  onText: (text: string, place: Place | undefined) => void;
   /**
    * `recoverable` means the words still exist server-side, so the host can offer
    * a route to them. It is a FLAG rather than wording baked into the message:
@@ -64,12 +69,13 @@ function pickMimeType(): string {
   return ''; // let the browser choose; the blob still reports its own type
 }
 
-export function useDictation({
+export function useDictation<Place>({
+  begin,
   onText,
   onError,
   onAutoStop,
   maxBytes,
-}: UseDictationParams): UseDictationResult {
+}: UseDictationParams<Place>): UseDictationResult {
   const [state, setState] = useState<DictationState>('idle');
   const [deadline, setDeadline] = useState<number | null>(null);
   const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
@@ -84,9 +90,11 @@ export function useDictation({
     audioCtx.current = null;
   }, []);
   const autoStop = useRef<number | undefined>(undefined);
+  /** The browser is asking for the microphone: there is no recorder to stop yet, and one is enough. */
+  const isAsking = useRef(false);
 
   const transcribe = useCallback(
-    async (blob: Blob) => {
+    async (blob: Blob, place: Place | undefined) => {
       if (blob.size === 0) {
         setState('idle');
         return;
@@ -136,22 +144,26 @@ export function useDictation({
         onError('Nothing heard');
         return;
       }
-      onText(text);
+      onText(text, place);
     },
     [maxBytes, onError, onText],
   );
 
   const start = useCallback(async () => {
+    const place = begin?.();
     if (!navigator.mediaDevices?.getUserMedia) {
       onError('Dictation needs HTTPS (or localhost)');
       return;
     }
     let stream: MediaStream;
+    isAsking.current = true;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch {
       onError('Microphone blocked — allow access for this site');
       return;
+    } finally {
+      isAsking.current = false;
     }
     const mimeType = pickMimeType();
     // Tap the stream for a level meter. Best-effort: an engine without
@@ -182,7 +194,7 @@ export function useDictation({
       releaseMeter();
       window.clearTimeout(autoStop.current);
       recorder.current = null;
-      void transcribe(new Blob(chunks, { type: rec.mimeType || mimeType }));
+      void transcribe(new Blob(chunks, { type: rec.mimeType || mimeType }), place);
     };
     recorder.current = rec;
     try {
@@ -207,7 +219,7 @@ export function useDictation({
       onAutoStop?.();
       rec.stop();
     }, MAX_RECORDING_MS);
-  }, [onError, onAutoStop, transcribe, releaseMeter]);
+  }, [begin, onError, onAutoStop, transcribe, releaseMeter]);
 
   const toggle = useCallback(() => {
     const rec = recorder.current;
@@ -223,6 +235,7 @@ export function useDictation({
       rec.stop(); // onstop drives the rest
       return;
     }
+    if (isAsking.current) return;
     if (state === 'working') return; // a transcription is already in flight
     void start();
   }, [start, state]);

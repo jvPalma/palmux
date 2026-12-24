@@ -14,7 +14,7 @@ The Read view of a `.md` or `.markdown` file tab SHALL be an editor showing the 
 - **THEN** the file's source shows `- [x]` on that line after the save
 
 ### Requirement: Untouched blocks keep their exact source
-Saving from the formatted view SHALL write every top-level block the owner did not change byte for byte as it was in the file, and SHALL write changed blocks in canonical markdown. If no such text parses back to the edited document, nothing SHALL be written and the header SHALL say that markdown cannot hold the edit.
+Saving from the formatted view SHALL write every top-level block the owner did not change byte for byte as it was in the file, and SHALL write changed blocks in canonical markdown. If no such text parses back to the edited document, nothing SHALL be written and a line under the header SHALL say that markdown cannot hold the edit.
 
 #### Scenario: One paragraph edited
 - **WHEN** a file uses `*` bullets and `__bold__`, and the owner edits one unrelated paragraph
@@ -51,11 +51,15 @@ The formatted view SHALL share the file tab's one buffer with Edit, so it autosa
 - **THEN** the header reads "Changed on disk" with Reload and Overwrite, and nothing is overwritten
 
 ### Requirement: Switching views keeps the text
-Read and Edit SHALL show one buffer, so switching between them with unsaved changes SHALL neither save nor lose text, and the dirty mark SHALL carry over.
+Read and Edit SHALL show one buffer, so switching between them with unsaved changes SHALL neither save nor lose text, and the dirty mark SHALL carry over. The exception is an edit markdown cannot hold, which is not in the buffer: switching to Edit SHALL ask, naming the file, before it discards that edit and what was typed after it, and SHALL keep what was typed before it.
 
 #### Scenario: Switch with edits
 - **WHEN** the owner types in Read and switches to Edit before any save
 - **THEN** Edit shows the typed text and the tab is still marked dirty
+
+#### Scenario: Switch with an edit markdown cannot hold
+- **WHEN** the line under the header says markdown cannot hold the edit and the owner switches to Edit
+- **THEN** palmux asks first; declining stays in Read with the edit, and accepting shows Edit with the text typed before it
 
 ### Requirement: Mermaid blocks render as diagrams
 A fenced code block tagged `mermaid` SHALL render as a diagram in the formatted view, themed from the palmux palette, and SHALL show its source for editing when clicked. A block that fails to parse SHALL show its source and the parse error.

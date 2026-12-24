@@ -6,14 +6,18 @@ import { requestTabFocus, resetTabFocus } from '../session/tab-focus';
 import { later, refusal, session, startServer, type FakeAgentServer } from './agent-test-support';
 import { resetDrafts, setDraftText } from './chat-drafts';
 import { Composer } from './Composer';
+import { followSessions, resetShown } from './shown-session';
 
 let server: FakeAgentServer;
 beforeEach(() => {
   server = startServer();
+  // The chat over it has listed the terminal's sessions, and says with that which terminal it is.
+  followSessions('3', [session()], true, 'aaaa0003');
 });
 afterEach(() => {
   cleanup();
   resetDrafts();
+  resetShown();
   resetTabFocus();
   vi.unstubAllGlobals();
 });
@@ -31,7 +35,7 @@ describe('sending', () => {
     // Prevented, or the field would take the newline as well.
     expect(fireEvent.keyDown(field(), { key: 'Enter' })).toBe(false);
     await waitFor(() => expect(field().value).toBe(''));
-    expect(sent()).toEqual([{ tab: '3', reg: 'r1', id: 'c1', text: 'say hi' }]);
+    expect(sent()).toEqual([{ tab: '3', reg: 'r1', id: 'c1', nonce: 'aaaa0003', text: 'say hi' }]);
   });
 
   it('sends with the button', async () => {
@@ -178,6 +182,7 @@ describe('Stop', () => {
       tab: '3',
       reg: 'r1',
       id: 'c1',
+      nonce: 'aaaa0003',
       key: 'Escape',
     });
     expect(field().value).toBe('half a thought');

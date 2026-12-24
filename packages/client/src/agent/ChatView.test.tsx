@@ -20,7 +20,7 @@ import {
 import { resetDrafts } from './chat-drafts';
 import { ChatView } from './ChatView';
 import { ComposerBar } from './ComposerBar';
-import { resetShown } from './shown-session';
+import { messageOf, resetShown } from './shown-session';
 
 let server: FakeAgentServer;
 beforeEach(() => {
@@ -39,8 +39,12 @@ afterEach(() => {
 });
 
 const onOpenTerminal = vi.fn();
-const view = (visible = true, tabId = '3') => (
-  <ChatView tabId={tabId} visible={visible} onOpenTerminal={onOpenTerminal} />
+const view = (visible = true, tabId = '3', nonce: string | undefined = `aaaa000${tabId}`) => (
+  <ChatView tabId={tabId} nonce={nonce} visible={visible} onOpenTerminal={onOpenTerminal} />
+);
+/** The chat of a terminal that this window has asked for and the server has not named yet. */
+const pendingView = (
+  <ChatView tabId="3" nonce={undefined} visible onOpenTerminal={onOpenTerminal} />
 );
 async function open(visible = true) {
   onOpenTerminal.mockClear();
@@ -312,7 +316,7 @@ describe('Claude waiting for an answer', () => {
     expect(bar()).toBeNull();
     server.sessions = [session()];
     await pass();
-    expect(keys()).toEqual([{ tab: '3', reg: 'r1', id: 'c1', key: '1' }]);
+    expect(keys()).toEqual([{ tab: '3', reg: 'r1', id: 'c1', nonce: 'aaaa0003', key: '1' }]);
     expect(bar()).toBeNull();
   });
 
@@ -365,7 +369,7 @@ describe('Claude waiting for an answer', () => {
     // The question on screen now is the new one's, with keys of its own.
     fireEvent.click(screen.getByTestId('chat-key-1'));
     await pass();
-    expect(keys()).toEqual([{ tab: '3', ...other, key: '1' }]);
+    expect(keys()).toEqual([{ tab: '3', ...other, nonce: 'aaaa0003', key: '1' }]);
   });
 
   it('shows the next conversation’s question while the key for this one is on its way', async () => {
@@ -396,7 +400,7 @@ describe('Claude waiting for an answer', () => {
     expect(fireEvent.mouseDown(field(), { detail: 1 })).toBe(false);
     fireEvent.click(field(), { detail: 1 });
     await pass();
-    expect(keys()).toEqual([{ tab: '3', reg: 'r1', id: 'c1', key: '1' }]);
+    expect(keys()).toEqual([{ tab: '3', reg: 'r1', id: 'c1', nonce: 'aaaa0003', key: '1' }]);
   });
 
   it('can be answered in the terminal instead', async () => {
@@ -445,7 +449,7 @@ describe('switching', () => {
     rerender(view(true, '4'));
     expect(rows()).toEqual([]);
     await pass();
-    expect(server.of('/agent/sessions').at(-1)?.query).toEqual({ tab: '4' });
+    expect(server.of('/agent/sessions').at(-1)?.query).toEqual({ tab: '4', nonce: 'aaaa0004' });
     expect(rows()).toEqual(['elsewhere']);
   });
 
@@ -453,6 +457,189 @@ describe('switching', () => {
     requestTabFocus('3');
     await open();
     expect(field()).toHaveFocus();
+  });
+});
+
+// Ids are recycled, and two windows can pick the same one: what runs under the id by then can be a Claude
+// nobody opened this chat for.
+describe('the terminal the chat was opened for', () => {
+  const buttons = () => [screen.getByTestId('chat-stop'), screen.getByTestId('chat-send')];
+  const bar = <ComposerBar tabId="3" onSwipe={() => {}} />;
+  const nothingSent = () => {
+    expect(server.of('/agent/send')).toEqual([]);
+    expect(server.of('/agent/keys')).toEqual([]);
+  };
+
+  it('is the one it asks about', async () => {
+    await open();
+    expect(server.of('/agent/sessions')[0]?.query).toEqual({ tab: '3', nonce: 'aaaa0003' });
+  });
+
+  it('is waited for while the server has not said which one it is', async () => {
+    const { rerender } = render(pendingView);
+    await pass(3000);
+    expect(server.log).toEqual([]);
+    expect(screen.queryByTestId('chat-none')).toBeNull();
+    expect(screen.queryByTestId('chat-composer')).toBeNull();
+    rerender(view());
+    await pass();
+    expect(server.of('/agent/sessions')).toHaveLength(1);
+    expect(field()).toBeEnabled();
+  });
+
+  // It never says so from before the terminals had names, and the terminal is under the chat.
+  it('can be left for the terminal while the server has not said which one it is', async () => {
+    onOpenTerminal.mockClear();
+    const { rerender } = render(pendingView);
+    await pass(3000);
+    expect(screen.getByTestId('chat-unnamed')).toHaveTextContent(
+      'The server has not said which terminal this is',
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Open terminal' }));
+    expect(onOpenTerminal).toHaveBeenCalledTimes(1);
+    expect(server.log).toEqual([]);
+    rerender(view());
+    await pass();
+    expect(screen.queryByTestId('chat-unnamed')).toBeNull();
+  });
+
+  it('leaves the phone’s bar nothing to write to while it is waited for', async () => {
+    document.documentElement.dataset['mobile'] = 'true';
+    render(
+      <>
+        {pendingView}
+        {bar}
+      </>,
+    );
+    await pass(3000);
+    expect(field()).toBeDisabled();
+    for (const button of buttons()) expect(button).toBeDisabled();
+  });
+
+  it('has no session when another terminal has the tab before this chat has a list', async () => {
+    server.lists = [refusal('another terminal')];
+    await open();
+    expect(screen.getByTestId('chat-none')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it.each([
+    ['desktop', undefined],
+    ['phone', 'true'],
+  ])(
+    'keeps its conversation and its draft, and sends nothing, once another one has the tab, on a %s',
+    async (_label, mobile) => {
+      if (mobile) document.documentElement.dataset['mobile'] = mobile;
+      server.sessions = [session({ pane: null })];
+      server.pages = [page([said('hello')])];
+      render(
+        <>
+          {view()}
+          {mobile && bar}
+        </>,
+      );
+      await pass();
+      type('half a thought');
+
+      server.sessions = [session({ reg: 'r9', id: 'c9', pane: null })];
+      server.lists = [refusal('another terminal')];
+      await pass(1000);
+      expect(rows()).toEqual(['hello']);
+      expect(screen.getByTestId('chat-gone')).toBeVisible();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(field().value).toBe('half a thought');
+      for (const button of buttons()) {
+        expect(button).toBeDisabled();
+        fireEvent.click(button);
+      }
+      fireEvent.keyDown(field(), { key: 'Enter' });
+      await pass();
+      nothingSent();
+
+      // The list can go wrong for a moment, as while the server restarts.
+      server.sessions = [session({ pane: null })];
+      await pass(1000);
+      expect(screen.queryByTestId('chat-gone')).toBeNull();
+      expect(field().value).toBe('half a thought');
+      for (const button of buttons()) expect(button).toBeEnabled();
+    },
+  );
+
+  // Words dictated and files uploaded for a message arrive when they do. The chat was opened again
+  // meanwhile, found another terminal, and forgot the conversation they are for.
+  it.each([
+    ['desktop', undefined],
+    ['phone', 'true'],
+  ])(
+    'is not taken for the next one by words that come late, which stay and go nowhere, on a %s',
+    async (_label, mobile) => {
+      if (mobile) document.documentElement.dataset['mobile'] = mobile;
+      const chat = (
+        <>
+          {view()}
+          {mobile && bar}
+        </>
+      );
+      const { unmount } = render(chat);
+      await pass();
+      const add = messageOf('3');
+      unmount();
+      server.lists = [refusal('another terminal'), refusal('another terminal')];
+      render(chat);
+      await pass();
+      expect(screen.getByTestId('chat-none')).toBeInTheDocument();
+
+      act(() => void add('run the tests'));
+      for (const wait of [0, 1000]) {
+        await pass(wait);
+        expect(field().value).toBe('run the tests');
+        for (const button of buttons()) {
+          expect(button).toBeDisabled();
+          fireEvent.click(button);
+        }
+        fireEvent.keyDown(field(), { key: 'Enter' });
+      }
+      await pass();
+      nothingSent();
+      type('run all the tests');
+      expect(field().value).toBe('run all the tests');
+    },
+  );
+
+  // The next terminal can show the very tmux pane this one did, with the same Claude in it, and a second
+  // can pass before the chat hears of it.
+  it.each([
+    ['the desktop', false],
+    ['a phone', true],
+  ])('is the one everything sent from %s is for', async (_, onPhone) => {
+    if (onPhone) document.documentElement.dataset['mobile'] = 'true';
+    server.sessions = [session(waiting)];
+    render(
+      <>
+        {view()}
+        {onPhone && bar}
+      </>,
+    );
+    await pass();
+    type('half a thought');
+    server.writes = [1, 2, 3].map(() => refusal('another terminal'));
+    for (const button of ['chat-stop', 'chat-send', 'chat-key-1']) {
+      fireEvent.click(screen.getByTestId(button));
+      await pass();
+    }
+    const sent = [...server.of('/agent/keys'), ...server.of('/agent/send')];
+    expect(sent.map(({ body }) => body?.['nonce'])).toEqual(Array(3).fill('aaaa0003'));
+    expect(field().value).toBe('half a thought');
+    expect(screen.getByText(/another terminal/)).toBeInTheDocument();
+  });
+
+  it('has no question to answer once another one has the tab', async () => {
+    server.sessions = [session(waiting)];
+    await open();
+    expect(screen.getByTestId('chat-waiting')).toBeInTheDocument();
+    server.lists = [refusal('another terminal')];
+    await pass(1000);
+    expect(screen.queryByTestId('chat-waiting')).toBeNull();
   });
 });
 
@@ -511,7 +698,7 @@ describe('on a phone', () => {
     fireEvent.keyDown(field(), { key: 'Enter' });
     await pass();
     expect(server.of('/agent/send').map((r) => r.body)).toEqual([
-      { tab: '3', reg: 'r2', id: 'c2', text: 'say hi' },
+      { tab: '3', reg: 'r2', id: 'c2', nonce: 'aaaa0003', text: 'say hi' },
     ]);
   });
 });

@@ -6,6 +6,7 @@
 import { useCallback, useRef, type ChangeEvent, type FocusEvent, type KeyboardEvent } from 'react';
 import type { AgentSessionInfo } from '@palmux/shared';
 import { noteEdit, sendDraft, sendKey, setDraftText, useDraft } from './chat-drafts';
+import { useShownSession } from './shown-session';
 
 /**
  * Where in its field the edit begins that a `beforeinput` announces. 0 for any kind that does not
@@ -28,9 +29,14 @@ function editStart(e: InputEvent, { selectionStart, selectionEnd }: HTMLTextArea
 
 /** Write to `session`, as `tabId` shows it. With no session there is nothing to write to. */
 export function useComposer(tabId: string, session: AgentSessionInfo | undefined) {
-  const target = session ? { tab: tabId, reg: session.reg, id: session.id } : null;
+  const shown = useShownSession(tabId);
+  const target = session
+    ? { tab: tabId, reg: session.reg, id: session.id, nonce: shown?.nonce }
+    : null;
   const draft = useDraft(target);
-  const writable = session?.canSend === true;
+  const typeable = session?.canSend === true;
+  // The server takes a write that names no terminal for whichever has the tab.
+  const writable = typeable && shown?.nonce !== undefined;
   const targetRef = useRef(target);
   targetRef.current = target;
 
@@ -52,7 +58,8 @@ export function useComposer(tabId: string, session: AgentSessionInfo | undefined
   const field = {
     className: 'chat-input',
     value: draft.text,
-    disabled: !writable,
+    // What is written stays, and stays the conversation's, also where it cannot go out.
+    disabled: !typeable,
     placeholder: 'Message Claude Code',
     'aria-label': 'Message Claude Code',
     'data-testid': 'chat-input',

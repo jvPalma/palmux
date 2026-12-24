@@ -216,6 +216,10 @@ interface TabRecord {
   pty?: PtySession;
   /** Set until the shell asked for runs or has failed to start. */
   starting?: Promise<OpenedTerminal>;
+  /** What was typed for the shell that starts, from any pane, and how many more bytes it may be. */
+  early?: { text: string; room: number };
+  /** What its shell starts with, until one has run: that can be under another server. */
+  command?: string;
   /** When the shell started, if this server started it. */
   spawnedAt?: number;
   /** Tab-group membership (isGroupId). Independent of name/color. */
@@ -241,7 +245,7 @@ interface TabRecord {
 /** What an attach gets: the terminal with its shell running, or why there is none. */
 export type OpenedTerminal = { pty: PtySession } | { error: string };
 
-/** What an attach asks of the shell it starts. */
+/** What an attach asks of the terminal it creates. */
 export interface SpawnWish {
   command?: string;
   window?: string;
@@ -323,15 +327,15 @@ export interface SessionRegistry {
    * The PTY of terminal tab `id`, creating the tab and starting its shell if needed. It does not
    * wait: the shell of a new one may not run yet, or may fail to start. An attach uses `open`.
    *
-   * `spawn.command` is typed into the shell if — and only if — this call is what
-   * spawns it. It rides the /ws attach rather than a control message because the
-   * attach IS the spawn trigger: a separate message travels on a different
-   * socket and could lose the race with it.
+   * `spawn` is for the terminal this call creates under a NEW id, and says nothing to one that is
+   * there already, running or dormant.
    *
-   * `spawn.window` claims the tab for a detached window, and only when this call
-   * creates the record for a NEW id, before the first broadcast that lists it. An
-   * existing tab, running or dormant, is never claimed by an attach; its owner
-   * changes only through `setWindow`.
+   * `spawn.command` is typed into its first shell that runs, whichever later call starts that one.
+   * It rides the /ws attach rather than a control message because the attach IS the spawn trigger:
+   * a separate message travels on a different socket and could lose the race with it.
+   *
+   * `spawn.window` claims the tab for a detached window, before the first broadcast that lists it.
+   * Later its owner changes only through `setWindow`.
    */
   get(id: string, spawn?: SpawnWish): PtySession;
   /**
@@ -340,6 +344,11 @@ export interface SessionRegistry {
    * that is lost meanwhile leaves the promise pending: `onReady` says when to ask again.
    */
   open(id: string, spawn?: SpawnWish): Promise<OpenedTerminal>;
+  /**
+   * Takes what is typed for the shell that starts under `id` now, and for no later one: it gets all
+   * of it once, as it starts, also where the pane has left by then. Undefined where none starts.
+   */
+  earlyInput(id: string): ((input: string) => void) | undefined;
   /** False until the shells of the host are known, at boot and after a lost connection. */
   ready(): boolean;
   /** Answers once the registry is ready, or false after `ms`. */
@@ -462,6 +471,8 @@ export interface SessionRegistry {
 const YOUNG_SHELL_MS = 5000;
 /** How long an attach waits for the closed shell of its id: a host kills it after 3 s. */
 const RELEASE_WAIT_MS = 5000;
+/** How much may be typed before a shell runs, in bytes. */
+const EARLY_INPUT_MAX = 64 * 1024;
 const FLUSH_RETRY_MS = 2000;
 const LOAD_RETRY_MS = 1000;
 
@@ -631,6 +642,7 @@ export function createSessionRegistry(
         ...(r.groupId !== undefined ? { groupId: r.groupId } : {}),
         ...(r.preview ? { preview: true as const } : {}),
         ...(r.gen !== undefined && r.upgrade !== 'untagged' ? { gen: r.gen } : {}),
+        ...(r.command !== undefined ? { command: r.command } : {}),
       };
       // An id has one record on disk. Until the closed shell is gone it is that of the shell,
       // which the next server has to end, with the new tab that waits for the id inside it.
@@ -755,6 +767,7 @@ export function createSessionRegistry(
         ...(t.preview === true ? { preview: true as const } : {}),
         ...(t.kind === 'terminal' && gen !== undefined ? { gen } : {}),
         ...(old ? { upgrade: 'untagged' as const } : {}),
+        ...(t.command !== undefined ? { command: t.command } : {}),
         // Keep membership only if the group survived the sidecar restore.
         ...(t.groupId !== undefined && groups.has(t.groupId) ? { groupId: t.groupId } : {}),
       });
@@ -822,6 +835,12 @@ export function createSessionRegistry(
       if (tabs.get(id) === rec) outputSignal(id, signal);
     }, printed?.toString('utf8'));
 
+  /** Types what came while the shell of `rec` started, once it runs. */
+  function typeEarly(rec: TabRecord): void {
+    rec.pty?.write(rec.early?.text ?? '');
+    delete rec.early;
+  }
+
   /** A shell the host was already running becomes this tab's, with the screen it had. */
   function reattach(rec: TabRecord, client: PtyHostClient, id: string, from: HostedSession): void {
     const { gen, pid, cols, rows, ring, trimmed, modes, title } = from;
@@ -839,6 +858,9 @@ export function createSessionRegistry(
     });
     rec.pty.onTitle(() => titleChanged());
     rememberTty(rec, pid);
+    // It may have started just as the connection was lost.
+    delete rec.command;
+    typeEarly(rec);
   }
 
   /** Whatever this shell left in memory and beside it. Never what a later tab of its id has. */
@@ -974,7 +996,7 @@ export function createSessionRegistry(
   // same cwd, the previous screen replayed as scrollback, and whatever command
   // was in the foreground typed back in. The snapshot is kept: until a capture of the
   // new shell replaces it, it is all there is if this shell or its host dies early.
-  const spawnInto = (id: string, rec: TabRecord, wanted?: string): PtySession => {
+  const spawnInto = (id: string, rec: TabRecord): PtySession => {
     const client = host;
     if (!client) throw new Error('the terminals are not connected yet');
     upgrade14();
@@ -982,11 +1004,7 @@ export function createSessionRegistry(
     // take a shell that a host keeps for a stranger's, and start a second one here. Without a host
     // it would find the old snapshot unmarked, and type once more what this shell already ran.
     const unsaved = rec.upgrade !== undefined;
-    // An explicitly requested command (today: a tmux attach chosen in the
-    // new-tab chooser) beats a restore snapshot. The user just
-    // said what this terminal is for; replaying what a previous one was doing
-    // and then typing a second command on top of it would be neither.
-    const own = wanted ? null : ownSnapshot(id, rec);
+    const own = ownSnapshot(id, rec);
     const snap = own === 'unreadable' ? null : own;
     // A shell started beside a snapshot nobody could read would soon be captured over it.
     const refusal = unsaved
@@ -1004,7 +1022,9 @@ export function createSessionRegistry(
     // quoting is applied at the last possible moment, by the one place that
     // knows the string is about to be typed into a shell.
     // An advertised `command` is used verbatim; a scraped argv is quoted.
-    const command = wanted || snap?.command || (snap?.argv ? quoteArgv(snap.argv) : '');
+    // A shell of this terminal has run where there is a snapshot: a command the tab still has is one
+    // whose end was not saved.
+    const command = snap ? snap.command || (snap.argv ? quoteArgv(snap.argv) : '') : rec.command;
     const key = { id, gen: rec.gen! };
     const size = { cols: 80, rows: 24 };
     const transport = refusal
@@ -1034,6 +1054,10 @@ export function createSessionRegistry(
     rec.starting = new Promise((answer) => {
       transport.onPid(({ pid }) => {
         delete rec.starting;
+        if (rec.command !== undefined) {
+          delete rec.command;
+          persist();
+        }
         rec.spawnedAt = Date.now();
         rememberTty(rec, pid);
         // pts numbers are recycled, so a hint left by a PREVIOUS terminal on this
@@ -1041,7 +1065,7 @@ export function createSessionRegistry(
         // has even printed a prompt, let alone run anything — means every hint we
         // later read was written during this terminal's own life.
         if (restoreEnabled && rec.tty) hints.clear(rec.tty);
-        if (restoreEnabled && wanted && tabs.get(id) === rec) restoreStore.forget(id);
+        if (tabs.get(id) === rec) typeEarly(rec);
         answer({ pty });
       });
       transport.onSpawnFailed((error) => {
@@ -1060,7 +1084,7 @@ export function createSessionRegistry(
   };
 
   /** The record `id` spawns into, made if there is none. */
-  const terminalAt = (id: string, window?: string): TabRecord => {
+  const terminalAt = (id: string, { command, window }: SpawnWish = {}): TabRecord => {
     const existing = tabs.get(id);
     if (existing && existing.kind !== 'terminal') {
       // Programmer error — the ws bridge routes non-terminal attaches away.
@@ -1076,6 +1100,7 @@ export function createSessionRegistry(
     const rec: TabRecord = {
       kind: 'terminal',
       gen: newGen(),
+      ...(command ? { command } : {}),
       ...(window !== undefined ? { window } : {}),
     };
     tabs.set(id, rec);
@@ -1086,7 +1111,7 @@ export function createSessionRegistry(
   };
 
   /** Starts the shell of `rec` once the closed one that has its id is gone. */
-  function startWhenFree(id: string, rec: TabRecord, wanted?: string): Promise<OpenedTerminal> {
+  function startWhenFree(id: string, rec: TabRecord): Promise<OpenedTerminal> {
     const free = () => host !== null && !reservedIds().includes(id);
     const start: Promise<OpenedTerminal> = waitUntil(free, RELEASE_WAIT_MS).then((isFree) => {
       if (tabs.get(id) !== rec || rec.starting !== start) {
@@ -1096,7 +1121,7 @@ export function createSessionRegistry(
       if (!host) return new Promise(() => {});
       delete rec.starting;
       if (!isFree) return { error: 'the previous shell is still closing' };
-      spawnInto(id, rec, wanted);
+      spawnInto(id, rec);
       return rec.starting!;
     });
     return start;
@@ -1164,19 +1189,35 @@ export function createSessionRegistry(
 
   const registry: SessionRegistry = {
     get(id, spawn) {
-      const rec = terminalAt(id, spawn?.window);
-      // Already running: a reconnect, not a spawn, so `spawn.command` does not
-      // apply — it must never be typed into a shell that is already in use.
-      return rec.pty?.alive ? rec.pty : spawnInto(id, rec, spawn?.command);
+      const rec = terminalAt(id, spawn);
+      return rec.pty?.alive ? rec.pty : spawnInto(id, rec);
     },
     async open(id, spawn) {
-      const rec = terminalAt(id, spawn?.window);
+      const rec = terminalAt(id, spawn);
       if (!rec.starting) {
         if (rec.pty?.alive) return { pty: rec.pty };
-        if (host && !reservedIds().includes(id)) spawnInto(id, rec, spawn?.command);
-        else rec.starting = startWhenFree(id, rec, spawn?.command);
+        // New for each start, so nothing meant for one that failed or was lost is typed later.
+        rec.early = { text: '', room: EARLY_INPUT_MAX };
+        if (host && !reservedIds().includes(id)) spawnInto(id, rec);
+        else rec.starting = startWhenFree(id, rec);
       }
       return rec.starting!;
+    },
+    earlyInput(id) {
+      const early = tabs.get(id)?.early;
+      if (!early) return undefined;
+      return (input) => {
+        // Once a frame does not fit, none after it does either: without the paste before it, a
+        // command would be another one.
+        const fitted = early.room >= 0;
+        early.room -= Buffer.byteLength(input);
+        if (early.room >= 0) early.text += input;
+        else if (fitted) {
+          console.warn(
+            `palmux: input refused: over ${EARLY_INPUT_MAX} bytes before terminal ${id} started`,
+          );
+        }
+      };
     },
     ready: () => host !== null,
     whenReady: (ms) => waitUntil(() => host !== null, ms),
@@ -3067,8 +3108,8 @@ function attachWebSocket(
     // Stable per-pane identity (see PtySession.attach). Length-capped: it is
     // untrusted input that we only ever compare, never interpret.
     const clientKey = (params.get('client') ?? '').slice(0, 64);
-    // `tmux=<name>` (or `tmux=` for a brand-new unnamed session) asks the FIRST
-    // spawn on this id to land straight in that tmux session. Validated here and
+    // `tmux=<name>` (or `tmux=` for a brand-new unnamed session) asks the terminal
+    // this attach creates to land straight in that tmux session. Validated here and
     // quoted again in tmuxAttachCommand: it is a query parameter that ends up in
     // a line typed into a shell.
     const tmuxParam = params.get('tmux');
@@ -3179,16 +3220,13 @@ const INVENTORY_MESSAGES: ReadonlySet<ClientMessage['type']> = new Set([
  */
 const DEVICE_REPLY_RE = /^\x1b\[\?[\d;]*c$/;
 
-/** How much a pane may type before its shell runs, in bytes. */
-const EARLY_INPUT_MAX = 64 * 1024;
-
 async function handleConnection(
   ws: WebSocket,
   sessionId: string,
   expectKind: TabKind | undefined,
   isControl: boolean,
   clientKey: string,
-  /** Command to type if this attach is what spawns the shell (tmux picker). */
+  /** What the terminal starts with if this attach creates it (tmux picker). */
   spawnCommand: string | undefined,
   /** The detached window this socket belongs to (already validated), if any. */
   window: string | undefined,
@@ -3203,28 +3241,24 @@ async function handleConnection(
   const client = {};
   let detach: () => void = () => {};
   let pty: PtySession | null = null;
-  /** What the client typed while the shell it attaches to starts, which can take seconds. */
-  let early: { input: string; room: number } | null = null;
+  /** Takes what the client types while the shell it attaches to starts, which can take seconds. */
+  let early: ((input: string) => void) | undefined;
   /** The last grid the client sent, which may be before it has a shell to give it to. */
   const grid: { last?: { cols: number; rows: number } } = {};
+  const sendPong = () => ws.send(encodeServerMessage({ type: 'pong' }));
+  /** A pane's ping is answered once its attach is: `opened` is the first frame a terminal gets. */
+  let isAnswered = isControl;
+  let owesPong = false;
+  const answered = () => {
+    isAnswered = true;
+    if (owesPong) sendPong();
+  };
   ws.on('message', (raw: Buffer, isBinary: boolean) => {
     if (isBinary) {
       const input = raw.toString('utf8');
       if (!deps.registry.ready() || DEVICE_REPLY_RE.test(input)) return;
-      if (!early) {
-        pty?.write(input);
-        return;
-      }
-      // Once a frame does not fit, none after it does either: without the paste before it, a
-      // command would be another one.
-      const fitted = early.room >= 0;
-      early.room -= raw.length;
-      if (early.room >= 0) early.input += input;
-      else if (fitted) {
-        console.warn(
-          `palmux: input refused: over ${EARLY_INPUT_MAX} bytes before terminal ${sessionId} started`,
-        );
-      }
+      if (pty) pty.write(input);
+      else early?.(input);
       return;
     }
     const msg = parseClientMessage(raw.toString('utf8'));
@@ -3247,7 +3281,8 @@ async function handleConnection(
       case 'ping':
         // Liveness reply — lets the client detect a zombie socket (readyState
         // OPEN but dead) after a mobile background / network switch.
-        ws.send(encodeServerMessage({ type: 'pong' }));
+        if (isAnswered) sendPong();
+        else owesPong = true;
         break;
       case 'resize': {
         // Clamp untrusted client dimensions, then contribute to the min size.
@@ -3277,8 +3312,9 @@ async function handleConnection(
         break;
       }
       case 'kill': {
-        // The window asked its user first. By the answer the id may be another tab's.
-        if (msg.nonce !== undefined && !deps.registry.isCurrent(msg)) {
+        // The window asked its user first. By the answer the id may be another tab's, so a terminal
+        // is closed only by its own nonce: a kill without one was meant for a tab of another kind.
+        if (!deps.registry.isCurrent(msg)) {
           if (deps.connections.has(ws)) ws.send(deps.sessionsMessage());
           break;
         }
@@ -3397,13 +3433,12 @@ async function handleConnection(
   if (ws.readyState !== ws.OPEN) return;
   // Ids are recycled: this one may name no tab now, or a tab that another pane shows. Nothing may
   // wait between this and the `open` below.
-  // An empty name is a pane that creates a terminal, which it may do only where there is no tab. It
-  // is told so, or it would read the name of the one it found from the list and take that one over.
+  // An empty name is a pane that creates a terminal, which it may do only where there is no tab.
   const isOther =
     nonce === ''
       ? deps.registry.has(sessionId)
-      : nonce !== deps.registry.tabs().find((tab) => tab.id === sessionId)?.nonce;
-  if (!isControl && nonce !== undefined && isOther) {
+      : nonce !== undefined && !deps.registry.isCurrent({ id: sessionId, nonce });
+  if (!isControl && isOther) {
     if (nonce === '') ws.send(encodeServerMessage({ type: 'idTaken' }));
     ws.close();
     return;
@@ -3419,8 +3454,14 @@ async function handleConnection(
   const kind = isControl
     ? 'control'
     : (deps.registry.kindOf(sessionId) ?? expectKind ?? 'terminal');
+  /** The first word on an attach that is taken: a pane learns which terminal it is on nowhere else. */
+  const sayOpened = (): string => {
+    const own = deps.registry.tabs().find((tab) => tab.id === sessionId)!.nonce!;
+    ws.send(encodeServerMessage({ type: 'opened', nonce: own }));
+    answered();
+    return own;
+  };
   let opened: OpenedTerminal | null = null;
-  let typed = '';
   if (kind === 'terminal' && nonce === undefined) {
     // No name at all is a window loaded before panes had one. It keeps the terminals that outlive a
     // restart, but cannot say that this id is still one of them: so it gets a shell that runs and
@@ -3435,25 +3476,36 @@ async function handleConnection(
       return;
     }
     deps.attached.add(ws);
+    sayOpened();
     opened = { pty: running };
   } else if (kind === 'terminal') {
     // Only the attach that creates the id claims it; a reconnect to a tab that
     // exists must not restart its window's grace.
     const claims = window !== undefined && !deps.registry.has(sessionId);
     deps.attached.add(ws);
-    early = { input: '', room: EARLY_INPUT_MAX };
     const opening = deps.registry.open(sessionId, {
       ...(spawnCommand ? { command: spawnCommand } : {}),
       ...(window ? { window } : {}),
     });
     // A window that is not connected yet gets the clock now, as a move into it does.
     if (claims) deps.windows.moved(window);
+    const own = sayOpened();
+    early = deps.registry.earlyInput(sessionId);
     opened = await opening;
-    typed = early.input;
-    early = null;
     // The connection to the host was lost right after the answer: what is known here is old. The
     // next inventory closes this socket, and the pane attaches again.
     if (!deps.registry.ready()) return;
+    // Closed meanwhile. The id may be another terminal's by now, and what follows would tell this
+    // pane about that one.
+    if (!deps.registry.isCurrent({ id: sessionId, nonce: own })) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(encodeServerMessage({ type: 'exit', code: null, signal: null }));
+        ws.close();
+      }
+      return;
+    }
+  } else {
+    answered();
   }
   if (ws.readyState !== ws.OPEN) return;
 
@@ -3537,8 +3589,6 @@ async function handleConnection(
     );
     pty = session;
     if (grid.last) pty.resizeClient(client, grid.last.cols, grid.last.rows);
-    // Not to a shell whose tab was closed while it started.
-    if (typed && deps.registry.running(sessionId) === session) pty.write(typed);
     deps.terminalSockets.set(sessionId, ws);
     ws.on('close', () => {
       if (deps.terminalSockets.get(sessionId) === ws) deps.terminalSockets.delete(sessionId);

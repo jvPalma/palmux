@@ -564,6 +564,22 @@ describe.each(implementations)('%s', (_name, skipped, make) => {
     await view.see('end\r\n');
     expect(view.text.split('typed-2')).toHaveLength(2);
   });
+
+  each('gives the shell the restore command before what was typed ahead of it', async () => {
+    const host = await make();
+    const view = mirror(
+      host.spawn(
+        request(script('while read -r line; do echo "got $line"; done'), {
+          restoreCommand: 'tmux attach',
+        }),
+      ),
+    );
+    view.session.write('x');
+    view.session.write('yz\r');
+    await view.see('got xyz');
+    // Apart from what the terminal echoes.
+    expect(view.text.match(/got [^\r]*/g)).toEqual(['got tmux attach', 'got xyz']);
+  });
 });
 
 hostIt('builds a byte-identical mirror over either host', async () => {
@@ -1032,7 +1048,8 @@ it('gives an in-process shell no more input once it is being closed', async () =
   const output = collect(transport);
   await output.see('READY');
   fakeClock();
-  mirror(transport);
+  const { session } = mirror(transport);
+  session.write('held\r');
   host.close(key);
   transport.write('typed\r');
   // Past the delay of the restore command, and up to the SIGKILL.

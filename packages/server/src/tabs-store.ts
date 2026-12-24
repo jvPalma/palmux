@@ -23,6 +23,8 @@ export interface PersistedTab {
   preview?: true;
   /** Which terminal this record is: ids are recycled, a gen never. Additive. */
   gen?: string;
+  /** Terminals only: what its shell starts with, until one has run. Additive. */
+  command?: string;
   /** A closed terminal whose shell has not ended: unlisted, its id still taken. */
   closing?: true;
   /**
@@ -68,6 +70,10 @@ const SAVE_DEBOUNCE_MS = 150;
 
 const GEN_RE = /^[0-9a-f]{8}$/;
 
+/** Typed into a shell, where a control character ends or rewrites the line. */
+const isCommandLine = (v: unknown): v is string =>
+  typeof v === 'string' && v !== '' && !/[\x00-\x1f\x7f]/.test(v);
+
 export const isGen = (v: unknown): v is string => typeof v === 'string' && GEN_RE.test(v);
 
 function parsePersistedTab(item: unknown): PersistedTab | null {
@@ -92,6 +98,9 @@ function parsePersistedTab(item: unknown): PersistedTab | null {
       ? { preview: true as const }
       : {}),
     ...(gen !== undefined ? { gen } : {}),
+    ...(rec['kind'] === 'terminal' && isCommandLine(rec['command'])
+      ? { command: rec['command'] }
+      : {}),
     ...(closing ? { closing: true as const } : {}),
     ...(next && next.id === id && !next.closing ? { next } : {}),
   };

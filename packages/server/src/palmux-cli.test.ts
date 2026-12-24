@@ -800,7 +800,6 @@ describe('interpretReply, for a caller with a reply and nothing else', () => {
 describe('palmux agent-hook, as Claude Code runs it', () => {
   const MAIN = fileURLToPath(new URL('./palmux-cli-main.ts', import.meta.url));
   const TSX = createRequire(import.meta.url).resolve('tsx/cli');
-  const PORT = 45_000 + (process.pid % 900);
   const servers: Server[] = [];
   afterEach(() => {
     for (const server of servers.splice(0)) server.close();
@@ -817,12 +816,28 @@ describe('palmux agent-hook, as Claude Code runs it', () => {
     return sockets;
   };
 
+  /**
+   * The same on a free port. Any of them can be taken: the kernel gives them to outgoing connections
+   * too, and one that has closed keeps its port for a minute.
+   */
+  const silentPort = async () => {
+    for (;;) {
+      const port = 45_000 + Math.floor(Math.random() * 1000);
+      try {
+        const asked = await silent({ port, host: '127.0.0.1' });
+        return { env: { PALMUX_PORT: String(port) }, asked };
+      } catch (error) {
+        if (!String(error).includes('EADDRINUSE')) throw error;
+      }
+    }
+  };
+
   /** Runs the hook; `null` leaves its stdin open. */
   const hook = async (env: NodeJS.ProcessEnv, input: string | null) => {
     const { TMUX: _, TMUX_PANE: __, ...base } = process.env;
     const started = performance.now();
     const child = spawn(process.execPath, [TSX, MAIN, 'agent-hook'], {
-      env: { ...base, PALMUX_NO_AUTH: '1', PALMUX_PORT: String(PORT), ...TAB_ENV, ...env },
+      env: { ...base, PALMUX_NO_AUTH: '1', PALMUX_PORT: '45999', ...TAB_ENV, ...env },
     });
     let output = '';
     child.stdout.on('data', (chunk) => (output += chunk));
@@ -835,8 +850,8 @@ describe('palmux agent-hook, as Claude Code runs it', () => {
   const EVENT = JSON.stringify({ hook_event_name: 'Stop', session_id: 'abc' });
 
   it('ends in time when the server never answers', async () => {
-    const asked = await silent({ port: PORT, host: '127.0.0.1' });
-    expect(await hook({}, EVENT)).toEqual(FINE);
+    const { env, asked } = await silentPort();
+    expect(await hook(env, EVENT)).toEqual(FINE);
     expect(asked).toHaveLength(1);
   });
 
@@ -862,9 +877,9 @@ describe('palmux agent-hook, as Claude Code runs it', () => {
       writeFileSync(join(dir, 'secret'), 'a'.repeat(64));
       rmSync(join(dir, name), { force: true });
       execFileSync('mkfifo', [join(dir, name)]);
-      await silent({ port: PORT, host: '127.0.0.1' });
-      const env = { PALMUX_CONFIG_DIR: dir, PALMUX_NO_AUTH: '' };
-      expect(await hook(env, EVENT)).toEqual(FINE);
+      const { env } = await silentPort();
+      const readsDir = { ...env, PALMUX_CONFIG_DIR: dir, PALMUX_NO_AUTH: '' };
+      expect(await hook(readsDir, EVENT)).toEqual(FINE);
     },
   );
 
@@ -875,8 +890,8 @@ describe('palmux agent-hook, as Claude Code runs it', () => {
     writeFileSync(join(dir, 'sh'), `#!/bin/sh\necho $$ > '${pid}'\nexec sleep 60\n`, {
       mode: 0o755,
     });
-    const asked = await silent({ port: PORT, host: '127.0.0.1' });
-    expect(await hook({ PATH: `${dir}:${process.env['PATH']}` }, EVENT)).toEqual(FINE);
+    const { env, asked } = await silentPort();
+    expect(await hook({ ...env, PATH: `${dir}:${process.env['PATH']}` }, EVENT)).toEqual(FINE);
     expect(asked).toHaveLength(0);
     const probe = Number(readFileSync(pid, 'utf8'));
     await vi.waitFor(() => expect(() => process.kill(probe, 0)).toThrow());

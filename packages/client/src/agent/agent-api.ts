@@ -15,7 +15,11 @@ import type {
 export type AgentResult<T> = { ok: true; value: T } | { ok: false; message: string };
 
 /** What a message or a key is meant for: a conversation, of a Claude, in a terminal. */
-export type ChatTarget = Omit<AgentSendRequest, 'text'>;
+export interface ChatTarget extends Omit<AgentSendRequest, 'text'> {
+  /** Which terminal `tab` was (`TabMeta.nonce`). A write is refused once the id is another one's: that
+   *  one can show the same tmux pane, with the same Claude in it. */
+  nonce?: string | undefined;
+}
 
 /** Where the next transcript page starts: what the last one answered, unread. */
 export type TranscriptCursor = Pick<TranscriptPage, 'cursor' | 'fileId'>;
@@ -65,12 +69,20 @@ async function postJson(url: string, body: unknown): Promise<AgentResult<null>> 
   return res.status === 204 ? { ok: true, value: null } : UNEXPECTED;
 }
 
+/** The server's word for a tab that is not the terminal it was asked about. */
+export const ANOTHER_TERMINAL = 'another terminal';
+
+/**
+ * The Claude sessions of the terminal `nonce` names (`TabMeta.nonce`) in `tab`. The server refuses with
+ * `ANOTHER_TERMINAL` once the id is not that terminal's.
+ */
 export function fetchAgentSessions(
   tab: string,
+  nonce: string,
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentSessionInfo[]>> {
   return getJson(
-    `/agent/sessions?${new URLSearchParams({ tab })}`,
+    `/agent/sessions?${new URLSearchParams({ tab, nonce })}`,
     (raw) =>
       isRecord(raw) && Array.isArray(raw['sessions'])
         ? (raw as unknown as AgentSessionList).sessions

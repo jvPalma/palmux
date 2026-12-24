@@ -25,8 +25,10 @@ afterEach(() => {
 });
 
 const target = { tab: '3', reg: 'r1', id: 'c1' };
+/** Which terminal the tab is, as the chat over it knows. */
+const nonce = 'aaaa0003';
 function mount(over: Partial<AgentSessionInfo> | null = {}, text = 'say hi') {
-  if (over) followSessions('3', [session(over)], true);
+  if (over) followSessions('3', [session(over)], true, nonce);
   if (text) setDraftText(target, text);
   const onSwipe = vi.fn();
   render(<ComposerBar tabId="3" onSwipe={onSwipe} />);
@@ -113,14 +115,16 @@ describe('a tap', () => {
     fireEvent.pointerUp(send, at(100));
     fireEvent.click(send, { detail: 1 });
     await waitFor(() => expect(field().value).toBe(''));
-    expect(server.of('/agent/send').map((r) => r.body)).toEqual([{ ...target, text: 'say hi' }]);
+    expect(server.of('/agent/send').map((r) => r.body)).toEqual([
+      { ...target, nonce, text: 'say hi' },
+    ]);
   });
 
   it('stops, and leaves the text', async () => {
     mount();
     tap(screen.getByTestId('chat-stop'));
     await waitFor(() => expect(server.of('/agent/keys')).toHaveLength(1));
-    expect(server.of('/agent/keys')[0]?.body).toEqual({ ...target, key: 'Escape' });
+    expect(server.of('/agent/keys')[0]?.body).toEqual({ ...target, nonce, key: 'Escape' });
     expect(field().value).toBe('say hi');
   });
 
@@ -130,8 +134,8 @@ describe('a tap', () => {
     ['another tab', '4', { reg: 'r1', id: 'c1' }],
   ])('does nothing once %s took the place of the one pressed', async (_, tab, other) => {
     const next = session(other);
-    followSessions('3', [session(), next], true);
-    followSessions('4', [next], true);
+    followSessions('3', [session(), next], true, nonce);
+    followSessions('4', [next], true, 'aaaa0004');
     setDraftText(target, 'for c1');
     setDraftText({ tab, ...other }, 'for the other one');
     const onSwipe = vi.fn();

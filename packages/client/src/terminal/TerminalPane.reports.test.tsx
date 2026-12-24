@@ -44,6 +44,7 @@ vi.mock('../lib/ws', () => ({
     onOpen() {}
     onClose() {}
     connect() {}
+    nameTerminal() {}
     stopReconnect() {}
     private isDestroyed = false;
     retire() {}
@@ -86,6 +87,7 @@ const view = (sessionId: string, props: Partial<ComponentProps<typeof TerminalPa
   <TerminalPane
     slot="p0"
     sessionId={sessionId}
+    nonce={sessionId.repeat(8)}
     registry={registry}
     settings={DEFAULTS}
     mobileActive={false}
@@ -266,6 +268,7 @@ describe('a device-attributes query', () => {
   it('is left to a server that answers it', async () => {
     render(view('0', phone));
     const socket = socketFor('0');
+    socket.message({ type: 'opened', nonce: '00000000' });
     socket.message({ type: 'ready', answersDa1: true } as ServerMessage);
     socket.binary(DA1);
     await parsed();
@@ -273,8 +276,8 @@ describe('a device-attributes query', () => {
   });
 });
 
-// An image in a replay holds the parser at its decode, and the user goes on meanwhile.
-describe('while a replay is being parsed', () => {
+// An image holds the parser at its decode, and the user goes on meanwhile.
+describe('while an image holds the parser', () => {
   const press = (key: string, keyCode: number, shiftKey = false) =>
     act(() => {
       term!.textarea!.dispatchEvent(
@@ -408,6 +411,39 @@ describe('while a replay is being parsed', () => {
     expect(socket.inputs).toEqual(['a', 'two words']);
   });
 
+  it('answers what a tab asked to that tab, though the pane shows another by then', async () => {
+    const decodes = holdDecodes();
+    const mounted = render(view('a'));
+    socketFor('a').binary(`${pixel}\x1b[1;1H${QUERIES.join('')}`);
+    await decodes.started();
+    mounted.rerender(view('b'));
+    socketFor('b').binary(`b${DSR}`);
+    decodes.finish();
+    await parsed();
+    expect(socketFor('a').inputs).toHaveLength(1 + QUERIES.length);
+    expect(socketFor('a').inputs).toContain(cursorAt(1));
+    expect(socketFor('b').inputs).toEqual([cursorAt(2)]);
+  });
+
+  // The program of the old tab asked for focus reports, and the new one has not had its say yet.
+  it('sends the keys and the clicks to the tab on screen, and a focus report to the one that asked', async () => {
+    const decodes = holdDecodes();
+    const mounted = render(view('a'));
+    socketFor('a').binary(reporting(1006) + pixel);
+    await decodes.started();
+    mounted.rerender(view('b'));
+    press('a', 65);
+    click();
+    paste('two words');
+    refocus();
+    expect(socketFor('b').inputs).toEqual(['a', '\x1b[<0;1;1M', 'two words']);
+    // The first is xterm's own, as the mode is set.
+    expect(socketFor('a').inputs).toEqual(['\x1b[I', '\x1b[O', '\x1b[I']);
+    decodes.finish();
+    await parsed();
+    expect(socketFor('b').inputs).toHaveLength(3);
+  });
+
   it('has a query of each kind that is answered once the replay is over', async () => {
     render(view('0'));
     const socket = socketFor('0');
@@ -416,6 +452,21 @@ describe('while a replay is being parsed', () => {
     await parsed();
     expect(socket.inputs).toHaveLength(QUERIES.length);
   });
+});
+
+// A program may ask for the clipboard, and the browser may ask the user first.
+it('gives the clipboard to the program that asked for it, though the pane shows another tab by then', async () => {
+  let allow: (text: string) => void = () => {};
+  const readText = vi.fn(() => new Promise<string>((resolve) => (allow = resolve)));
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
+  const mounted = render(view('a'));
+  socketFor('a').binary('\x1b]52;c;?\x07');
+  await vi.waitFor(() => expect(readText).toHaveBeenCalled());
+  mounted.rerender(view('b'));
+  allow('secret');
+  await parsed();
+  expect(socketFor('a').inputs).toEqual([`\x1b]52;c;${btoa('secret')}\x07`]);
+  expect(socketFor('b').inputs).toEqual([]);
 });
 
 // What the user types is not a report. A replay waiting its turn in the queue holds nothing back.

@@ -1,13 +1,13 @@
 // ── Where an editor opens: `palmux open file:line[:col]` ─────────────────────
 //
 // The CLI names a file and a position; the tab may be open already, still being created, or open
-// in Read mode (a markdown file). One store keyed by the FILE PATH covers all three: App asks, the
-// file's EditorPane takes the request once Monaco holds the text (now, or when it loads), and the
-// file's FileTabPane switches Read to Edit, because a line only means something in the editor.
-// A request is kept until an editor takes it, so a tab created later still lands on it; a newer
+// in Read mode (a markdown file). One store keyed by the FILE PATH covers all three: App asks, and one
+// FilePane of the file takes the request, switches Read to Edit, because a line only means something
+// in the editor, and hands the position to its own editor.
+// A request is kept until a pane takes it, so a tab created later still lands on it; a newer
 // request for the same path replaces it. A path is keyed by its `fileIdentity`, the same one App
 // matches tabs by: App shows a file's existing tab when it is opened under another spelling, and that
-// tab's editor takes the request by its own url.
+// tab's pane takes the request by its own url.
 
 import { fileIdentity } from '@palmux/shared';
 

@@ -26,6 +26,7 @@ import {
   type AgentSessionInfo,
   type AgentSessionList,
   type ChatRecord,
+  type ShownTab,
   type TranscriptPage,
 } from '@palmux/shared';
 import {
@@ -62,6 +63,8 @@ export interface AgentRoutesOptions {
   registry: {
     /** The terminal `tab` while its shell runs. It must never start one. */
     terminal(tab: string): AgentTerminal | undefined;
+    /** Whether `id` is still the terminal that was listed with `nonce`. */
+    isCurrent(tab: ShownTab): boolean;
   };
   agentSessions: Pick<AgentSessions, 'ofTerminal' | 'setWorking'>;
   tmux: Pick<TmuxClients, 'panesOn' | 'panesNow' | 'command'>;
@@ -82,8 +85,8 @@ interface AgentReader {
   ): Promise<TranscriptPage | null>;
 }
 
-/** The session a request is for, and the conversation in it. */
-type Target = Pick<AgentSendRequest, 'tab' | 'reg' | 'id'>;
+/** The session a request is for, the conversation in it, and the terminal it was shown in. */
+type Target = Pick<AgentSendRequest, 'tab' | 'reg' | 'id'> & Pick<ShownTab, 'nonce'>;
 
 /** Why a request is not carried out. Fastify answers with its `statusCode`. */
 class Refused extends Error {
@@ -103,11 +106,15 @@ const required = (from: unknown, name: string): string => {
   if (typeof value !== 'string' || value === '') throw new Refused(400, `${name} is required`);
   return value;
 };
-const targetOf = (body: unknown): Target => ({
-  tab: required(body, 'tab'),
-  reg: required(body, 'reg'),
-  id: required(body, 'id'),
-});
+const targetOf = (body: unknown): Target => {
+  const target = {
+    tab: required(body, 'tab'),
+    reg: required(body, 'reg'),
+    id: required(body, 'id'),
+  };
+  const { nonce } = body as Pick<ShownTab, 'nonce'>;
+  return nonce === undefined ? target : { ...target, nonce };
+};
 
 /**
  * The text of a message as keys can carry it. A control character in it would be a key press, and
@@ -199,6 +206,13 @@ export function registerAgentRoutes(
     procRoot = '/proc',
   }: AgentRoutesOptions,
 ): void {
+  /** Throws where the id is another terminal's by now than the one a request names, if it does. */
+  const checkTerminal = (id: string, nonce: string | undefined): void => {
+    if (nonce !== undefined && !registry.isCurrent({ id, nonce })) {
+      throw new Refused(409, 'another terminal');
+    }
+  };
+
   const registered = (tab: string): AgentSession[] => {
     const terminal = registry.terminal(tab);
     return terminal ? agentSessions.ofTerminal(tab, terminal.tty) : [];
@@ -251,7 +265,10 @@ export function registerAgentRoutes(
   };
 
   /** The session a request names, found again at each step: another Claude can have its place. */
-  const held = ({ tab, reg, id }: Target): { terminal: AgentTerminal; session: AgentSession } => {
+  const held = (target: Target): { terminal: AgentTerminal; session: AgentSession } => {
+    const { tab, reg, id, nonce } = target;
+    // A session of tmux outlives its terminal, and the next one can show it.
+    checkTerminal(tab, nonce);
     const terminal = registry.terminal(tab);
     if (!terminal) throw conflict('session gone');
     const session = agentSessions.ofTerminal(tab, terminal.tty).find((s) => s.reg === reg);
@@ -355,10 +372,17 @@ export function registerAgentRoutes(
       !registered(target.tab).some((s) => s.reg === target.reg)
     ) {
       const found = await claudeReader.find(target.tab);
+      checkTerminal(target.tab, target.nonce);
       if (found.some((s) => s.reg === target.reg && s.readOnly)) throw conflict('read only');
     }
     const { session } = held(target);
-    await inTurn(session.key, write);
+    try {
+      await inTurn(session.key, write);
+    } catch (e) {
+      // A closed terminal takes its pane with it, and that is what failed.
+      checkTerminal(target.tab, target.nonce);
+      throw e;
+    }
     agentSessions.setWorking(session);
   };
 
@@ -375,7 +399,11 @@ export function registerAgentRoutes(
   const writes: RouteShorthandOptions = { errorHandler, onRequest: guard };
 
   app.get('/agent/sessions', reads, async (req): Promise<AgentSessionList> => {
-    const sessions = await claudeReader.find(required(req.query, 'tab'));
+    const id = required(req.query, 'tab');
+    const { nonce } = req.query as { nonce?: string };
+    const sessions = await claudeReader.find(id);
+    // After the wait, in which the id can have become another terminal's.
+    checkTerminal(id, nonce);
     return { sessions: sessions.map(infoOf) };
   });
 

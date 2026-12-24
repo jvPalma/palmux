@@ -20,7 +20,14 @@ function Harness({ sendInput }: { sendInput: (s: string) => void }) {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const barRef = useRef<ExtraKeysBarHandle>(null);
   const getMods = () => barRef.current?.takeMods() ?? { ...NO_MODS };
-  useSoftKeyboard({ taRef, active: true, sendInput, getMods, isBlocked: () => false });
+  useSoftKeyboard({
+    taRef,
+    active: true,
+    sendInput,
+    getMods,
+    getTerminal: () => undefined,
+    isBlocked: () => false,
+  });
   return (
     <>
       <textarea ref={taRef} id="mobile-kbd" />

@@ -14,13 +14,14 @@ import { pressMove } from '../panes/press';
 import { useMobileLayer } from '../review/review-density';
 import { Button, IconButton, Select } from '../ui';
 import { Icon } from '../ui/icons';
-import { fetchAgentSessions } from './agent-api';
+import { ANOTHER_TERMINAL, fetchAgentSessions } from './agent-api';
 import { conversationKey, sendKey } from './chat-drafts';
 import { Composer } from './Composer';
 import { MessageList } from './MessageList';
 import {
   followSessions,
   leaveChat,
+  leaveSessions,
   pickSession,
   useListed,
   useShownSession,
@@ -32,6 +33,9 @@ import './chat.css';
 export interface ChatViewProps {
   /** The terminal's tab. */
   tabId: string;
+  /** Which terminal that is (`TabMeta.nonce`). None while this window's own is still to come: until the
+   *  server names it, what runs under the id can be another window's. */
+  nonce: string | undefined;
   /** Hidden, it asks the server for nothing. */
   visible: boolean;
   /** Show this tab as a terminal again. */
@@ -41,7 +45,7 @@ export interface ChatViewProps {
 /** Every terminal's chat is its own: what is known of one says nothing about another. */
 export const ChatView = (props: ChatViewProps) => <TabChat key={props.tabId} {...props} />;
 
-const TabChat = ({ tabId, visible, onOpenTerminal }: ChatViewProps) => {
+const TabChat = ({ tabId, nonce, visible, onOpenTerminal }: ChatViewProps) => {
   const listed = useListed(tabId);
   const [listError, setListError] = useState<string | null>(null);
   const shown = useShownSession(tabId);
@@ -54,30 +58,35 @@ const TabChat = ({ tabId, visible, onOpenTerminal }: ChatViewProps) => {
   const keyTaken = useRef(false);
 
   const refresh = usePoll(
-    visible,
+    visible && nonce !== undefined,
     async (signal) => {
+      if (nonce === undefined) return false;
       const afterKey = keyTaken.current;
-      const result = await fetchAgentSessions(tabId, signal);
+      const result = await fetchAgentSessions(tabId, nonce, signal);
       if (signal.aborted) return false;
-      setListError(result.ok ? null : result.message);
+      const isAnother = !result.ok && result.message === ANOTHER_TERMINAL;
+      setListError(result.ok || isAnother ? null : result.message);
+      if (isAnother) leaveSessions(tabId, !listed);
       if (!result.ok) return false;
       if (afterKey) {
         keyTaken.current = false;
         setAnswered(null);
       }
-      followSessions(tabId, result.value, !listed);
+      followSessions(tabId, result.value, !listed, nonce);
       return false;
     },
-    tabId,
+    `${tabId}:${nonce}`,
   );
 
   const session = shown?.session;
-  const target = session ? { tab: tabId, reg: session.reg, id: session.id } : null;
+  const target = session
+    ? { tab: tabId, reg: session.reg, id: session.id, nonce: shown.nonce }
+    : null;
   const gone = shown?.gone === true;
   const transcript = useAgentTranscript(target, visible && !gone);
 
   const answer = async (key: AgentKey): Promise<void> => {
-    if (!target) return;
+    if (target?.nonce === undefined) return;
     keyTaken.current = false;
     setAnswered(conversationKey(target));
     if (await sendKey(target, key)) keyTaken.current = true;
@@ -88,7 +97,14 @@ const TabChat = ({ tabId, visible, onOpenTerminal }: ChatViewProps) => {
   if (!shown || !session) {
     return (
       <section className="chat" aria-label="Claude Code chat" data-testid="chat-view">
-        {listed ? (
+        {/* A terminal that is still to come is named in a moment. A server from before they had names
+            never does it, so there is always the way back to the terminal under this. */}
+        {nonce === undefined ? (
+          <div className="chat-message" data-testid="chat-unnamed">
+            <p>The server has not said which terminal this is, so its chat cannot be shown</p>
+            <Button onClick={onOpenTerminal}>Open terminal</Button>
+          </div>
+        ) : listed ? (
           <div className="chat-message" data-testid="chat-none">
             <p>No Claude Code session in this terminal</p>
             <Button onClick={onOpenTerminal}>Open terminal</Button>

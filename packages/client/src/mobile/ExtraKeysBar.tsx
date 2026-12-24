@@ -97,6 +97,11 @@ export interface ExtraKeysBarProps {
   visible: boolean;
   send: (text: string) => void;
   isBlocked?: () => boolean;
+  /**
+   * Asked as a finger lands on a key. A key is sent as the finger lifts, or while it is held, and what
+   * this answers is asked then: whether that would still go where it was pressed. False sends nothing.
+   */
+  holdTarget?: () => () => boolean;
   /** Reports the rendered height (0 when hidden) so the terminal can reserve space. */
   onHeightChange: (px: number) => void;
   /** Run a named UI action from a key's long-press (e.g. 'keyboard'). */
@@ -154,6 +159,7 @@ interface Gesture {
   kbdWasUp: boolean; // IME was up when the press began
   viewportH: number; // visualViewport height at press (shrinks while the IME is up)
   keyEl: HTMLElement; // the pressed key, for the `.pressed` feedback class
+  isStillThere: (() => boolean) | undefined; // `holdTarget`, as the press began
 }
 
 /** The soft keyboard is up iff the hidden textarea holds focus. */
@@ -177,6 +183,7 @@ export const ExtraKeysBar = forwardRef<ExtraKeysBarHandle, ExtraKeysBarProps>(
       send,
       sendKey,
       isBlocked,
+      holdTarget,
       onHeightChange,
       onAction,
       onSwipe,
@@ -229,8 +236,8 @@ export const ExtraKeysBar = forwardRef<ExtraKeysBarHandle, ExtraKeysBarProps>(
     };
 
     /** Encode + send a key's bytes, consuming any one-shot (armed) modifier. */
-    const emitKey = (spec: ExtraKeySpec) => {
-      if (isBlocked?.()) return;
+    const emitKey = (spec: ExtraKeySpec, g: Gesture) => {
+      if (isBlocked?.() || g.isStillThere?.() === false) return;
       const key = toExtraKey(spec);
       const mods = toKeyMods(modsRef.current);
       let out = '';
@@ -273,6 +280,7 @@ export const ExtraKeysBar = forwardRef<ExtraKeysBarHandle, ExtraKeysBarProps>(
         kbdWasUp: kbdFocused(),
         viewportH: viewportHeight(),
         keyEl: e.currentTarget as HTMLElement,
+        isStillThere: holdTarget?.(),
       };
       gestures.current.set(e.pointerId, g);
       g.keyEl.classList.add('pressed');
@@ -304,7 +312,7 @@ export const ExtraKeysBar = forwardRef<ExtraKeysBarHandle, ExtraKeysBarProps>(
           if (isBlocked?.()) return; // stays a normal tap on release
           g.holdFired = true;
           navigator.vibrate?.(8);
-          if (key.popup !== undefined) emitKey(key.popup); // popup bytes fire on hold
+          if (key.popup !== undefined) emitKey(key.popup, g); // popup bytes fire on hold
           // an action runs in endPress (needs the release user-gesture)
         }, LONG_PRESS_MS);
         return;
@@ -313,7 +321,7 @@ export const ExtraKeysBar = forwardRef<ExtraKeysBarHandle, ExtraKeysBarProps>(
         const repeat = () => {
           if (gestures.current.get(g.pointerId) !== g || g.moved) return;
           g.repeating = true;
-          emitKey(spec);
+          emitKey(spec, g);
           navigator.vibrate?.(3);
           g.repeatTimer = window.setTimeout(repeat, REPEAT_INTERVAL_MS);
         };
@@ -384,10 +392,10 @@ export const ExtraKeysBar = forwardRef<ExtraKeysBarHandle, ExtraKeysBarProps>(
           restoreKeyboard(); // no-op for action keys, restores after a popup
           return; // popup already fired on hold
         }
-        emitKey(spec); // quick tap → the main key
+        emitKey(spec, g); // quick tap → the main key
         return;
       }
-      emitKey(spec); // plain key tap
+      emitKey(spec, g); // plain key tap
     };
 
     const cancelPress = (e: ReactPointerEvent) => {

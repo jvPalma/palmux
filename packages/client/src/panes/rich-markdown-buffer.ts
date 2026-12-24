@@ -2,7 +2,7 @@
 //
 // The file tab has one buffer, the Monaco model its source editor owns (EditorPane.tsx), and the
 // formatted view is a second editor over it. Text goes into the view when the model changes under it
-// and back into the model when the source editor asks (`setFlush`), so a save, a Reload or an
+// and back into the model when the source editor asks (`setView`), so a save, a Reload or an
 // Overwrite takes the text on screen and never an older one.
 
 import type { Editor } from '@tiptap/core';
@@ -10,8 +10,17 @@ import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { EditorState, Selection } from '@tiptap/pm/state';
 import type * as Monaco from 'monaco-editor';
 import type { RichBufferApi } from './EditorPane';
-import { isTooBig, loadMarkdown, reconcile, type MarkdownSource } from './markdown-reconcile';
+import {
+  isTooBig,
+  lastText,
+  loadMarkdown,
+  reconcile,
+  type MarkdownSource,
+} from './markdown-reconcile';
 import { markdownCodec } from './rich-markdown-schema';
+
+/** Each document of an edit is a tree of the whole file, and somebody can type for long without a pause. */
+const MAX_UNTRIED = 100;
 
 /** `EndOfLinePreference.LF`, by value: this module takes only types from Monaco. */
 const LF = 1 as Monaco.editor.EndOfLinePreference;
@@ -19,7 +28,7 @@ const LF = 1 as Monaco.editor.EndOfLinePreference;
 export interface BufferBinding {
   /** The view is on screen: it shows the buffer as it is, and follows it. */
   show: () => void;
-  /** The view left the screen: what was typed is in the buffer, if markdown has a text for it. */
+  /** The view left the screen: what was typed is in the buffer, or the header says why it is not. */
   hide: () => void;
   end: () => void;
 }
@@ -43,6 +52,33 @@ export function bindBuffer(
   let edited = false;
   let writing = false;
   let visible = false;
+  /** The document after each edit since the view last tried to write: a refusal is of the last alone. */
+  let untried: ProseMirrorNode[] = [];
+  /** The last text there was before those, or before the edit that was refused; null when the buffer has it. */
+  let before: string | null = null;
+
+  /** No edit is waiting to be written. */
+  const settled = (): void => {
+    edited = false;
+    untried = [];
+    before = null;
+  };
+
+  /** Keep the last text there was among the edits not tried yet, and let those documents go. */
+  const lookThrough = (): void => {
+    if (source !== null) before = lastText(codec, source, untried) ?? before;
+    untried = [];
+  };
+
+  const write = (text: string): void => {
+    writing = true;
+    try {
+      writeText(model, text);
+    } finally {
+      writing = false;
+    }
+    held = model.getVersionId();
+  };
 
   const load = (): void => {
     held = model.getVersionId();
@@ -55,35 +91,50 @@ export function bindBuffer(
     onLoad(loaded === null ? text : null);
   };
 
+  /** The text of an edit not written yet: null when markdown has none, undefined with no such edit. */
+  const unwritten = (): string | null | undefined =>
+    !edited || source === null || model.isDisposed() || editor.isDestroyed
+      ? undefined
+      : reconcile(codec, source, editor.state.doc);
+
   const flush = (): boolean => {
-    if (!edited || source === null || model.isDisposed() || editor.isDestroyed) return true;
-    const text = reconcile(codec, source, editor.state.doc);
-    if (text === null) return false;
-    edited = false;
-    writing = true;
-    try {
-      writeText(model, text);
-    } finally {
-      writing = false;
+    const text = unwritten();
+    if (text === undefined) return true;
+    if (text === null) {
+      lookThrough();
+      return false;
     }
-    held = model.getVersionId();
+    settled();
+    write(text);
     return true;
+  };
+
+  const discard = (): void => {
+    const text = before;
+    settled();
+    if (text !== null) write(text);
+    held = -1;
+    if (visible) load();
   };
 
   const onUpdate = (): void => {
     edited = true;
+    untried.push(editor.state.doc);
+    if (untried.length === MAX_UNTRIED) lookThrough();
     api.noteEdit();
   };
   const stopFollowing = api.onModelContentChange(() => {
     if (writing) return;
     // The buffer moved on without this view: an edit not written yet was made to a text it no longer
     // holds, and writing that would undo whatever moved it.
-    edited = false;
+    const lost = unwritten() === null;
+    settled();
     held = -1;
+    if (lost) api.editLost();
     if (visible) load();
   });
   editor.on('update', onUpdate);
-  api.setFlush(flush);
+  api.setView({ flush, discard });
 
   return {
     show: () => {
@@ -93,12 +144,12 @@ export function bindBuffer(
       if (model.getVersionId() !== held) load();
     },
     hide: () => {
-      flush();
+      api.land();
       visible = false;
     },
     end: () => {
       flush();
-      api.setFlush(null);
+      api.setView(null);
       stopFollowing();
       editor.off('update', onUpdate);
     },

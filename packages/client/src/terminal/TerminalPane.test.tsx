@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CliGoto, CliResultEntry, CliResultMessage, ServerMessage } from '@palmux/shared';
 import { DEFAULTS } from '../settings/settings';
 import { createSplitRegistry } from '../session/SplitFocusContext';
+import { resetCreations } from './creating';
 import { TerminalPane } from './TerminalPane';
 import { session } from '../agent/agent-test-support';
 import { readDraft, resetDrafts } from '../agent/chat-drafts';
@@ -69,7 +70,11 @@ vi.mock('../lib/ws', () => ({
     sendResize(cols: number, rows: number) {
       this.sizes.push([cols, rows]);
     }
-    setNonce(nonce: string) {
+    isOpen() {
+      return true;
+    }
+    holdInput() {}
+    nameTerminal(nonce: string) {
       this.nonces.push(nonce);
     }
     sendInput() {
@@ -174,6 +179,8 @@ const paneWith = (sessionId: string, extra: Partial<ComponentProps<typeof Termin
   pane(sessionId, undefined, {}, extra);
 const overlay = () => screen.queryByRole('alertdialog');
 const socketFor = (id: string) => sockets.filter((s) => s.url.includes(`session=${id}&`)).at(-1)!;
+
+beforeEach(resetCreations);
 
 describe('TerminalPane eviction', () => {
   beforeEach(() => {
@@ -308,6 +315,13 @@ describe('TerminalPane under the chat', () => {
     expect(instance.focus).toHaveBeenCalledTimes(1);
   });
 
+  it('leaves the keyboard in the pane the user has gone to when an upload ends', () => {
+    const { rerender } = render(paneWith('3', {}));
+    rerender(paneWith('3', { focused: false }));
+    uploadParams.onUploaded?.();
+    expect(instance.focus).not.toHaveBeenCalled();
+  });
+
   // Typed into the hidden terminal they would wait unseen on Claude's input line, and go out with the
   // next message sent from the chat.
   it('puts dictated words and an uploaded file’s path in the message, not in the terminal', () => {
@@ -318,15 +332,38 @@ describe('TerminalPane under the chat', () => {
     expect(registry.apiFor('p0')?.paste('fix the bug')).toBe(false);
     followSessions('3', [session()], true);
     expect(registry.apiFor('p0')?.paste('fix the bug')).toBe(true);
-    expect(uploadParams.getMessage?.()?.('/tmp/shot.png')).toBe(true);
+    expect(uploadParams.destination().message?.('/tmp/shot.png')).toBe(true);
     expect(readDraft(session()).text).toBe('fix the bug /tmp/shot.png');
     expect(typed).not.toHaveBeenCalled();
 
     rerender(paneWith('3', { registry, chatOn: false }));
-    expect(uploadParams.getMessage?.()).toBeNull();
+    expect(uploadParams.destination().message).toBeNull();
     expect(uploadParams.sendToPty('/tmp/shot.png')).toBe(true);
     expect(registry.apiFor('p0')?.paste('ls')).toBe(true);
     expect(typed.mock.calls).toEqual([['/tmp/shot.png'], ['ls']]);
+  });
+
+  // Dictated words come seconds after the owner began to speak.
+  it('puts words where the pane was as they were begun, and on another terminal nowhere', () => {
+    const registry = createSplitRegistry();
+    followSessions('3', [session()], true);
+    const { rerender } = render(paneWith('3', { registry, chatOn: false }));
+    const typed = vi.spyOn(sockets[0] as unknown as { sendInput: () => boolean }, 'sendInput');
+    const { destination, paste } = registry.apiFor('p0')!;
+    const terminal3 = destination();
+    rerender(paneWith('3', { registry, chatOn: true }));
+    const chat = destination();
+    expect(paste('ls', terminal3)).toBe(true);
+    expect([typed.mock.calls, readDraft(session()).text]).toEqual([[['ls']], '']);
+
+    rerender(paneWith('4', { registry, chatOn: false }));
+    const elsewhere = vi.spyOn(
+      socketFor('4') as unknown as { sendInput: () => boolean },
+      'sendInput',
+    );
+    expect(paste('ls', terminal3)).toBe(false);
+    expect(paste('fix the bug', chat)).toBe(true);
+    expect([elsewhere.mock.calls, readDraft(session()).text]).toEqual([[], 'fix the bug']);
   });
 
   // The terminal's overlays carry a z-index the chat's box does not outrank, and its controls would
@@ -420,6 +457,7 @@ describe('TerminalPane nonce', () => {
     act(() => screen.getByTestId('exit-reconnect').click());
     const now = socketFor('3');
     act(() => {
+      now.message({ type: 'opened', nonce: '0a1b2c3d' });
       now.message({
         type: 'ready',
         cols: 80,
@@ -427,13 +465,6 @@ describe('TerminalPane nonce', () => {
         maxUploadBytes: 1024,
         webApps: [],
         version: '2.0.0',
-      });
-      now.message({
-        type: 'sessions',
-        ids: ['3'],
-        titles: {},
-        tabs: [{ id: '3', kind: 'terminal', nonce: '0a1b2c3d' }],
-        groups: [],
       });
     });
     expect(onAttached).toHaveBeenLastCalledWith('3', '0a1b2c3d');

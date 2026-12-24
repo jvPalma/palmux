@@ -18,8 +18,8 @@ const page = { records: [], cursor: '9:4', size: 9, fileId: '1:2', reset: false,
 describe('the reads', () => {
   it('lists the sessions of a terminal', async () => {
     answer.mockResolvedValue(json({ sessions: [{ reg: 'r1' }] }));
-    expect(await fetchAgentSessions('3')).toEqual({ ok: true, value: [{ reg: 'r1' }] });
-    expect(answer.mock.calls[0]?.[0]).toBe('/agent/sessions?tab=3');
+    expect(await fetchAgentSessions('3', 'aaaa0003')).toEqual({ ok: true, value: [{ reg: 'r1' }] });
+    expect(answer.mock.calls[0]?.[0]).toBe('/agent/sessions?tab=3&nonce=aaaa0003');
   });
 
   it('asks for the start of a transcript with no cursor and no file', async () => {
@@ -48,16 +48,19 @@ describe('the reads', () => {
   it('refuses an answer that is not the route’s, such as the app shell with a 200', async () => {
     answer.mockResolvedValue(new Response('<!doctype html>', { status: 200 }));
     const refused = { ok: false, message: 'Unexpected answer from the server' };
-    expect(await fetchAgentSessions('3')).toEqual(refused);
+    expect(await fetchAgentSessions('3', 'aaaa0003')).toEqual(refused);
     answer.mockResolvedValue(json({ sessions: 'none' }));
-    expect(await fetchAgentSessions('3')).toEqual(refused);
+    expect(await fetchAgentSessions('3', 'aaaa0003')).toEqual(refused);
     answer.mockResolvedValue(json({ records: null }));
     expect(await fetchTranscriptPage(target, null)).toEqual(refused);
   });
 
   it('says so when no answer arrives', async () => {
     answer.mockRejectedValue(new TypeError('Failed to fetch'));
-    expect(await fetchAgentSessions('3')).toEqual({ ok: false, message: 'Cannot reach palmux' });
+    expect(await fetchAgentSessions('3', 'aaaa0003')).toEqual({
+      ok: false,
+      message: 'Cannot reach palmux',
+    });
   });
 });
 

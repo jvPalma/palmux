@@ -6,7 +6,7 @@ import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MutableRefObject } from 'react';
 import type { TabGroup, TabMeta } from '@palmux/shared';
-import { useTabGroups } from './useTabGroups';
+import { useTabGroups, type SendKill } from './useTabGroups';
 
 const t = (id: string, groupId?: string): TabMeta => ({
   id,
@@ -56,7 +56,7 @@ const setup = (
     panes?.find((p) => p.includes(id)) ?? tabsRef.current.map((x) => x.id);
   const switchTo = vi.fn();
   const showToast = vi.fn();
-  const sendKill = (id: string, nonce?: string) => {
+  const sendKill: SendKill = ({ id, nonce }) => {
     calls.push(['kill', nonce === undefined ? id : { id, nonce }]);
   };
   const view = renderHook(

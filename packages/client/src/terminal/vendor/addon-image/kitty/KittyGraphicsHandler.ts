@@ -274,9 +274,13 @@ export class KittyGraphicsHandler implements IApcHandler, IResetHandler, IDispos
     if (this._inControlData) {
       const bare = parseKittyCommand(this._parseControlDataString());
       if (!this._isChunk(bare)) return this._handleNoPayloadCommand();
-      // palmux: chafa sends the keys and the end of a transfer in chunks of their own. An empty
-      // payload takes them through the budget and the pending transfers as any other chunk.
       this._parsedCommand = bare;
+    }
+
+    // palmux: chafa sends the keys and the end of a transfer in chunks of their own. An empty
+    // payload takes them through the budget and the pending transfers as any other chunk. It is known
+    // to be empty only here: the output can be cut between the semicolon and what follows it.
+    if (this._totalEncodedSize === 0 && this._isChunk(this._parsedCommand!)) {
       this._streamPayload(this._controlData, 0, 0);
       if (this._aborted) return true;
     }

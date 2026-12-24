@@ -46,6 +46,8 @@ let root: string;
 let proc: string;
 let projects: string;
 let terminals: Map<string, AgentTerminal>;
+/** Which terminal has each id now. */
+let nonces: Map<string, string>;
 let panes: Map<string, Pane>;
 /** Every tmux command but the listings, as argv and stdin. */
 let calls: { args: string[]; input?: string }[];
@@ -125,7 +127,10 @@ const listen = async (allowedOrigins: string[] = []): Promise<void> => {
   });
   app = Fastify();
   registerAgentRoutes(app, {
-    registry: { terminal: (id) => terminals.get(id) },
+    registry: {
+      terminal: (id) => terminals.get(id),
+      isCurrent: ({ id, nonce }) => nonces.get(id) === nonce,
+    },
     agentSessions,
     tmux,
     allowedOrigins,
@@ -219,6 +224,10 @@ beforeEach(async () => {
     ['3', { pid: 30, tty: 'pts/7', write }],
     ['4', { pid: 40, tty: 'pts/8', write }],
   ]);
+  nonces = new Map([
+    ['3', 'aaaa0003'],
+    ['4', 'aaaa0004'],
+  ]);
   panes = new Map([
     ['%2', { shell: 50 }],
     ['%4', { shell: 60, current: true }],
@@ -300,6 +309,42 @@ describe('GET /agent/sessions', () => {
     expect(await list('3')).toEqual([]);
     expect(await list('99')).toEqual([]);
     expect((await app.inject('/agent/sessions')).statusCode).toBe(400);
+  });
+
+  describe('for a terminal the request names', () => {
+    const asked = async (query: string) => {
+      const res = await app.inject(`/agent/sessions?${query}`);
+      return { status: res.statusCode, body: res.json<unknown>() };
+    };
+    const another = { status: 409, body: { error: 'another terminal' } };
+
+    it('lists its sessions, and none while its shell does not run', async () => {
+      await hook(DIRECT, 102, 'C');
+      expect(await asked('tab=4&nonce=aaaa0004')).toMatchObject({
+        status: 200,
+        body: { sessions: [{ id: 'C' }] },
+      });
+      terminals.delete('4');
+      expect(await asked('tab=4&nonce=aaaa0004')).toEqual({ status: 200, body: { sessions: [] } });
+    });
+
+    it('lists nothing of another one that has its id by now', async () => {
+      await hook(DIRECT, 102, 'C');
+      for (const query of ['tab=4&nonce=aaaa0003', 'tab=4&nonce=', 'tab=99&nonce=aaaa0004']) {
+        expect(await asked(query), query).toEqual(another);
+      }
+      expect((await asked('nonce=aaaa0004')).status).toBe(400);
+    });
+
+    it('lists nothing where another one gets its id while the sessions are looked for', async () => {
+      await hook(DIRECT, 102, 'C');
+      const shown = terminals.get('4');
+      vi.spyOn(terminals, 'get').mockImplementationOnce(() => {
+        nonces.set('4', 'bbbb0004');
+        return shown;
+      });
+      expect(await asked('tab=4&nonce=aaaa0004')).toEqual(another);
+    });
   });
 
   it('lists a Claude the hooks have not reported, to read only', async () => {
@@ -810,6 +855,115 @@ describe('POST /agent/keys', () => {
       expect((await post('keys', { ...(await to('A')), key })).status).toBe(400);
     }
     expect(calls).toEqual([]);
+  });
+});
+
+describe('a write for a terminal the request names', () => {
+  const another = { status: 409, error: 'another terminal' };
+
+  it('goes to that terminal, and to no other that has its id by now', async () => {
+    await hook(inPane('%2'), 100, 'A');
+    const target = await to('A');
+    for (const nonce of ['bbbb0003', '', null, 3]) {
+      expect(await post('send', { ...target, nonce, text: 'x' })).toEqual(another);
+      expect(await post('keys', { ...target, nonce, key: '1' })).toEqual(another);
+    }
+    expect(calls).toEqual([]);
+    expect(await send({ ...target, nonce: 'aaaa0003' })).toEqual({ status: 204 });
+    expect(await post('keys', { ...target, nonce: 'aaaa0003', key: '1' })).toEqual({ status: 204 });
+  });
+
+  it('says so first, also where nothing is left of that terminal', async () => {
+    await hook(inPane('%2'), 100, 'A');
+    const target = { ...(await to('A')), nonce: 'aaaa0003' };
+    terminals.delete('3');
+    nonces.delete('3');
+    expect(await post('send', { ...target, text: 'x' })).toEqual(another);
+    expect(await post('keys', { ...target, reg: 'ffff', key: '1' })).toEqual(another);
+  });
+
+  // The session stays the same: another terminal can attach to the tmux session of a closed one.
+  it.each([
+    { when: 'the first check', step: 0, ran: ['display'] },
+    { when: 'the text is loaded', step: 1, ran: ['display', 'load-buffer', 'delete-buffer'] },
+    {
+      when: 'the second check',
+      step: 2,
+      ran: ['display', 'load-buffer', 'display', 'delete-buffer'],
+    },
+    { when: 'the paste', step: 3, ran: ['display', 'load-buffer', 'display', 'paste-buffer'] },
+  ])('goes no further when another one gets the id during $when', async ({ step, ran }) => {
+    await hook(inPane('%2'), 100, 'A');
+    const target = { ...(await to('A')), nonce: 'aaaa0003' };
+    onCommand = () => {
+      if (calls.length === step) nonces.set('3', 'bbbb0003');
+    };
+    expect(await send(target)).toEqual(another);
+    expect(commands()).toEqual(ran);
+  });
+
+  // What tmux cannot do any more says nothing about the one that has the id now.
+  it.each([
+    { when: 'the first check', step: 0, ran: ['display'] },
+    { when: 'the text is loaded', step: 1, ran: ['display', 'load-buffer', 'delete-buffer'] },
+    {
+      when: 'the second check',
+      step: 2,
+      ran: ['display', 'load-buffer', 'display', 'delete-buffer'],
+    },
+  ])('says so as well when the pane went with it during $when', async ({ step, ran }) => {
+    await hook(inPane('%2'), 100, 'A');
+    const target = { ...(await to('A')), nonce: 'aaaa0003' };
+    onCommand = () => {
+      if (calls.length !== step) return;
+      nonces.set('3', 'bbbb0003');
+      panes.delete('%2');
+      failing.add('load-buffer');
+    };
+    expect(await send(target)).toEqual(another);
+    expect(commands()).toEqual(ran);
+  });
+
+  it('says so to a key when the pane went with it while tmux answers', async () => {
+    await hook(inPane('%2'), 100, 'A');
+    const target = { ...(await to('A')), nonce: 'aaaa0003' };
+    onCommand = () => {
+      nonces.set('3', 'bbbb0003');
+      panes.delete('%2');
+    };
+    expect(await post('keys', { ...target, key: '1' })).toEqual(another);
+    expect(commands()).toEqual(['display']);
+  });
+
+  it('presses no key when another one gets the id while tmux answers', async () => {
+    await hook(inPane('%2'), 100, 'A');
+    const target = { ...(await to('A')), nonce: 'aaaa0003' };
+    onCommand = () => void nonces.set('3', 'bbbb0003');
+    expect(await post('keys', { ...target, key: '1' })).toEqual(another);
+    expect(commands()).toEqual(['display']);
+  });
+
+  it('presses no Enter in a terminal that got the id after the paste', async () => {
+    await hook(DIRECT, 102, 'C');
+    const sent = post('send', { ...(await to('C', '4')), nonce: 'aaaa0004', text: 'x' });
+    await settle();
+    nonces.set('4', 'bbbb0004');
+    await vi.advanceTimersByTimeAsync(150);
+    expect(await sent).toEqual(another);
+    expect(written).toEqual(['\x1b[200~x\x1b[201~']);
+  });
+
+  it('is not called read only for what the other one runs', async () => {
+    run(100, { ppid: 50, cwd: '/repo' });
+    exit(101);
+    mkdirSync(join(projects, '-repo'));
+    writeFileSync(join(projects, '-repo', 'A.jsonl'), line('user', 'hello'));
+    const target = { ...(await to('A')), key: '1' };
+    expect(await post('keys', { ...target, nonce: 'bbbb0003' })).toEqual(another);
+    expect(await post('keys', { ...target, nonce: 'aaaa0003' })).toEqual({
+      status: 409,
+      error: 'read only',
+    });
   });
 });
 

@@ -13,8 +13,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished,
 import { NO_MODS, type KeyMods } from '../mobile/key-encoder';
 import { pressEditorKey } from './editor-registry';
 import { FileTabPane } from './FileTabPane';
+import { lastText } from './markdown-reconcile';
 import { MARKDOWN_FONT_SIZE_KEY } from '../settings/markdown-font-size';
-import { resetEditorGoto } from './editor-goto';
+import { hasGoto, requestGoto, resetEditorGoto } from './editor-goto';
 
 vi.mock('./MarkdownPane', () => ({
   MarkdownPane: ({ source, embedded }: { source?: string; embedded?: boolean }) => (
@@ -23,6 +24,12 @@ vi.mock('./MarkdownPane', () => ({
     </div>
   ),
 }));
+
+// The real one, with what it was asked to look through.
+vi.mock('./markdown-reconcile', async (importOriginal) => {
+  const real = await importOriginal<typeof import('./markdown-reconcile')>();
+  return { ...real, lastText: vi.fn(real.lastText) };
+});
 
 // The library measures text to draw, and its sanitiser needs a full DOM (see mermaid.test.ts). Here a
 // drawing says which source it was made from.
@@ -432,6 +439,8 @@ describe('an edit markdown has no text for', () => {
   const TEXT = '| a |\n|---|\n| x |\n\n__rest__\n';
   const REFUSED = 'markdown cannot hold this edit; undo it or edit the file as source';
   const saveState = () => screen.getByTestId('file-pane-save-state').textContent;
+  /** What the header says of the edit, beside the save state or the conflict. */
+  const refusal = () => screen.queryByTestId('file-pane-refusal')?.textContent ?? '';
   const listInCell = (editor: Editor) =>
     act(() => void editor.chain().focus(endOf(editor, 'x')).toggleBulletList().run());
 
@@ -439,7 +448,7 @@ describe('an edit markdown has no text for', () => {
     const { editor, onDirtyChange, onSaved } = await open(TEXT);
     listInCell(editor);
     await tick(300);
-    expect(saveState()).toContain(REFUSED);
+    expect(refusal()).toContain(REFUSED);
     expect(await bufferOf()).toBe(TEXT);
     fireEvent(window, new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true }));
     visibility = 'hidden';
@@ -449,7 +458,7 @@ describe('an edit markdown has no text for', () => {
     expect(puts).toEqual([]);
     expect(onSaved).not.toHaveBeenCalled();
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
-    expect(saveState()).toContain(REFUSED);
+    expect(refusal()).toContain(REFUSED);
     expect(editor.view.dom.querySelector('td li')?.textContent).toBe('x');
   });
 
@@ -464,23 +473,406 @@ describe('an edit markdown has no text for', () => {
     listInCell(editor);
     type(editor, 'rest', '!');
     await tick(300);
-    expect(saveState()).toContain(REFUSED);
+    expect(refusal()).toContain(REFUSED);
     act(() => void editor.chain().focus(endOf(editor, 'x')).toggleBulletList().run());
     await tick(2500);
     expect(puts.map((put) => put.body)).toEqual([TEXT.replace('__rest__', '**rest!**')]);
     expect(saveState()).toContain('saved');
   });
 
-  it('stays on screen across a look at Edit, which shows the text without it', async () => {
+  /** The view on screen, and whether it still shows the edit. */
+  const activeView = () =>
+    screen.getByTestId('file-pane-read').dataset['active'] === 'true' ? 'Read' : 'Edit';
+  const listOf = (editor: Editor) => editor.view.dom.querySelector('td li')?.textContent;
+  const answerWith = (answer: boolean) => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(answer);
+    onTestFinished(() => confirm.mockRestore());
+    return confirm;
+  };
+
+  // Edit is asked for before the edit was tried in the buffer, in one of the two ways there are.
+  describe.each([
+    ['chosen in the header', () => chooseView('Edit')],
+    ['opened at a line', () => act(() => requestGoto(FILE, { line: 3 }))],
+  ])('when Edit is %s', (_, goToEdit) => {
+    it('asks, and Cancel stays in Read with the edit and what is wrong with it', async () => {
+      const { editor, onDirtyChange } = await open(TEXT);
+      const confirm = answerWith(false);
+      listInCell(editor);
+      goToEdit();
+      await tick(0);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(activeView()).toBe('Read');
+      expect(refusal()).toContain(REFUSED);
+      await tick(5000);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(listOf(editor)).toBe('x');
+      expect(refusal()).toContain(REFUSED);
+      expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+      expect(puts).toEqual([]);
+    });
+
+    it('asks, and OK shows the text without the edit, with nothing to save', async () => {
+      const { editor, onDirtyChange } = await open(TEXT);
+      answerWith(true);
+      listInCell(editor);
+      goToEdit();
+      await tick(0);
+      expect(activeView()).toBe('Edit');
+      expect(saveState()).toContain('saved');
+      expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+      await tick(5000);
+      expect(await bufferOf()).toBe(TEXT);
+      expect(saveState()).toContain('saved');
+      expect(puts).toEqual([]);
+      chooseView('Read');
+      expect(listOf(editor)).toBeUndefined();
+      type(editor, 'rest', '!');
+      await tick(2500);
+      expect(puts.map((put) => put.body)).toEqual([TEXT.replace('__rest__', '**rest!**')]);
+    });
+  });
+
+  it('discarded, it leaves what the buffer had before it, which is still unsaved', async () => {
     const { editor, onDirtyChange } = await open(TEXT);
+    answerWith(true);
+    type(editor, 'rest', '!');
+    await tick(300);
     listInCell(editor);
     chooseView('Edit');
-    await tick(300);
-    expect(await bufferOf()).toBe(TEXT);
-    expect(saveState()).toContain(REFUSED);
-    chooseView('Read');
-    expect(editor.view.dom.querySelector('td li')?.textContent).toBe('x');
+    expect(await bufferOf()).toBe(TEXT.replace('__rest__', '**rest!**'));
+    expect(saveState()).toContain('unsaved');
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await tick(2500);
+    expect(puts.map((put) => put.body)).toEqual([TEXT.replace('__rest__', '**rest!**')]);
+  });
+
+  // Between two keys, or once the edit was refused and more was typed: what the buffer holds by then
+  // is older than what was typed before the edit.
+  it.each([
+    ['at once', 0],
+    ['after it was refused', 300],
+  ])('discarded %s, it takes along only what was typed after it', async (_, after) => {
+    const { editor, onDirtyChange } = await open(TEXT);
+    answerWith(true);
+    type(editor, 'rest', '!');
+    listInCell(editor);
+    await tick(after);
+    type(editor, 'rest!', ' lost');
+    await tick(after);
+    expect(await bufferOf()).toBe(TEXT);
+    chooseView('Edit');
+    const kept = TEXT.replace('__rest__', '**rest!**');
+    expect(await bufferOf()).toBe(kept);
+    expect(refusal()).toBe('');
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await tick(2500);
+    expect(puts.map((put) => put.body)).toEqual([kept]);
+    expect(saveState()).toContain('saved');
+    chooseView('Read');
+    expect(listOf(editor)).toBeUndefined();
+    expect(editor.getText()).toContain('rest!');
+    expect(editor.getText()).not.toContain('lost');
+  });
+
+  // Each key is one more document of the whole file, and a pause to try them in need not come.
+  it('discarded, it leaves a long run of typing without having held every step of it', async () => {
+    const { editor } = await open(TEXT);
+    answerWith(true);
+    vi.mocked(lastText).mockClear();
+    const typed = 'y'.repeat(250);
+    for (const at of typed.split('').keys()) type(editor, `rest${typed.slice(0, at)}`, 'y');
+    listInCell(editor);
+    type(editor, typed, ' lost');
+    chooseView('Edit');
+    expect(await bufferOf()).toBe(TEXT.replace('__rest__', `**rest${typed}**`));
+    const held = vi.mocked(lastText).mock.calls.map(([, , docs]) => docs.length);
+    expect(Math.max(...held)).toBeLessThanOrEqual(100);
+  });
+
+  it('made again after an undo, it leaves what was typed in between', async () => {
+    const { editor } = await open(TEXT);
+    answerWith(true);
+    listInCell(editor);
+    await tick(300);
+    act(() => void editor.commands.undo());
+    type(editor, 'rest', '!');
+    listInCell(editor);
+    chooseView('Edit');
+    expect(await bufferOf()).toBe(TEXT.replace('__rest__', '**rest!**'));
+  });
+
+  // The autosave of the text before it came due meanwhile, and could save nothing.
+  it('discarded late, it leaves text that is saved without another key', async () => {
+    const { editor } = await open(TEXT);
+    answerWith(true);
+    type(editor, 'rest', '!');
+    await tick(300);
+    listInCell(editor);
+    await tick(5000);
+    expect(puts).toEqual([]);
+    chooseView('Edit');
+    expect(saveState()).toContain('unsaved');
+    await tick(2500);
+    expect(puts.map((put) => put.body)).toEqual([TEXT.replace('__rest__', '**rest!**')]);
+    expect(saveState()).toContain('saved');
+  });
+
+  it('is kept while the tab is hidden, and the header says why at once', async () => {
+    const { editor, view, onDirtyChange, onSaved } = await open(TEXT);
+    listInCell(editor);
+    view.rerender(tabOf({ shown: false, onDirtyChange, onSaved }));
+    expect(refusal()).toContain(REFUSED);
+    await tick(5000);
+    view.rerender(tabOf({ onDirtyChange, onSaved }));
+    expect(listOf(editor)).toBe('x');
+    expect(refusal()).toContain(REFUSED);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(puts).toEqual([]);
+  });
+
+  it.each([
+    ['at once', 0],
+    ['after it was refused', 300],
+  ])('is not lost in silence when the buffer moves on %s', async (_, after) => {
+    const { editor } = await open(TEXT);
+    listInCell(editor);
+    await tick(after);
+    const model = await modelOf();
+    act(() => model.setValue('from elsewhere\n'));
+    expect(editor.getText()).toBe('from elsewhere');
+    expect(refusal()).toContain(REFUSED);
+    // Neither the landing it was waiting for nor the save of the new text takes the message along.
+    await tick(5000);
+    expect(puts.map((put) => put.body)).toEqual(['from elsewhere\n']);
+    expect(refusal()).toContain(REFUSED);
+    // The next edit does.
+    type(editor, 'elsewhere', '!');
+    await tick(300);
+    expect(refusal()).toBe('');
+  });
+
+  it('is not lost in silence when that happens while the tab is hidden', async () => {
+    const { editor, view } = await open(TEXT);
+    listInCell(editor);
+    view.rerender(tabOf({ shown: false }));
+    const model = await modelOf();
+    act(() => model.setValue('from elsewhere\n'));
+    await tick(5000);
+    view.rerender(tabOf());
+    expect(editor.getText()).toBe('from elsewhere');
+    expect(refusal()).toContain(REFUSED);
+    // Typed in Edit, too, the next edit ends the message.
+    chooseView('Edit');
+    act(() => model.setValue('typed\n'));
+    expect(refusal()).toBe('');
+  });
+
+  it('ends its message when the file changes on disk after the edit was lost', async () => {
+    const { editor } = await open(TEXT);
+    listInCell(editor);
+    const model = await modelOf();
+    act(() => model.setValue('from elsewhere\n'));
+    await tick(2500);
+    expect(refusal()).toContain(REFUSED);
+    putOnDisk('theirs\n');
+    await check();
+    expect(editor.getText()).toBe('theirs');
+    expect(saveState()).toContain('saved');
+  });
+
+  it('keeps its message when the save of what was typed before it is answered', async () => {
+    const { editor } = await open(TEXT);
+    let give = () => {};
+    const gate = new Promise<void>((resolve) => (give = resolve));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (...request: Parameters<typeof server>) => {
+        const reply = await server(...request);
+        await gate;
+        return reply;
+      }),
+    );
+    type(editor, 'rest', '!');
+    fireEvent(window, new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true }));
+    listInCell(editor);
+    await tick(300);
+    expect(refusal()).toContain(REFUSED);
+    give();
+    await tick(0);
+    expect(puts).toHaveLength(1);
+    expect(refusal()).toContain(REFUSED);
+  });
+
+  // Both are true, and each has a way out of its own: the header says the one beside the other.
+  describe('while the file changed on disk too', () => {
+    const conflict = () => screen.getByTestId('file-pane-conflict').textContent;
+    const changeOnDisk = async () => {
+      putOnDisk('theirs\n');
+      await check();
+    };
+
+    it('says both when the file changes after the edit was refused', async () => {
+      const { editor } = await open(TEXT);
+      listInCell(editor);
+      await tick(300);
+      await changeOnDisk();
+      expect(conflict()).toContain('Changed on disk');
+      expect(refusal()).toContain(REFUSED);
+      expect(listOf(editor)).toBe('x');
+    });
+
+    it('says both when the edit is refused after the file changed, and one once it is undone', async () => {
+      const { editor } = await open(TEXT);
+      type(editor, 'rest', '!');
+      await changeOnDisk();
+      expect(conflict()).toContain('Changed on disk');
+      expect(refusal()).toBe('');
+      listInCell(editor);
+      await tick(300);
+      expect(conflict()).toContain('Changed on disk');
+      expect(refusal()).toContain(REFUSED);
+      act(() => void editor.chain().focus(endOf(editor, 'x')).toggleBulletList().run());
+      await tick(300);
+      expect(conflict()).toContain('Changed on disk');
+      expect(refusal()).toBe('');
+      expect(puts).toEqual([]);
+    });
+
+    it('keeps the conflict when the edit is discarded for the source', async () => {
+      const { editor } = await open(TEXT);
+      answerWith(true);
+      type(editor, 'rest', '!');
+      await tick(300);
+      listInCell(editor);
+      await tick(300);
+      await changeOnDisk();
+      chooseView('Edit');
+      expect(refusal()).toBe('');
+      expect(conflict()).toContain('Changed on disk');
+    });
+  });
+
+  it('is said beside a save of the text before it that failed', async () => {
+    const { editor } = await open(TEXT);
+    type(editor, 'rest', '!');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { method?: string }) =>
+        init?.method === 'PUT' ? answer({ error: 'disk full' }, 500) : server(url, init),
+      ),
+    );
+    fireEvent(window, new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true }));
+    listInCell(editor);
+    await tick(300);
+    expect(saveState()).toContain('disk full');
+    expect(refusal()).toContain(REFUSED);
+    act(() => void editor.commands.undo());
+    await tick(300);
+    expect(refusal()).toBe('');
+    expect(saveState()).toContain('disk full');
+  });
+
+  // Typed while the blocks had an order markdown reads otherwise, and still there once it was put back.
+  it('discarded, it leaves what was typed while an older edit had no text either', async () => {
+    const { editor } = await open('    code\n\n__b__\n\n* a\n');
+    answerWith(true);
+    const [code, bold, list] = [0, 1, 2];
+    const arrange = (order: readonly number[]) =>
+      act(() => {
+        const { doc, tr } = editor.state;
+        editor.view.dispatch(
+          tr.replaceWith(
+            0,
+            doc.content.size,
+            order.map((at) => doc.child(at)),
+          ),
+        );
+      });
+    type(editor, 'b', '1');
+    arrange([bold, list, code]);
+    type(editor, 'b1', '2');
+    arrange([2, 0, 1]);
+    type(editor, 'b12', '3');
+    arrange([bold, list, code]);
+    chooseView('Edit');
+    expect(await bufferOf()).toBe('    code\n\n**b123**\n\n* a\n');
+  });
+
+  // `palmux open a.md:3 b.md:4` asks for a position in each file and shows the last one.
+  describe('with a position asked for in its file', () => {
+    it('is kept in a tab that is not on screen: nothing is asked, and the position is dropped', async () => {
+      const { editor, view } = await open(TEXT);
+      const confirm = answerWith(true);
+      listInCell(editor);
+      view.rerender(tabOf({ shown: false, focused: false }));
+      act(() => requestGoto(FILE, { line: 3 }));
+      await tick(0);
+      expect(hasGoto(FILE)).toBe(false);
+      view.rerender(tabOf());
+      await tick(5000);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(activeView()).toBe('Read');
+      expect(listOf(editor)).toBe('x');
+      expect(refusal()).toContain(REFUSED);
+    });
+
+    it('is asked about, by the file’s name, in the tab the command brings on screen', async () => {
+      const { editor, view } = await open(TEXT);
+      const confirm = answerWith(false);
+      listInCell(editor);
+      view.rerender(tabOf({ shown: false, focused: false }));
+      act(() => {
+        requestGoto(FILE, { line: 3 });
+        view.rerender(tabOf());
+      });
+      await tick(0);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(confirm.mock.calls[0]?.[0]).toContain(FILE);
+      expect(activeView()).toBe('Read');
+      expect(listOf(editor)).toBe('x');
+    });
+
+    it.each([
+      ['before', 0, 1],
+      ['after', 1, 0],
+    ])('is left alone in a hidden tab %s the one on screen', async (_where, hidden, front) => {
+      putOnDisk(TEXT);
+      const both = (onScreen: number) => (
+        <>
+          {[0, 1].map((at) => (
+            <div key={at} data-testid={`tab-${at}`}>
+              {tabOf({ tabId: String(at), shown: at === onScreen, focused: at === onScreen })}
+            </div>
+          ))}
+        </>
+      );
+      const tabAt = (at: number) => within(screen.getByTestId(`tab-${at}`));
+      const inEdit = (at: number) => tabAt(at).getByTestId('file-pane-edit').dataset['active'];
+      const view = render(both(hidden));
+      await waitFor(() => expect(tabAt(hidden).getByTestId('rich-markdown')).toBeTruthy());
+      await waitFor(() => expect(tabAt(hidden).queryByTestId('mock-markdown')).toBeNull());
+      const editor = editorOf(tabAt(hidden));
+      const confirm = answerWith(true);
+      listInCell(editor);
+      view.rerender(both(front));
+      act(() => requestGoto(FILE, { line: 3 }));
+      await tick(0);
+      expect(confirm).not.toHaveBeenCalled();
+      expect([inEdit(hidden), inEdit(front)]).toEqual(['false', 'true']);
+      expect(listOf(editor)).toBe('x');
+    });
+  });
+
+  it('goes with its file when the tab shows another one', async () => {
+    const other = '/home/u/notes/other.md';
+    const { editor, view } = await open(TEXT);
+    listInCell(editor);
+    await tick(300);
+    expect(refusal()).toContain(REFUSED);
+    putOnDisk('other\n', other);
+    view.rerender(tabOf({ path: other }));
+    expect(refusal()).toBe('');
   });
 
   it('is not what Overwrite writes, and Reload drops it though the text on disk is the buffer’s', async () => {
@@ -492,10 +884,12 @@ describe('an edit markdown has no text for', () => {
     fireEvent.click(screen.getByTestId('file-pane-conflict-overwrite'));
     await tick(0);
     expect(puts).toEqual([]);
-    expect(screen.getByTestId('file-pane-conflict').textContent).toContain(REFUSED);
+    expect(screen.getByTestId('file-pane-conflict').textContent).toContain('Changed on disk');
+    expect(refusal()).toContain(REFUSED);
     fireEvent.click(screen.getByTestId('file-pane-conflict-reload'));
     await tick(0);
     expect(screen.queryByTestId('file-pane-conflict')).toBeNull();
+    expect(refusal()).toBe('');
     expect(editor.view.dom.querySelector('td li')).toBeNull();
     expect(saveState()).toContain('saved');
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
@@ -505,8 +899,12 @@ describe('an edit markdown has no text for', () => {
 describe('Read and Edit are one buffer', () => {
   it('shows typed text in Edit with no save, and the dirty mark stays', async () => {
     const { editor, onDirtyChange } = await open('hello\n');
+    const confirm = vi.spyOn(window, 'confirm');
+    onTestFinished(() => confirm.mockRestore());
     type(editor, 'hello', '!');
     chooseView('Edit');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(screen.getByTestId('file-pane-edit').dataset['active']).toBe('true');
     expect(await bufferOf()).toBe('hello!\n');
     expect(puts).toEqual([]);
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
@@ -587,6 +985,17 @@ describe('a file the view cannot keep', () => {
     expect(screen.getByTestId('mock-markdown').textContent).toBe(`${FRONT}\nunsaved\n`);
     expect(screen.getByTestId('mock-markdown').dataset['embedded']).toBe('true');
     expect(await bufferOf()).toBe(`${FRONT}\nunsaved\n`);
+    expect(puts).toEqual([]);
+  });
+
+  it('a key that reads as emphasis is not offered as a heading to edit', async () => {
+    const text = '---\n\nname: &key title\n\n*key : Sample\n---\n\nBody\n';
+    await openRefused(text);
+    expect(screen.getByTestId('file-pane-note').textContent).toBe(NOTE);
+    chooseView('Read');
+    expect(screen.getByTestId('mock-markdown').textContent).toBe(text);
+    expect(await bufferOf()).toBe(text);
+    await tick(5000);
     expect(puts).toEqual([]);
   });
 

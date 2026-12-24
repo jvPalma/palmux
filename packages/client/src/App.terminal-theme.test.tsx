@@ -20,6 +20,7 @@ import {
 } from 'vitest';
 import { App } from './App';
 import { allProfiles, hex, type ColorProfile } from './settings/themes';
+import { resetCreations } from './terminal/creating';
 import { loadImageModule } from './terminal/image-module';
 
 const { sockets } = vi.hoisted(() => ({
@@ -39,7 +40,12 @@ vi.mock('./lib/ws', () => ({
     onBinary() {}
     onOpen() {}
     onClose() {}
+    isOpen() {
+      return true;
+    }
     connect() {}
+    holdInput() {}
+    nameTerminal() {}
     retire() {}
     destroy() {}
     stopReconnect() {}
@@ -128,6 +134,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  resetCreations();
   spy.mockRestore();
   localStorage.clear();
   document.documentElement.removeAttribute('style');

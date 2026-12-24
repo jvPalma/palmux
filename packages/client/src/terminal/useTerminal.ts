@@ -33,8 +33,9 @@ export interface UseTerminalParams {
   onResize?: (cols: number, rows: number) => void;
   /** Called after copy-on-select lands text in the clipboard (e.g. show a toast). */
   onAutoCopy?: () => void;
-  /** Handle an image-only clipboard on Ctrl+Shift+V (upload-and-inject flow). */
-  onPasteImage?: (file: File) => void;
+  /** Called with a clipboard chord. What it returns takes what the clipboard held, its text or else an
+   *  image, once that answers, which can take a while: the browser may ask first. */
+  holdPaste?: () => (pasted: string | File) => void;
   /** Whether this instance is the focused slot. The window-level Ctrl+Shift+C/V
    *  listener is per-instance, so with two split panes it must only act for the
    *  focused one — else a paste would land in both shells. Defaults to focused. */
@@ -52,9 +53,9 @@ export interface UseTerminalParams {
 // Ctrl+Shift+V paste: text when the clipboard has any, otherwise hand an image
 // over to the upload flow. Falls back to plain readText when the clipboard-read
 // permission (or the API itself) is unavailable.
-async function pasteClipboard(term: Terminal, onImage?: (file: File) => void): Promise<void> {
+async function pasteClipboard(deliver: (pasted: string | File) => void): Promise<void> {
   try {
-    if (navigator.clipboard?.read && onImage) {
+    if (navigator.clipboard?.read) {
       const items = await navigator.clipboard.read();
       const hasText = items.some((i) => i.types.includes('text/plain'));
       if (!hasText) {
@@ -62,7 +63,7 @@ async function pasteClipboard(term: Terminal, onImage?: (file: File) => void): P
           const type = item.types.find((t) => t.startsWith('image/'));
           if (type) {
             const blob = await item.getType(type);
-            onImage(new File([blob], `clipboard.${type.split('/')[1] ?? 'png'}`, { type }));
+            deliver(new File([blob], `clipboard.${type.split('/')[1] ?? 'png'}`, { type }));
             return;
           }
         }
@@ -73,7 +74,7 @@ async function pasteClipboard(term: Terminal, onImage?: (file: File) => void): P
   }
   try {
     const text = await navigator.clipboard?.readText();
-    if (text) term.paste(text);
+    if (text) deliver(text);
   } catch {
     /* clipboard unavailable */
   }
@@ -164,14 +165,14 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
   const onReplyRef = useRef(params.onReply);
   const onResizeRef = useRef(params.onResize);
   const onAutoCopyRef = useRef(params.onAutoCopy);
-  const onPasteImageRef = useRef(params.onPasteImage);
+  const paramsRef = useRef(params);
   const getFocusedRef = useRef(params.getFocused);
   useEffect(() => {
     onDataRef.current = params.onData;
     onReplyRef.current = params.onReply;
     onResizeRef.current = params.onResize;
     onAutoCopyRef.current = params.onAutoCopy;
-    onPasteImageRef.current = params.onPasteImage;
+    paramsRef.current = params;
     getFocusedRef.current = params.getFocused;
   });
 
@@ -349,14 +350,31 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
       !e.altKey &&
       !e.metaKey &&
       (e.code === 'KeyC' || e.code === 'KeyV');
+    // Opt-in (default OFF) plain Ctrl+V, so vim/readline users keep the literal
+    // control byte unless they enable it.
+    const isPasteKey = (e: KeyboardEvent): boolean =>
+      settingsRef.current.ctrlVPaste &&
+      e.ctrlKey &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      e.code === 'KeyV';
+    // xterm has no part in what is typed in the phone keyboard's field.
+    const isInPhoneField = (e: KeyboardEvent): boolean =>
+      e.target instanceof Element && e.target.id === 'mobile-kbd';
     // The capture listener runs first and performs the action exactly once;
     // xterm's handler only opts out so the combo never reaches the shell.
+    const pasteChord = () => {
+      const deliver = paramsRef.current.holdPaste?.();
+      if (deliver) void pasteClipboard(deliver);
+    };
     const winCombo = (e: KeyboardEvent) => {
-      if (!isClipboardCombo(e)) return;
+      if (!isClipboardCombo(e) && !(isPasteKey(e) && isInPhoneField(e))) return;
       // With two split panes each installs this listener; only the focused one
       // acts (else a paste lands in both shells). Default (no getFocused) = act.
       if (getFocusedRef.current && !getFocusedRef.current()) return;
       e.preventDefault();
+      e.stopPropagation(); // the phone keyboard's field would encode it for the shell
       if (e.code === 'KeyC') {
         const sel = instance.getSelection();
         if (sel) void navigator.clipboard?.writeText(stripTrailingSpaces(sel)).catch(() => {});
@@ -365,7 +383,7 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
         // clipboard (fresh screenshot) routes to the upload-and-inject flow —
         // preventDefault above suppressed the native paste event, so the
         // document-level image-paste listener can never see this combo.
-        void pasteClipboard(instance, onPasteImageRef.current);
+        pasteChord();
       }
     };
     window.addEventListener('keydown', winCombo, { capture: true });
@@ -374,16 +392,15 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
       if (isClipboardCombo(e)) return false; // handled by the window listener above
       const s = settingsRef.current;
       const plainCtrl = e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey;
-      // Opt-in interception (default OFF) of plain Ctrl+V / Ctrl+F so vim/readline
-      // users keep the literal control bytes unless they enable these.
-      if (plainCtrl && s.ctrlVPaste && e.code === 'KeyV') {
+      if (isPasteKey(e)) {
         // preventDefault stops the browser's own paste event from ALSO firing
         // (which would double-paste); stopPropagation keeps it off other handlers.
         e.preventDefault();
         e.stopPropagation();
-        void pasteClipboard(instance, onPasteImageRef.current);
+        pasteChord();
         return false;
       }
+      // Opt-in (default OFF) like the paste above.
       if (plainCtrl && s.ctrlFSearch && e.code === 'KeyF') {
         // preventDefault stops the browser's Ctrl+F find-in-page from opening too.
         e.preventDefault();

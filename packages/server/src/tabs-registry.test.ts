@@ -1441,16 +1441,72 @@ describe('tab registry — spawn over a PTY host', () => {
     expect(host.requests[1]).toMatchObject({ id: '0', gen: GEN_A, restoreCommand: 'htop' });
   });
 
-  it('forgets the snapshot for an explicit command only once the shell runs', async () => {
+  it('keeps the command a terminal was made with until a shell of it runs', async () => {
+    fakeClock();
+    const restore = memoryRestoreStore();
+    const host = fakeHost();
+    const registry = over(host.client, { restore });
+    const { key: old } = await openStarted(registry, host, '0');
+    registry.kill('0');
+    const opening = registry.open('0', { command: 'tmux attach' });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await opening).toEqual({ error: 'the previous shell is still closing' });
+    host.exit(old);
+    await settle();
+    void registry.open('0');
+    const key = genOf(host, 1);
+    expect(host.requests[1]?.restoreCommand).toBe('tmux attach');
+    // The connection is lost before the answer, and the next host never heard of it.
+    registry.suspend();
+    const next = fakeHost();
+    registry.adopt(next.client);
+    void registry.open('0');
+    expect([genOf(next), next.requests[0]?.restoreCommand]).toEqual([key, 'tmux attach']);
+    // This time the shell had started.
+    registry.suspend();
+    registry.adopt(fakeHost([key]).client);
+    restore.save('0', snap('htop', key.gen));
+    registry.suspend();
+    const last = fakeHost();
+    registry.adopt(last.client);
+    void registry.open('0');
+    expect([genOf(last), last.requests[0]?.restoreCommand]).toEqual([key, 'htop']);
+  });
+
+  it('keeps that command for the next server as well, until a shell has run', async () => {
+    const dir = scratch();
+    /** A server of its own in `dir`, asked for the shell of terminal 0. */
+    const serverIn = (command?: string) => {
+      const stores = filesIn(dir);
+      const host = fakeHost();
+      const registry = over(host.client, stores);
+      const opening = registry.open('0', command ? { command } : undefined);
+      return { stores, host, registry, opening, typed: host.requests[0]!.restoreCommand };
+    };
+    const first = serverIn('tmux attach');
+    const key = genOf(first.host);
+    first.host.failed(key, 'no such shell');
+    await first.opening;
+    first.registry.updateTab('0', { name: 'work' });
+    first.stores.tabs.flush();
+
+    const second = serverIn();
+    expect([genOf(second.host), second.typed]).toEqual([key, 'tmux attach']);
+    second.host.started(key);
+    await second.opening;
+    second.stores.tabs.flush();
+    expect(tabsIn(dir)).toEqual([terminal('0', key.gen, { name: 'work' })]);
+
+    const third = serverIn();
+    expect([genOf(third.host), third.typed]).toEqual([key, undefined]);
+  });
+
+  it('types what the last shell of a terminal ran, where the tab was not saved since', () => {
+    const tabs = memoryTabsStore([terminal('0', GEN_A, { command: 'tmux attach' })]);
     const restore = memoryRestoreStore({ '0': snap('htop', GEN_A) });
     const host = fakeHost();
-    const registry = over(host.client, { restore, tabs: memoryTabsStore([terminal('0', GEN_A)]) });
-    const opening = registry.open('0', { command: 'tmux attach' });
-    expect(host.requests[0]).toMatchObject({ restoreCommand: 'tmux attach' });
-    expect(restore.ids()).toEqual(['0']);
-    host.started(genOf(host));
-    await opening;
-    expect(restore.ids()).toEqual([]);
+    void over(host.client, { tabs, restore }).open('0');
+    expect(host.requests[0]?.restoreCommand).toBe('htop');
   });
 
   it('keeps the snapshot of a shell that started less than 5 s ago, then replaces it', async () => {
@@ -1792,21 +1848,6 @@ describe('tab registry — a snapshot that cannot be read', () => {
     mend();
     expect(await registry.open('0')).toHaveProperty('pty');
     expect(restore.load('0')).toMatchObject({ command: 'htop' });
-  });
-
-  it('an explicit command starts the shell and takes its place', async () => {
-    const { restore, store } = brokenStore({ '0': snap('htop', GEN_A) });
-    const host = fakeHost();
-    const tabs = memoryTabsStore([terminal('0', GEN_A)]);
-    const registry = over(host.client, { restore: store, tabs });
-    const first = registry.open('0', { command: 'tmux attach' });
-    host.failed(genOf(host), 'no such shell');
-    await first;
-    expect(restore.ids()).toEqual(['0']);
-    const second = registry.open('0', { command: 'tmux attach' });
-    host.started(genOf(host, 1));
-    await second;
-    expect(restore.ids()).toEqual([]);
   });
 
   it('is not replaced by a capture of the shell that has run since before it broke', () => {
@@ -2847,10 +2888,15 @@ describe('sockets over a PTY host', () => {
   const dial = async (port: number, query: string) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?${query}`);
     const heard: string[] = [];
+    const names: string[] = [];
     ws.on('message', (data, isBinary) => {
-      heard.push(
-        isBinary ? `data ${String(data)}` : (JSON.parse(String(data)) as ServerMessage).type,
-      );
+      if (isBinary) {
+        heard.push(`data ${String(data)}`);
+        return;
+      }
+      const message = JSON.parse(String(data)) as ServerMessage;
+      heard.push(message.type);
+      if (message.type === 'opened') names.push(message.nonce);
     });
     ws.on('close', (code) => heard.push(`closed ${code}`));
     await new Promise((done) => ws.once('open', done));
@@ -2861,7 +2907,19 @@ describe('sockets over a PTY host', () => {
       send({ type: 'ping' });
       await until(() => heard.filter((line) => line === 'pong').length > pongs);
     };
-    return { ws, heard, send, settled, has: (line: string) => until(() => heard.includes(line)) };
+    /** The same for the server alone, by WebSocket's own ping: palmux answers a waiting pane's later. */
+    const read = async () => {
+      const answered = new Promise((done) => ws.once('pong', done));
+      ws.ping();
+      await answered;
+    };
+    const has = (line: string) => until(() => heard.includes(line));
+    /** The terminal the server said it is on. */
+    const named = async () => {
+      await has('opened');
+      return names[0]!;
+    };
+    return { ws, heard, send, settled, read, has, named };
   };
 
   it('a control socket hears nothing before the reconcile, and then its handshake first', async () => {
@@ -2899,7 +2957,7 @@ describe('sockets over a PTY host', () => {
   it('opens nothing for a browser that left while its attach waited', async () => {
     const registry = over(null, { tabs: saved() });
     const pane = await dial(await serve(registry), 'session=5&nonce=&tmux=build');
-    await pane.settled();
+    await pane.read();
     pane.ws.close();
     await pane.has('closed 1005');
     await settle();
@@ -2949,6 +3007,132 @@ describe('sockets over a PTY host', () => {
     await control.settled();
     expect(control.heard.slice(heard + 1)).toEqual(['sessions', 'sessions', 'pong']);
     expect(registry.windowOf('0')).toBeUndefined();
+  });
+
+  describe('tells a pane which terminal it is on', () => {
+    it('before it answers a ping that came while the attach waited', async () => {
+      const tabs = memoryTabsStore([
+        terminal('0', GEN_A, { name: 'x' }),
+        { id: '1', kind: 'editor' },
+      ]);
+      const registry = over(null, { tabs });
+      const port = await serve(registry);
+      const own = await dial(port, OWN);
+      const refused = await dial(port, 'session=0&nonce=');
+      const editor = await dial(port, 'session=1');
+      const panes = [own, refused, editor];
+      for (const pane of panes) pane.send({ type: 'ping' });
+      await Promise.all(panes.map((pane) => pane.read()));
+      expect(panes.flatMap(({ heard }) => heard)).toEqual([]);
+      registry.adopt(fakeHost([KEY]).client);
+      await Promise.all([own.has('snapshot'), refused.has('closed 1005'), editor.has('sessions')]);
+      expect(own.heard.slice(0, 3)).toEqual(['opened', 'pong', 'ready']);
+      expect(refused.heard).toEqual(['idTaken', 'closed 1005']);
+      expect(editor.heard.slice(0, 2)).toEqual(['pong', 'ready']);
+    });
+
+    it('before anything else and before the shell runs, each time it attaches', async () => {
+      const host = fakeHost();
+      const registry = over(host.client);
+      const port = await serve(registry);
+      const pane = await dial(port, 'session=0&nonce=');
+      const gen = await pane.named();
+      expect([pane.heard, genOf(host)]).toEqual([['opened'], { id: '0', gen }]);
+      const again = await dial(port, `session=0&nonce=${gen}`);
+      expect(await again.named()).toBe(gen);
+      host.started({ id: '0', gen });
+      await again.has('snapshot');
+      expect(again.heard.slice(0, 2)).toEqual(['opened', 'ready']);
+      again.ws.close();
+      await until(() => registry.running('0')?.emptySince() !== null);
+      // A window from before 2.0 gets it as well, and drops it.
+      const old = await dial(port, 'session=0');
+      await old.has('snapshot');
+      expect([old.heard[0], await old.named()]).toEqual(['opened', gen]);
+    });
+
+    it('and says it to no socket that is on none', async () => {
+      const registry = over(fakeHost().client, {
+        tabs: memoryTabsStore([{ id: '0', kind: 'editor' }]),
+      });
+      const port = await serve(registry);
+      for (const query of ['control=1', 'session=0', 'session=5&kind=web']) {
+        const socket = await dial(port, query);
+        await socket.has('sessions');
+        expect(socket.heard).not.toContain('opened');
+      }
+    });
+
+    it.each(['starts', 'fails to start', 'is still waited for'])(
+      'and only that it is gone where another has its id by the time its shell %s',
+      async (how) => {
+        const waits = how === 'is still waited for';
+        const host = fakeHost(waits ? [KEY] : []);
+        const registry = over(host.client, waits ? { tabs: saved() } : {});
+        const port = await serve(registry);
+        if (waits) registry.kill('0');
+        const pane = await dial(port, 'session=0&nonce=');
+        const gone = { id: '0', gen: await pane.named() };
+        registry.kill('0');
+        const other = await dial(port, 'session=0&nonce=');
+        const next = await other.named();
+        expect(next).not.toBe(gone.gen);
+        if (how === 'starts') host.started(gone);
+        else if (how === 'fails to start') host.failed(gone, 'no such shell');
+        else host.exit(KEY);
+        await pane.has('closed 1005');
+        expect(pane.heard).toEqual(['opened', 'exit', 'closed 1005']);
+        expect(other.heard).toEqual(['opened']);
+        expect(registry.tabs()).toMatchObject([{ id: '0', nonce: next }]);
+      },
+    );
+  });
+
+  describe('the tmux session a terminal is made in', () => {
+    /** The terminal of each shell that was asked for, and what is typed into it as it starts. */
+    const typedInto = (host: ReturnType<typeof fakeHost>) =>
+      host.requests.map(({ gen, restoreCommand }) => `${gen} ${restoreCommand}`);
+
+    it('is entered by the first shell that starts, though only the first attach names it', async () => {
+      const host = fakeHost();
+      const port = await serve(over(host.client));
+      const pane = await dial(port, 'session=0&nonce=&tmux=build');
+      const key = { id: '0', gen: await pane.named() };
+      host.failed(key, 'no such shell');
+      await pane.has('spawnFailed');
+      const again = await dial(port, `session=0&nonce=${key.gen}`);
+      await until(() => host.requests.length === 2);
+      host.started(key);
+      await again.has('snapshot');
+      const tmux = 'tmux new-session -A -D -s build';
+      expect(typedInto(host)).toEqual([`${key.gen} ${tmux}`, `${key.gen} ${tmux}`]);
+    });
+
+    it('is not entered by a terminal that is there already, whatever the attach names', async () => {
+      const restore = memoryRestoreStore({ '0': snap('htop', GEN_A) });
+      const host = fakeHost();
+      const port = await serve(over(host.client, { restore, tabs: saved() }));
+      await (await dial(port, `${OWN}&tmux=build`)).named();
+      expect(typedInto(host)).toEqual([`${GEN_A} htop`]);
+    });
+
+    it('is not entered again once a shell has run, though no pane was there to see it', async () => {
+      const restore = memoryRestoreStore();
+      const host = fakeHost();
+      const registry = over(host.client, { restore });
+      const port = await serve(registry);
+      const pane = await dial(port, 'session=0&nonce=&tmux=build');
+      const gen = await pane.named();
+      pane.ws.close();
+      await pane.has('closed 1005');
+      host.started({ id: '0', gen });
+      restore.save('0', snap('htop', gen));
+      registry.suspend();
+      const next = fakeHost();
+      registry.adopt(next.client);
+      await (await dial(port, `session=0&nonce=${gen}&tmux=build`)).named();
+      expect(typedInto(next)).toEqual([`${gen} htop`]);
+    });
   });
 
   it('starts no shell for a pane that creates a terminal under the id of a dormant one', async () => {
@@ -3027,7 +3211,7 @@ describe('sockets over a PTY host', () => {
       await until(() => host.requests.length === 1);
       pane.send({ type: 'kill', id: '0', nonce: GEN_B });
       await pane.settled();
-      expect(pane.heard).toEqual(['pong']);
+      expect(pane.heard).toEqual(['opened', 'pong']);
     });
 
     it('leaves a tab of another kind that got its id', async () => {
@@ -3043,13 +3227,35 @@ describe('sockets over a PTY host', () => {
       expect(registry.ids()).toEqual([]);
     });
 
-    it('is not needed from a window that knows none', async () => {
+    it('closes no terminal for a window that names none, which gets the list', async () => {
       const host = fakeHost([KEY]);
       const registry = over(host.client, { tabs: saved() });
       const control = await dial(await serve(registry), 'control=1');
+      await control.has('sessions');
+      const heard = control.heard.length;
       control.send({ type: 'kill', id: '0' });
       await control.settled();
-      expect([registry.ids(), host.sent]).toEqual([[], [`close 0/${GEN_A}`]]);
+      expect(control.heard.slice(heard)).toEqual(['sessions', 'pong']);
+      expect([registry.ids(), host.sent]).toEqual([['0'], []]);
+    });
+
+    it('leaves the terminal that got the id of an editor while its window asked', async () => {
+      const host = fakeHost();
+      const registry = over(host.client, { tabs: memoryTabsStore([{ id: '0', kind: 'editor' }]) });
+      const port = await serve(registry);
+      const [asking, other] = [await dial(port, 'control=1'), await dial(port, 'control=1')];
+      await Promise.all([asking.has('sessions'), other.has('sessions')]);
+      other.send({ type: 'kill', id: '0' });
+      await other.settled();
+      const pane = await dial(port, 'session=0&nonce=');
+      await until(() => host.requests.length === 1);
+      host.started(genOf(host));
+      await pane.has('snapshot');
+      const started = [...host.sent];
+      asking.send({ type: 'kill', id: '0' });
+      await asking.settled();
+      expect(registry.kindOf('0')).toBe('terminal');
+      expect(host.sent).toEqual(started);
     });
   });
 
@@ -3066,7 +3272,7 @@ describe('sockets over a PTY host', () => {
       return { host, registry, port, pane, type, written };
     };
 
-    it('reaches the shell once, in order, after the grid and before what comes later', async () => {
+    it('reaches the shell once, in order and before what comes later', async () => {
       const { host, pane, type } = await starting();
       type('ls');
       pane.send({ type: 'resize', cols: 100, rows: 30 });
@@ -3079,8 +3285,8 @@ describe('sockets over a PTY host', () => {
       type('x');
       await pane.settled();
       expect(host.sent.slice(1)).toEqual([
-        `resize 0/${GEN_A} 100x30`,
         `write 0/${GEN_A} ls -l\r`,
+        `resize 0/${GEN_A} 100x30`,
         `write 0/${GEN_A} x`,
       ]);
     });
@@ -3117,27 +3323,137 @@ describe('sockets over a PTY host', () => {
       expect(written()).toEqual([]);
     });
 
-    it('is dropped with a pane that left', async () => {
-      const { host, port, pane, type, written } = await starting();
-      type('rm -r build\r');
+    /** Has the pane show another tab, which ends its socket. */
+    const leave = async (pane: Awaited<ReturnType<typeof dial>>) => {
       await pane.settled();
       pane.ws.close();
       await pane.has('closed 1005');
-      host.started(KEY);
-      const again = await dial(port, OWN);
-      await again.has('snapshot');
-      expect(written()).toEqual([]);
-    });
+    };
 
-    it('is dropped when the terminal was closed meanwhile', async () => {
-      const { host, registry, pane, type, written } = await starting();
-      type('rm -r build\r');
-      await pane.settled();
-      registry.kill('0');
+    it('is the terminal’s: the shell gets it from a pane that left, and only once', async () => {
+      const { host, port, pane, type, written } = await starting();
+      type('make\r');
+      await leave(pane);
       host.started(KEY);
       await settle();
-      await pane.settled();
-      expect(written()).toEqual([]);
+      expect(written()).toEqual([`write 0/${GEN_A} make\r`]);
+      const again = await dial(port, OWN);
+      await again.has('snapshot');
+      expect(written()).toHaveLength(1);
+    });
+
+    it('waits for the closed shell that still has the id after its pane left, too', async () => {
+      const host = fakeHost([KEY]);
+      const registry = over(host.client, { tabs: saved() });
+      const port = await serve(registry);
+      registry.kill('0');
+      const pane = await dial(port, 'session=0&nonce=');
+      pane.ws.send(Buffer.from('make\r'));
+      await leave(pane);
+      host.exit(KEY);
+      await until(() => host.requests.length === 1);
+      const next = genOf(host);
+      host.started(next);
+      await settle();
+      expect(host.sent.filter((line) => line.startsWith('write'))).toEqual([
+        `write 0/${next.gen} make\r`,
+      ]);
+    });
+
+    it('keeps its order over the panes that sent it', async () => {
+      const { host, port, pane, type, written } = await starting();
+      type('ma');
+      await leave(pane);
+      const [second, third] = [await dial(port, OWN), await dial(port, OWN)];
+      for (const [from, input] of [
+        [third, 'k'],
+        [second, 'e'],
+        [third, '\r'],
+      ] as const) {
+        from.ws.send(Buffer.from(input));
+        await from.settled();
+      }
+      host.started(KEY);
+      await third.has('snapshot');
+      third.ws.send(Buffer.from('x'));
+      await third.settled();
+      expect(written()).toEqual([`write 0/${GEN_A} make\r`, `write 0/${GEN_A} x`]);
+    });
+
+    it('is joined by what the pane types that comes back while the new terminal is made', async () => {
+      const host = fakeHost([KEY]);
+      const registry = over(host.client, { tabs: saved() });
+      const port = await serve(registry);
+      registry.kill('0');
+      const pane = await dial(port, 'session=0&nonce=');
+      const key = { id: '0', gen: await pane.named() };
+      pane.ws.send(Buffer.from('ma'));
+      await leave(pane);
+      const again = await dial(port, `session=0&nonce=${key.gen}`);
+      again.ws.send(Buffer.from('ke'));
+      await again.settled();
+      host.exit(KEY);
+      await until(() => host.requests.length === 1);
+      again.ws.send(Buffer.from('\r'));
+      await again.settled();
+      host.started(key);
+      await again.has('snapshot');
+      expect(host.sent.filter((line) => line.startsWith('write'))).toEqual([
+        `write 0/${key.gen} make\r`,
+      ]);
+    });
+
+    it.each(['shows it', 'left'])(
+      'is dropped when the terminal was closed meanwhile, where its pane %s',
+      async (where) => {
+        const { host, registry, port, pane, type, written } = await starting();
+        type('rm -r build\r');
+        if (where === 'left') await leave(pane);
+        else await pane.settled();
+        registry.kill('0');
+        const other = await dial(port, 'session=0&nonce=');
+        other.ws.send(Buffer.from('ls\r'));
+        await other.settled();
+        host.started(KEY);
+        host.exit(KEY);
+        await until(() => host.requests.length === 2);
+        const next = genOf(host, 1);
+        host.started(next);
+        await other.has('snapshot');
+        expect(written()).toEqual([`write 0/${next.gen} ls\r`]);
+      },
+    );
+
+    describe('when the connection to the host is lost as it starts', () => {
+      it('reaches the shell the host has started, once', async () => {
+        const { host, registry, port, pane, type } = await starting();
+        type('make\r');
+        await pane.settled();
+        registry.suspend();
+        const next = fakeHost([KEY]);
+        registry.adopt(next.client);
+        const again = await dial(port, OWN);
+        await again.has('snapshot');
+        host.started(KEY);
+        await settle();
+        expect([...host.sent, ...next.sent].filter((line) => line.startsWith('write'))).toEqual([
+          `write 0/${GEN_A} make\r`,
+        ]);
+      });
+
+      it('is dropped where the host has none, and the shell of a later attach gets nothing of it', async () => {
+        const { registry, port, pane, type } = await starting();
+        type('rm -r build\r');
+        await pane.settled();
+        registry.suspend();
+        const next = fakeHost();
+        registry.adopt(next.client);
+        const again = await dial(port, OWN);
+        await until(() => next.requests.length === 1);
+        next.started(KEY);
+        await again.has('snapshot');
+        expect(next.sent).toEqual([`spawn 0/${GEN_A}`]);
+      });
     });
 
     it('ends before the frame that brings it over 64 KB, which nothing follows', async () => {
@@ -3153,6 +3469,21 @@ describe('sockets over a PTY host', () => {
       expect(written()).toEqual([`write 0/${GEN_A} ${fits}`, `write 0/${GEN_A} d`]);
       expect(warn).toHaveBeenCalledTimes(1);
     });
+
+    it('has those 64 KB once, however many panes send it', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { host, port, pane, type, written } = await starting();
+      const fits = 'a'.repeat(64 * 1024);
+      type(fits);
+      await leave(pane);
+      const again = await dial(port, OWN);
+      again.ws.send(Buffer.from('b'));
+      await again.settled();
+      host.started(KEY);
+      await again.has('snapshot');
+      expect(written()).toEqual([`write 0/${GEN_A} ${fits}`]);
+      expect(warn).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('gives the shell the last grid sent while its attach waited', async () => {
@@ -3160,7 +3491,7 @@ describe('sockets over a PTY host', () => {
     const pane = await dial(await serve(registry), OWN);
     pane.send({ type: 'resize', cols: 100, rows: 30 });
     pane.send({ type: 'resize', cols: 120, rows: 40 });
-    await pane.settled();
+    await pane.read();
     const host = fakeHost();
     registry.adopt(host.client);
     await until(() => host.requests.length === 1);
@@ -3234,7 +3565,7 @@ describe('sockets over a PTY host', () => {
     );
   });
 
-  it('tells a pane that its shell ended before the pane was attached', async () => {
+  it('tells a pane only that its terminal is gone when the shell ended before it was attached', async () => {
     const host = fakeHost();
     const pane = await dial(await serve(over(host.client, { tabs: saved() })), OWN);
     await until(() => host.requests.length === 1);
@@ -3242,7 +3573,7 @@ describe('sockets over a PTY host', () => {
     host.output(KEY, 'bye');
     host.exit(KEY);
     await until(() => pane.heard.some((line) => line.startsWith('closed')));
-    expect(pane.heard.slice(-4, -1)).toEqual(['snapshot', 'data bye', 'exit']);
+    expect(pane.heard).toEqual(['opened', 'exit', 'closed 1005']);
   });
 
   it('shows a pane nothing of a shell whose connection was lost as it started', async () => {
@@ -3255,10 +3586,10 @@ describe('sockets over a PTY host', () => {
     host.output(KEY, 'stale');
     registry.suspend();
     await pane.settled();
-    expect(pane.heard).toEqual(['pong']);
+    expect(pane.heard).toEqual(['opened', 'pong']);
     registry.adopt(fakeHost([KEY]).client);
     await pane.has('closed 1012');
-    expect(pane.heard).toEqual(['pong', 'closed 1012']);
+    expect(pane.heard).toEqual(['opened', 'pong', 'closed 1012']);
   });
 
   it('makes panes attach again after a lost connection, and drops what was typed meanwhile', async () => {
@@ -3271,8 +3602,8 @@ describe('sockets over a PTY host', () => {
     pane.ws.send(Buffer.from('x'));
     await pane.settled();
     const late = await dial(port, 'session=0');
-    await late.settled();
-    expect(late.heard).toEqual(['pong']);
+    await late.read();
+    expect(late.heard).toEqual([]);
     const again = fakeHost([{ ...KEY, ring: Buffer.from('one two') }]);
     registry.adopt(again.client);
     await Promise.all([pane.has('closed 1012'), late.has('data one two')]);

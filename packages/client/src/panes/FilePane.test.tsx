@@ -42,7 +42,7 @@ vi.mock('./PdfView', () => ({
 // What the editor would hand the header when the file changed under an edit.
 const conflict = vi.hoisted(() => ({ reload: vi.fn(), overwrite: vi.fn(), pending: false }));
 // The buffer it hands over once it holds the text, and the formatted view that takes it.
-const buffer = vi.hoisted(() => ({ model: () => null }));
+const buffer = vi.hoisted(() => ({ model: () => null, land: () => true }));
 const formatted = vi.hoisted(() => ({ loads: 0, fails: false }));
 vi.mock('./RichMarkdownEditor', () => {
   formatted.loads += 1;
@@ -85,6 +85,7 @@ vi.mock('./EditorPane', () => ({
     onApi,
     watching,
     fileEtags,
+    goTo,
   }: {
     active: boolean;
     onUnreadable?: (reason: string) => void;
@@ -95,9 +96,11 @@ vi.mock('./EditorPane', () => ({
     onApi?: (api: unknown) => void;
     watching?: boolean;
     fileEtags?: boolean;
+    goTo?: { line: number } | null;
   }) => (
     <div
       data-testid={active ? 'mock-editor' : 'mock-editor-hidden'}
+      data-line={goTo?.line ?? ''}
       data-watching={String(watching)}
       data-etags={String(fileEtags)}
     >
@@ -346,18 +349,62 @@ describe('palmux open file:line', () => {
   it('drops a position for a file that turned out to be unreadable, and for an image', () => {
     requestGoto('/work/a.bin', { line: 3 });
     renderPane('/work/a.bin', { fileViewers: true });
-    expect(hasGoto('/work/a.bin')).toBe(true); // the editor may still take it
     fireEvent.click(screen.getByTestId('mock-unreadable'));
+    act(() => requestGoto('/work/a.bin', { line: 4 }));
     expect(hasGoto('/work/a.bin')).toBe(false);
     requestGoto('/pics/a.png', { line: 3 });
     renderPane('/pics/a.png');
     expect(hasGoto('/pics/a.png')).toBe(false);
   });
 
-  it('leaves a position for an editor file alone', () => {
+  const lineOf = (view: ReturnType<typeof renderPane>) =>
+    view.container.querySelector<HTMLElement>('[data-line]')?.dataset['line'];
+
+  it('hands the position of an editor file to its editor, on screen or not', () => {
     requestGoto('/work/app.ts', { line: 3 });
-    renderPane('/work/app.ts');
-    expect(hasGoto('/work/app.ts')).toBe(true);
+    const view = renderPane('/work/app.ts', { shown: false, focused: false });
+    expect(lineOf(view)).toBe('3');
+    act(() => requestGoto('/work/app.ts', { line: 9 }));
+    expect(lineOf(view)).toBe('9');
+    expect(hasGoto('/work/app.ts')).toBe(false);
+    // The position is for this file, not for the next one this tab shows.
+    view.rerender(<FilePane path="/work/b.ts" mode="read" onMode={() => {}} />);
+    expect(lineOf(view)).toBe('');
+    view.rerender(<FilePane path="/work/app.ts" mode="read" onMode={() => {}} />);
+    expect(lineOf(view)).toBe('');
+  });
+
+  it('hands it to one of several tabs of the file: the first on screen, else the first', () => {
+    const tab = (id: string, shown: boolean, onMode: (mode: 'read' | 'edit') => void) => (
+      <FilePane key={id} path="/docs/a.md" mode="read" onMode={onMode} tabId={id} shown={shown} />
+    );
+    const modes = { 1: vi.fn(), 2: vi.fn() };
+    const both = (...shown: number[]) => (
+      <>
+        {tab('1', shown.includes(1), modes[1])}
+        {tab('2', shown.includes(2), modes[2])}
+      </>
+    );
+    const view = render(both());
+    const lines = () =>
+      [...view.container.querySelectorAll<HTMLElement>('[data-line]')].map(
+        (editor) => editor.dataset['line'],
+      );
+    act(() => requestGoto('/docs/a.md', { line: 3 }));
+    expect(lines()).toEqual(['3', '']);
+    expect(modes[1]).toHaveBeenCalledWith('edit');
+    // The command shows the second tab as it asks.
+    act(() => {
+      requestGoto('/docs/a.md', { line: 5 });
+      view.rerender(both(2));
+    });
+    expect(lines()).toEqual(['3', '5']);
+    expect(modes[1]).toHaveBeenCalledTimes(1);
+    expect(modes[2].mock.calls).toEqual([['edit']]);
+    // Each in a pane of its own: the one the command selects, the first in the strip.
+    view.rerender(both(1, 2));
+    act(() => requestGoto('/docs/a.md', { line: 7 }));
+    expect(lines()).toEqual(['7', '5']);
   });
 });
 
@@ -905,25 +952,51 @@ describe('html files', () => {
   });
 
   // A save made in Edit is what the next Read must show, with no ETag to ask about it.
-  it('reads again each time Read comes back without ETags, with a new frame for new text only', async () => {
+  it('reads again each time Read comes back without ETags', async () => {
     let text = '<p>one</p>';
     const fetchMock = serve(() => new Response(JSON.stringify({ text })));
     const { rerender } = render(pane());
     await drawn(text);
-    const first = frame();
-
-    rerender(pane({ mode: 'edit' }));
-    rerender(pane());
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-    await act(async () => {});
-    expect(frame()).toBe(first);
 
     text = '<p>two</p>';
     rerender(pane({ mode: 'edit' }));
     rerender(pane());
     await drawn(text);
-    // Another element: a new srcdoc on a loaded frame can add a history entry.
-    expect(frame()).not.toBe(first);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // A page that navigated away left the browser's own page in its frame, and this is the way back.
+  it.each([true, false])(
+    'draws the file in a new frame as Edit is left, whatever the text (ETags: %s)',
+    async (fileEtags) => {
+      const fetchMock = serve(() => answer('<p>one</p>', '"a"'));
+      const { rerender } = render(pane({ fileEtags }));
+      await drawn('<p>one</p>');
+      const first = frame();
+
+      rerender(pane({ fileEtags, mode: 'edit' }));
+      expect(screen.queryByTestId('html-preview')).toBeNull();
+      rerender(pane({ fileEtags }));
+      const second = frame();
+      expect(second).not.toBe(first);
+      expect(second.getAttribute('srcdoc')).toBe(htmlWrapper('<p>one</p>'));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      await act(async () => {});
+      expect(frame()).toBe(second);
+    },
+  );
+
+  it('keeps the frame of a tab that is hidden and shown again', async () => {
+    const fetchMock = serve(() => answer('<p>one</p>', '"a"'));
+    const { rerender } = render(pane());
+    await drawn('<p>one</p>');
+    const first = frame();
+    rerender(pane({ shown: false }));
+    expect(frame()).toBe(first);
+    rerender(pane());
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(frame()).toBe(first);
   });
 
   it('follows the file with ETags while Read is shown', async () => {
@@ -942,6 +1015,8 @@ describe('html files', () => {
     next = () => answer('<p>two</p>', '"b"');
     await act(() => vi.advanceTimersByTimeAsync(2000));
     expect(frame().getAttribute('srcdoc')).toBe(htmlWrapper('<p>two</p>'));
+    // Another element: a new srcdoc on a loaded frame can add a history entry.
+    expect(frame()).not.toBe(first);
 
     const asked = fetchMock.mock.calls.length;
     rerender(pane({ fileEtags: true, shown: false }));

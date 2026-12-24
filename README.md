@@ -560,6 +560,10 @@ turns on the on-screen affordances:
 - **Pinch-zoom** — pinch to change font size live.
 - **Tap to focus a pane** — a tap is translated into a mouse click, so tapping inside a
   `tmux` split focuses that pane.
+- **Hardware keyboard** — `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste, `Ctrl+V` pastes when
+  **Ctrl+V pastes** is on in Settings, and `Ctrl+W` reaches the shell.
+- **Dictation** — a recording started in the Dictation view goes on when you leave the view; its message
+  over the terminal has Stop.
 - **Swipe-scroll** — drag to scroll the viewport; when an app has mouse tracking on, swipes
   become wheel events.
 - **Long-press to select + Copy** — long-press starts a selection; a **Copy** action writes
@@ -568,7 +572,9 @@ turns on the on-screen affordances:
   the ⬆ button (side rail on desktop, drawer footer on mobile). The file is saved to a temp path
   on the server and that absolute path is typed into the shell — hand it straight to a CLI (e.g.
   Claude Code) or press Enter. If another terminal is there when the upload ends, a message shows the
-  path and nothing is typed. Capped by `maxUploadBytes` (50 MB default).
+  path and nothing is typed. The same message comes when the connection is down. A clipboard paste, dictated words and a
+  key held on the extra-keys bar too go only to the terminal you started them in.
+  Capped by `maxUploadBytes` (50 MB default).
 - **File download** — the ⬇ button (side rail on desktop, drawer footer on mobile) pulls files
   OFF the server: give it an absolute path for a single file, a glob (`/home/user/notes/*.md`),
   or a directory (a leading `~/` is the server's `$HOME`) — globs and directories arrive as one `.zip` (built in-process, no extra
@@ -622,7 +628,8 @@ start faster; after a source change it falls back to the sources until you build
   terminal is attached to.
 - **`file:line` is the form compilers, linters and agents print**, so you can paste it. The suffix is
   read as a position only when the name as typed is not a file: a file really named `notes:12`
-  opens as itself. A markdown file opened at a line opens in Edit, not Read.
+  opens as itself. A markdown file opened at a line opens in Edit, not Read, unless its tab is hidden and
+  holds an edit markdown cannot hold.
 - **`palmux open --wait` makes palmux your git editor**: `git config --global core.editor
   'palmux open --wait'` (or `GIT_EDITOR` / `EDITOR`). Save with Ctrl+S, then close the tab. Closing
   a tab with unsaved text still asks first, and an empty or discarded commit message aborts the
@@ -746,6 +753,9 @@ Known limits:
   `OSC 1337;File=` header; timg omits it. `imgcat` sends it and works. Use `-ps` with timg.
 - **A Kitty image must be sent, not named.** A program that asks palmux to read a file on the host
   (`t=f`) is refused.
+- **Kitty image numbers** (the `I` key) are not supported. Programs that use image ids work.
+- **An image shown in several places inside tmux** can show the first place's size in all of them. A placeholder cell
+  names its placement only when it is also underlined.
 - **Animation and video are a bad idea.** Every frame crosses the WebSocket as raw pixel data.
 - Memory is capped per pane — on mobile at 2.4 megapixels per image and at most 30 MB in all, on
   desktop at 4096×4096 and 128 MB per store. Images beyond the cap are dropped; evicted ones leave a placeholder.
@@ -853,7 +863,8 @@ in, and counts the terminals that wait or have finished. `Ctrl+Alt+B` shows and 
 
 - **A `.md` file's Read view is an editor.** Type into the formatted text; the parts you do not touch
   keep their exact source, and Edit shows the same buffer as source. A file that formatted editing would
-  change opens as source and says so. `mermaid` blocks are drawn as diagrams.
+  change opens as source and says so. If markdown cannot hold an edit you made, a line under the header says so, and
+  going to Edit asks before it drops that edit. `mermaid` blocks are drawn as diagrams.
 - **A `.html` file has a Read view** that runs its own scripts and styles and loads nothing from the
   network.
 - **`Ctrl+Alt+P`** goes to a file of the active Source Control project by name.

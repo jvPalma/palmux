@@ -7,15 +7,18 @@ import { fireEvent, render } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { useSoftKeyboard } from './useSoftKeyboard';
 import { NO_MODS, type KeyMods } from './key-encoder';
+import type { TerminalRef } from '../session/destination';
 
 const Host = ({
   sendInput,
   mods,
   pasteText,
+  place,
 }: {
   sendInput: (t: string) => void;
   mods: KeyMods;
   pasteText?: (t: string) => boolean;
+  place: { terminal: TerminalRef | undefined; isBlocked: boolean };
 }) => {
   const taRef = useRef<HTMLTextAreaElement>(null);
   useSoftKeyboard({
@@ -23,7 +26,8 @@ const Host = ({
     active: true,
     sendInput,
     getMods: () => mods,
-    isBlocked: () => false,
+    getTerminal: () => place.terminal,
+    isBlocked: () => place.isBlocked,
     ...(pasteText ? { pasteText } : {}),
   });
   return <textarea ref={taRef} id="mobile-kbd" />;
@@ -31,10 +35,12 @@ const Host = ({
 
 const setup = (mods: KeyMods = NO_MODS, pasteText?: (t: string) => boolean) => {
   const send = vi.fn();
+  /** What is on screen, which a test changes as it goes. */
+  const place = { terminal: { id: 'a', nonce: 'aaaaaaaa' } as TerminalRef, isBlocked: false };
   const { container } = render(
-    <Host sendInput={send} mods={mods} {...(pasteText ? { pasteText } : {})} />,
+    <Host sendInput={send} mods={mods} place={place} {...(pasteText ? { pasteText } : {})} />,
   );
-  return { send, ta: container.querySelector('textarea')! };
+  return { send, place, ta: container.querySelector('textarea')! };
 };
 
 const beforeInput = (ta: HTMLTextAreaElement, inputType: string) =>
@@ -96,6 +102,16 @@ describe('backspace mid-composition', () => {
     compose(ta, 'bar', 'ba');
     expect(send).toHaveBeenLastCalledWith('\x08');
   });
+});
+
+// The app keeps Ctrl+W from closing its window and leaves the chord itself to the shell.
+it('sends the shell a chord whose browser default the app has prevented', () => {
+  const { send, ta } = setup();
+  const prevent = (e: Event) => e.preventDefault();
+  window.addEventListener('keydown', prevent, { capture: true });
+  fireEvent.keyDown(ta, { key: 'w', ctrlKey: true });
+  window.removeEventListener('keydown', prevent, { capture: true });
+  expect(send.mock.calls).toEqual([['\x17']]);
 });
 
 describe('clipboard paste', () => {
@@ -206,35 +222,37 @@ describe('a paste the browser does not call a paste', () => {
   });
 });
 
+/** One event of the phone's keyboard. */
+type Step = ['text', string] | ['start'] | ['update', string] | ['end', string];
+const play = (ta: HTMLTextAreaElement, steps: Step[]) => {
+  for (const [kind, data] of steps) {
+    if (kind === 'text') {
+      const ev = new InputEvent('beforeinput', {
+        inputType: 'insertText',
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(ev, 'data', { value: data });
+      fireEvent(ta, ev);
+      continue;
+    }
+    const type = {
+      start: 'compositionstart',
+      update: 'compositionupdate',
+      end: 'compositionend',
+    }[kind];
+    const ev = new Event(type, { bubbles: true });
+    Object.defineProperty(ev, 'data', { value: data ?? '' });
+    ta.dispatchEvent(ev);
+  }
+};
+
 describe('Samsung Keyboard re-including committed digits', () => {
   // Captured over CDP from a Galaxy S26 Ultra (Samsung Keyboard, 2026-10-24).
   // Digits and punctuation commit at once via insertText; when a letter or a
   // second digit follows, the keyboard reopens a composition that re-includes
   // the trailing DIGIT RUN it believes is in the field — and it opens that
   // composition with an EMPTY update first. Each step below is one real event.
-  type Step = ['text', string] | ['start'] | ['update', string] | ['end', string];
-  const play = (ta: HTMLTextAreaElement, steps: Step[]) => {
-    for (const [kind, data] of steps) {
-      if (kind === 'text') {
-        const ev = new InputEvent('beforeinput', {
-          inputType: 'insertText',
-          bubbles: true,
-          cancelable: true,
-        });
-        Object.defineProperty(ev, 'data', { value: data });
-        fireEvent(ta, ev);
-        continue;
-      }
-      const type = {
-        start: 'compositionstart',
-        update: 'compositionupdate',
-        end: 'compositionend',
-      }[kind];
-      const ev = new Event(type, { bubbles: true });
-      Object.defineProperty(ev, 'data', { value: data ?? '' });
-      ta.dispatchEvent(ev);
-    }
-  };
   const typed = (steps: Step[]) => {
     const { send, ta } = setup();
     play(ta, steps);
@@ -275,5 +293,79 @@ describe('Samsung Keyboard re-including committed digits', () => {
     expect(typed([['text', '5'], ['text', ' '], ['start'], ['update', 'ab'], ['end', 'ab']])).toBe(
       '5 ab',
     );
+  });
+});
+
+// The keyboard does not know that another terminal has come on screen, by a tap or because another
+// window closed the first one. What it goes on to change in the word was never typed in the new one.
+describe('a word begun in one terminal, with another on screen before it ends', () => {
+  const B: TerminalRef = { id: 'b', nonce: 'bbbbbbbb' };
+  /** What is sent for `after`, once `before` was typed and B has come on screen. */
+  const typedInB = (before: Step[], after: Step[]) => {
+    const { send, place, ta } = setup();
+    play(ta, before);
+    send.mockClear();
+    place.terminal = B;
+    play(ta, after);
+    return send.mock.calls.map((c) => c[0]).join('');
+  };
+
+  it('sends no correction of it, nor the rest of it, and then the next word', () => {
+    const word: Step[] = [
+      ['update', 'the'],
+      ['update', 'then'],
+    ];
+    const begun: Step[] = [['start'], ['update', 'teh']];
+    expect(typedInB(begun, [...word, ['end', 'then']])).toBe('');
+    expect(typedInB(begun, [['end', 'the']])).toBe('');
+    expect(typedInB(begun, [['end', 'the'], ['start'], ['update', 'ls'], ['end', 'ls']])).toBe(
+      'ls',
+    );
+  });
+
+  it('stays that word after a character of its own is typed in the new one', () => {
+    expect(
+      typedInB(
+        [['start'], ['update', 'teh']],
+        [
+          ['text', '.'],
+          ['update', 'the'],
+        ],
+      ),
+    ).toBe('.');
+  });
+
+  it('is that word too when it takes up digits typed in the first', () => {
+    const digits: Step[] = [
+      ['text', '1'],
+      ['text', '2'],
+    ];
+    const taken: Step[] = [['start'], ['update', ''], ['update', '12p'], ['end', '12p']];
+    expect(typedInB(digits, taken)).toBe('');
+    expect(typedInB(digits, [['start'], ['update', 'ls'], ['end', 'ls']])).toBe('ls');
+    expect(typedInB(digits, [['text', '3'], ['start'], ['update', '123p']])).toBe('3');
+  });
+
+  // Samsung takes up the digits before a word, and not the ":" before those.
+  it('is a word of the new one when it takes up only what was typed there', () => {
+    const own: Step[] = [['text', '1'], ['start'], ['update', ''], ['update', '12'], ['end', '13']];
+    expect(typedInB([['text', ':']], own)).toBe('12\x7f3');
+  });
+
+  it('goes on in the same terminal, however it is told', () => {
+    const { send, place, ta } = setup();
+    play(ta, [['start'], ['update', 'teh']]);
+    place.terminal = { id: 'a', nonce: 'aaaaaaaa' };
+    play(ta, [['end', 'the']]);
+    expect(send.mock.calls.map((c) => c[0]).join('')).toBe('teh\x7f\x7fhe');
+  });
+
+  it('sends no correction of what was typed while nothing took it', () => {
+    const { send, place, ta } = setup();
+    place.isBlocked = true;
+    play(ta, [['start'], ['update', 'teh']]);
+    place.isBlocked = false;
+    play(ta, [['end', 'the'], ['start'], ['update', 'ls']]);
+    expect(send.mock.calls).toEqual([['ls']]);
   });
 });

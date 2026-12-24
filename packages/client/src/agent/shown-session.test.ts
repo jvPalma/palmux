@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { later, refusal, session, startServer } from './agent-test-support';
 import { readDraft, resetDrafts, sendDraft, setDraftText } from './chat-drafts';
 import {
-  addToMessage,
   followSessions,
   leaveChat,
   messageOf,
@@ -246,6 +245,21 @@ describe('while it is open', () => {
       expect(shown()).toMatchObject({ session: right, kept: [right], gone: true });
     });
 
+    // Neither runs in a tmux pane, so nothing but the `reg` tells the two terminals' sessions apart.
+    it('offers it beside the session of the next terminal under the tab, which does not get it', () => {
+      const direct = session({ reg: 'r1', id: 'c1', pane: null, active: true });
+      const other = session({ reg: 'r9', id: 'c9', pane: null, active: true });
+      followSessions('3', [direct], true);
+      setDraftText({ tab: '3', reg: 'r1', id: 'c1' }, 'half a thought');
+      leaveChat('3'); // the tab went back to being a terminal with its new one
+      followSessions('3', [other], true);
+      expect(shown()).toMatchObject({ session: direct, sessions: [other], gone: true });
+      pickSession('3', other);
+      expect(shown()).toMatchObject({ session: other, kept: [direct], gone: false });
+      expect(readDraft(other).text).toBe('');
+      expect(readDraft(direct).text).toBe('half a thought');
+    });
+
     it('has one entry again once the server lists it again', () => {
       followSessions('3', [right], true);
       setDraftText(target, 'half a thought');
@@ -270,11 +284,11 @@ describe('a chat that was left', () => {
     pickSession('3', left);
     leaveChat('3');
     expect(shown()).toBeUndefined();
-    expect(addToMessage('3', 'lost')).toBe(false);
+    expect(messageOf('3')('lost')).toBe(false);
     expect(readShown('4')?.session).toBe(right);
     followSessions('3', [left, right], true);
     expect(shown()?.session).toBe(left);
-    expect(addToMessage('3', 'kept')).toBe(true);
+    expect(messageOf('3')('kept')).toBe(true);
   });
 });
 
@@ -284,10 +298,10 @@ describe('text entered for the message', () => {
 
   it('goes after what is already written, a space apart', () => {
     followSessions('3', [left], true);
-    expect(addToMessage('3', 'look at')).toBe(true);
-    expect(addToMessage('3', '/tmp/shot.png')).toBe(true);
+    expect(messageOf('3')('look at')).toBe(true);
+    expect(messageOf('3')('/tmp/shot.png')).toBe(true);
     // The second file of one pick brings its own space.
-    expect(addToMessage('3', ' /tmp/two.png')).toBe(true);
+    expect(messageOf('3')(' /tmp/two.png')).toBe(true);
     expect(readDraft(target).text).toBe('look at /tmp/shot.png /tmp/two.png');
   });
 
@@ -308,7 +322,7 @@ describe('text entered for the message', () => {
     followSessions('3', [left], true);
     setDraftText(target, 'look at this');
     const sent = sendDraft(target);
-    addToMessage('3', '/tmp/shot.png');
+    messageOf('3')('/tmp/shot.png');
     send.arrive(null, 204);
     await sent;
     expect(readDraft(target).text).toBe(' /tmp/shot.png');
@@ -375,9 +389,9 @@ describe('text entered for the message', () => {
   });
 
   it('is refused when there is no session to write to', () => {
-    expect(addToMessage('3', 'lost')).toBe(false);
+    expect(messageOf('3')('lost')).toBe(false);
     followSessions('3', [{ ...left, canSend: false }], true);
-    expect(addToMessage('3', 'lost')).toBe(false);
+    expect(messageOf('3')('lost')).toBe(false);
     expect(readDraft(target).text).toBe('');
   });
 });

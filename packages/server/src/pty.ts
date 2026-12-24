@@ -51,6 +51,11 @@ export interface PtySessionInit {
  */
 const RESTORE_DELAY_MS = 400;
 
+/** How much input waits for the restore command, in bytes: what the PTY host queues for a shell. */
+const HELD_INPUT_MAX = 8 * 1024 * 1024;
+/** What each held write costs beside its bytes, as in the host, so that small ones are bounded too. */
+const HELD_ENTRY_BYTES = 64;
+
 // Variables that tell a shell it is running *inside* a terminal multiplexer.
 // If the server was launched from within tmux/screen these leak into every
 // spawned shell via process.env, so the shell wrongly believes it is nested —
@@ -225,6 +230,12 @@ export class PtySession {
   private readonly modeState = new Map<number, boolean>();
   /** Pending restore-command write; cleared if the shell exits before it fires. */
   private restoreTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * What is written while the restore command is pending. In front of it, it would become part of
+   * that line, or run in the login shell and not in what the command starts.
+   */
+  private readonly held: string[] = [];
+  private heldRoom = HELD_INPUT_MAX;
 
   constructor(init: PtySessionInit) {
     this.pty = init.transport;
@@ -252,7 +263,8 @@ export class PtySession {
     if (restoreCommand) {
       this.restoreTimer = setTimeout(() => {
         this.restoreTimer = null;
-        if (this.alive) this.write(`${restoreCommand}\r`);
+        // One write each, because the transport limits a single write.
+        for (const input of [`${restoreCommand}\r`, ...this.held.splice(0)]) this.write(input);
       }, RESTORE_DELAY_MS);
     }
     const offData = this.pty.onData((data) => {
@@ -313,13 +325,16 @@ export class PtySession {
     // A match wholly in the tail was answered when its last character arrived.
     this.da1Tail = stream.slice(-DA1_TAIL);
     for (const match of stream.matchAll(DA1_RE)) {
-      if (match.index + match[0].length > tailLength) this.write(DA1_REPLY);
+      // Past what is held for the restore command: a program that asks reads until it has an answer,
+      // and what it read instead would be that command.
+      if (match.index + match[0].length > tailLength) this.pty.write(DA1_REPLY);
     }
   }
 
   private cancelRestore(): void {
     if (this.restoreTimer) clearTimeout(this.restoreTimer);
     this.restoreTimer = null;
+    this.held.length = 0;
   }
 
   private scan(data: string): void {
@@ -443,7 +458,22 @@ export class PtySession {
   }
 
   write(data: string): void {
-    this.pty.write(data);
+    if (data === '') return;
+    if (this.restoreTimer) this.hold(data);
+    else this.pty.write(data);
+  }
+
+  private hold(data: string): void {
+    // Once a write does not fit, none after it does either: without the paste before it, a command
+    // would be another one.
+    const fitted = this.heldRoom >= 0;
+    this.heldRoom -= Buffer.byteLength(data) + HELD_ENTRY_BYTES;
+    if (this.heldRoom >= 0) this.held.push(data);
+    else if (fitted) {
+      console.warn(
+        `palmux: input refused: over ${HELD_INPUT_MAX} bytes before the restore command`,
+      );
+    }
   }
 
   // Timestamp when this PTY last had an attached client (for idle eviction);

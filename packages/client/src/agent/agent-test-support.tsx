@@ -66,6 +66,8 @@ export const refusal = (error: string, status = 409): Response => json({ error }
 
 export class FakeAgentServer {
   sessions: AgentSessionInfo[] = [session()];
+  /** The next answers to a question for the sessions, in order; with none left, `sessions`. */
+  lists: Answer[] = [];
   /** The next transcript answers, in order; with none left, an empty page at the tail. */
   pages: (TranscriptPage | Answer)[] = [];
   /** The next answers to a send or a key, in order; with none left, a 204. */
@@ -88,7 +90,7 @@ export class FakeAgentServer {
     });
     switch (u.pathname) {
       case '/agent/sessions': {
-        const listed = json({ sessions: this.sessions });
+        const listed = this.lists.shift() ?? json({ sessions: this.sessions });
         await this.holdSessions;
         return listed;
       }

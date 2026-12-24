@@ -273,32 +273,115 @@ describe('WsClient reconnecting', () => {
     c.destroy();
   });
 
+  // What the terminal is to run is asked for by the attach that creates it, and by no other: run once
+  // more, it would open over whatever the terminal holds by then.
   it.each([
-    ['&tmux=my%20notes', 'a named session'],
-    ['&tmux=', 'a new session'],
-  ])('asks no more for %s once the target is dropped (%s)', (tmux) => {
-    const c = new WsClient(`ws://x/ws?session=1&kind=terminal&client=k${tmux}&window=wabc`);
+    ['&tmux=my%20notes&nonce=', 'a named session'],
+    ['&tmux=&nonce=', 'a new session'],
+    ['&nonce=', 'nothing'],
+  ])('asks for the terminal by its name, and for %s no more, once it has one', (created) => {
+    const c = new WsClient(`ws://x/ws?session=1&client=k&window=wabc${created}`);
     c.connect();
     MockWS.last!.accept();
-    c.dropTmuxTarget();
+    c.nameTerminal('0a1b2c3d');
+    expect(MockWS.count).toBe(1);
     serverCloses(1012);
-    expect(MockWS.last!.url).toBe('ws://x/ws?session=1&kind=terminal&client=k&window=wabc');
+    expect(MockWS.last!.url).toBe('ws://x/ws?session=1&client=k&window=wabc&nonce=0a1b2c3d');
+    c.nameTerminal('ffffffff');
+    serverCloses(1012);
+    expect(MockWS.last!.url).toBe('ws://x/ws?session=1&client=k&window=wabc&nonce=ffffffff');
     c.destroy();
   });
 
-  // A terminal this window created has no nonce when its socket opens; the greeting brings it. The
-  // open socket is left alone, and the ones after it say which terminal they are for.
-  it('names the terminal on the reconnects after it learned the nonce, the latest one only', () => {
-    const c = new WsClient('ws://x/ws?session=1&kind=terminal');
+  // Asked again as a new one, a terminal of 1.4 would be refused by itself once the server is 2.0.
+  it('asks for no new terminal once it has one that the server does not name', () => {
+    const c = new WsClient('ws://x/ws?session=1&client=k&tmux=notes&nonce=');
     c.connect();
     MockWS.last!.accept();
-    c.setNonce('0a1b2c3d');
-    expect(MockWS.count).toBe(1);
+    c.nameTerminal(undefined);
     serverCloses(1012);
-    expect(MockWS.last!.url).toBe('ws://x/ws?session=1&kind=terminal&nonce=0a1b2c3d');
-    c.setNonce('ffffffff');
-    serverCloses(1012);
-    expect(MockWS.last!.url).toBe('ws://x/ws?session=1&kind=terminal&nonce=ffffffff');
+    expect(MockWS.last!.url).toBe('ws://x/ws?session=1&client=k');
+    c.destroy();
+  });
+});
+
+describe('WsClient input for a terminal that is being created', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    MockWS.last = null;
+    MockWS.count = 0;
+    vi.stubGlobal('WebSocket', MockWS);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const typed = (ws = MockWS.last!) =>
+    ws.sent.map((data) => new TextDecoder().decode(data as ArrayBuffer));
+  const creating = () => {
+    const c = new WsClient('ws://x/ws?session=1&nonce=');
+    c.holdInput();
+    c.connect();
+    return c;
+  };
+
+  it('goes out once the terminal has a name, in the order it was typed', () => {
+    const c = creating();
+    expect(c.sendInput('ec')).toBe(true);
+    MockWS.last!.accept();
+    expect(c.sendInput('ho')).toBe(true);
+    expect(typed()).toEqual([]);
+    c.nameTerminal('0a1b2c3d');
+    c.sendInput('\r');
+    expect(typed()).toEqual(['ec', 'ho', '\r']);
+    c.destroy();
+  });
+
+  it('outlives a connection that ends before the server has answered', () => {
+    const c = creating();
+    MockWS.last!.accept();
+    c.sendInput('a');
+    MockWS.last!.close();
+    c.sendInput('b');
+    vi.advanceTimersByTime(5000);
+    MockWS.last!.accept();
+    c.nameTerminal('0a1b2c3d');
+    expect(MockWS.count).toBe(2);
+    expect(typed()).toEqual(['a', 'b']);
+    c.destroy();
+  });
+
+  // Without what is missing before it, a command would be another one.
+  it('is refused from the first frame on that does not fit', () => {
+    const c = creating();
+    MockWS.last!.accept();
+    const most = 'x'.repeat(64 * 1024 - 1);
+    expect(c.sendInput(most)).toBe(true);
+    expect(c.sendInput('rm')).toBe(false);
+    expect(c.sendInput('y')).toBe(false);
+    c.nameTerminal('0a1b2c3d');
+    expect(typed()).toEqual([most]);
+    c.destroy();
+  });
+
+  it('is dropped with a creation that was refused', () => {
+    const c = creating();
+    MockWS.last!.accept();
+    c.sendInput('a');
+    c.stopReconnect();
+    c.nameTerminal('0a1b2c3d');
+    expect(typed()).toEqual([]);
+    c.destroy();
+  });
+
+  // Typed at a screen whose shell went on without it, it would run in whatever that shell shows by now.
+  it('is kept for the creation alone: a later connection that is down takes none', () => {
+    const c = creating();
+    MockWS.last!.accept();
+    c.nameTerminal('0a1b2c3d');
+    MockWS.last!.close();
+    expect(c.sendInput('a')).toBe(false);
     c.destroy();
   });
 });

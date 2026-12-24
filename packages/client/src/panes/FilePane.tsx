@@ -20,7 +20,17 @@
 // editor cannot take (binary, not UTF-8, over the limit) and a viewer that fails get one honest
 // panel with a Download that is literal, in place of an empty editor box.
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from 'react';
 import { viewableKind, type TabMeta } from '@palmux/shared';
 import { Button, IconButton, Segmented } from '../ui';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
@@ -30,7 +40,7 @@ import { EditorPane, type EditorConflict, type RichBufferApi } from './EditorPan
 import { MarkdownPane } from './MarkdownPane';
 import { MarkdownFontStepper } from './MarkdownFontStepper';
 import { Breadcrumbs } from './Breadcrumbs';
-import { onGoto, takeGoto } from './editor-goto';
+import { onGoto, takeGoto, type EditorGoto } from './editor-goto';
 import { useFileVersion, useFileWatch, useMediaReload, versionedUrl } from './file-watch';
 import { htmlWrapper } from './html-preview';
 import type { PdfFailure } from './PdfView';
@@ -123,6 +133,9 @@ export interface FilePaneProps {
 const NEEDS_NEWER_SERVER = 'this needs a newer palmux server (restart it)';
 const COULD_NOT_SHOW = 'could not show this file here';
 const EDIT_AS_SOURCE = 'Formatted editing would change this file; edit it as source';
+const UNWRITABLE = 'markdown cannot hold this edit; undo it or edit the file as source';
+const discardUnwritable = (path: string): string =>
+  `${path}\n\nMarkdown cannot hold an edit made in this view, so that edit and what was typed after it are not in the file. Discard them and edit the source?`;
 const PDF_FAILURE_TEXT: Record<PdfFailure, string> = {
   'not-found': 'File not found',
   password: 'this PDF is password protected',
@@ -150,10 +163,13 @@ const NOOP_PATH = (): void => {};
  */
 const HtmlRead = ({
   path,
+  reading,
   visible,
   fileEtags,
 }: {
   path: string;
+  /** Read is the view chosen, on screen or not. */
+  reading: boolean;
   visible: boolean;
   fileEtags: boolean;
 }) => {
@@ -203,6 +219,9 @@ const HtmlRead = ({
   }, [visible, fileEtags, read]);
 
   const wrapper = useMemo(() => (drawn === null ? null : htmlWrapper(drawn.text)), [drawn]);
+  // No frame behind the source: a page that navigated away has only the browser's own page to show,
+  // and the frame Read comes back with starts from the file.
+  if (!reading) return null;
   // A later read that fails leaves the report on screen: a failed check is not a failed file.
   if (drawn === null || wrapper === null) {
     return error === null ? (
@@ -323,6 +342,9 @@ export const FilePane = ({
   // The editor's buffer and the file on disk both changed, or a save found the file changed: the
   // two ways out, which the header offers.
   const [conflict, setConflict] = useState<EditorConflict | null>(null);
+  // The formatted view has an edit its file cannot hold. Said beside the conflict or the save error,
+  // since each has a way out of its own.
+  const [unwritable, setUnwritable] = useState(false);
   // The editor's buffer, and what the formatted view said of its text: whether it can be edited there.
   // Both are kept with their path, because a tab moves from one file to another.
   const [buffer, setBuffer] = useState<{ path: string; api: RichBufferApi } | null>(null);
@@ -337,6 +359,9 @@ export const FilePane = ({
   // A failure belongs to its path. Kept past a change, a preview tab that went A → B → A showed A's
   // old panel and never asked again (the file may be fixed, the password known by now).
   if (failure !== null && failure.path !== path) setFailure(null);
+  // Where `palmux open file:line` put the cursor of this tab's editor.
+  const [goTo, setGoTo] = useState<{ path: string; at: EditorGoto } | null>(null);
+  if (goTo !== null && goTo.path !== path) setGoTo(null);
   const loads = shownFor === path;
   const readable = isReadable(path);
   const html = isHtml(path);
@@ -380,16 +405,6 @@ export const FilePane = ({
   const active: FileMode = readable && !viewer && sourceFirst !== path ? mode : 'edit';
   const rich = formatted?.path === path ? formatted : null;
 
-  // `palmux open file:line` parks a position for an editor. A viewer or the panel has none, so the
-  // request is dropped here, for a tab opened just now and for one already open, or a stale
-  // position would jump the next editor that takes this path.
-  const dropsGoto = viewer || reason !== null;
-  useEffect(() => {
-    if (!dropsGoto) return;
-    takeGoto(path);
-    return onGoto(path, () => takeGoto(path));
-  }, [path, dropsGoto]);
-
   const onUnreadable = useCallback((why: string) => setFailure({ path, reason: why }), [path]);
   const onPdfError = useCallback(
     (why: PdfFailure) =>
@@ -429,14 +444,44 @@ export const FilePane = ({
     },
     [path],
   );
+  const api = buffer?.path === path ? buffer.api : null;
+  /** False when the view stays as it is, for an edit that Edit could not show. */
   const chooseMode = useCallback(
-    (next: FileMode) => {
+    (next: FileMode): boolean => {
+      // Edit shows the buffer, which such an edit is not in, and the first key there would end it. The
+      // owner decides, and only about a file on screen.
+      if (next === 'edit' && api !== null && !api.land()) {
+        if (!shown || !window.confirm(discardUnwritable(path))) return false;
+        api.discardEdit();
+      }
       chosenRef.current = path;
       setSourceFirst(null);
       onMode(next);
+      return true;
     },
-    [path, onMode],
+    [path, onMode, api, shown],
   );
+
+  // `palmux open file:line`. A viewer and the panel have no line to go to, and a hidden tab may refuse.
+  // The position is dropped then: left behind, it would move the next editor of this path.
+  const goToRef = useRef<(at: EditorGoto) => void>(() => {});
+  goToRef.current = (at) => {
+    if (editing && chooseMode('edit')) setGoTo({ path, at });
+  };
+  // One tab takes it, though several can hold the file: one on screen, else the first in the strip.
+  // The command selects a tab in the update it asks in, so `shown` is known in the render that follows
+  // and not before; and layout effects of every tab run ahead of their other effects.
+  const [asked, hearGoto] = useReducer((count: number) => count + 1, 0);
+  useEffect(() => onGoto(path, hearGoto), [path]);
+  const takenRef = useRef<EditorGoto | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (shown) takenRef.current = takeGoto(path);
+  }, [asked, path, shown]);
+  useEffect(() => {
+    const at = takenRef.current ?? takeGoto(path);
+    takenRef.current = undefined;
+    if (at !== undefined) goToRef.current(at);
+  }, [asked, path, shown]);
 
   const onDirty = useCallback(
     (_id: string, next: boolean) => {
@@ -536,7 +581,13 @@ export const FilePane = ({
         )}
       </div>
 
-      {/* A line of its own: beside the path and the controls a phone would show its first words. */}
+      {/* The header's second line. Beside the path and the controls a phone would show the first words
+          of these, or none while a conflict has its two buttons there. */}
+      {editing && unwritable && (
+        <p className="rich-md-note" data-tone="error" data-testid="file-pane-refusal" role="alert">
+          <Icon name="warning" size={12} /> {UNWRITABLE}
+        </p>
+      )}
       {editing && rich?.keeps === false && (
         <p className="rich-md-note" data-testid="file-pane-note">
           {EDIT_AS_SOURCE}
@@ -630,6 +681,7 @@ export const FilePane = ({
                   <HtmlRead
                     key={path}
                     path={path}
+                    reading={active === 'read'}
                     visible={shown && active === 'read'}
                     fileEtags={fileEtags}
                   />
@@ -638,7 +690,7 @@ export const FilePane = ({
                     key={path}
                     path={path}
                     tabId={tabId ?? path}
-                    api={buffer?.path === path ? buffer.api : null}
+                    api={api}
                     visible={shown && active === 'read'}
                     focused={focused && active === 'read'}
                     fileEtags={fileEtags}
@@ -661,7 +713,9 @@ export const FilePane = ({
                 watching={shown}
                 fileEtags={fileEtags}
                 onConflict={setConflict}
+                onUnwritable={setUnwritable}
                 onApi={onApi}
+                goTo={goTo?.path === path ? goTo.at : null}
               />
             </div>
           </>

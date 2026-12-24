@@ -8,6 +8,8 @@ const ST = `${ESC}\\`;
 const ST8 = '\x9c';
 /** The introducer of an OSC as one 8-bit control. */
 const OSC8 = '\x9d';
+/** That of a CSI. */
+const CSI8 = '\x9b';
 
 /** What a terminal that printed `chunks` signalled. */
 function signals(...chunks: string[]): OutputSignal[] {
@@ -58,6 +60,25 @@ describe('BEL', () => {
   it('is silent inside an escape sequence', () => {
     expect(signals(`${ESC}${BEL}]0;title${BEL}`)).toEqual([]);
   });
+
+  it.each([
+    ['ESC [', `${ESC}[`],
+    ['its 8-bit form', CSI8],
+  ])('is silent inside a CSI that %s opens, and rings after its final byte', (_name, open) => {
+    expect(signals(`${open}3${BEL}1m`)).toEqual([]);
+    expect(signals(open, BEL, '?25', `${BEL} `, `${BEL}h`, BEL)).toEqual([bell]);
+    expect(signals(`${open}31`, `m${BEL}`)).toEqual([bell]);
+    expect(signals(`${open}@${BEL}${open}~${BEL}`)).toEqual([bell, bell]);
+  });
+
+  it('rings after a CSI that was cut short', () => {
+    expect(signals(`${ESC}[3\x18${BEL}`)).toEqual([bell]);
+    expect(signals(`${ESC}[3\x1a${BEL}`)).toEqual([bell]);
+    expect(signals(`${ESC}[3${ESC}[1${BEL}m${BEL}`)).toEqual([bell]);
+    expect(signals(`${ESC}[3${ESC}]0;title${BEL}${BEL}`)).toEqual([bell]);
+    expect(signals(`${ESC}[3${OSC8}0;title${BEL}${BEL}`)).toEqual([bell]);
+    expect(signals(`${ESC}[3é${BEL}`)).toEqual([bell]);
+  });
 });
 
 describe('OSC notifications', () => {
@@ -82,6 +103,14 @@ describe('OSC notifications', () => {
     expect(signals(`${ESC}]9;4;1;50${BEL}`)).toEqual([]);
     expect(signals(`${ESC}]9;4;0${ST}`)).toEqual([]);
     expect(signals(`${OSC8}9;4;1;50${ST8}`)).toEqual([]);
+  });
+
+  it('takes the message 4, which is no progress without the field that follows it', () => {
+    const done: OutputSignal = { state: 'done', message: '4' };
+    expect(signals(`${ESC}]9;4${BEL}`)).toEqual([done]);
+    expect(signals(`${OSC8}9;4${ST8}`)).toEqual([done]);
+    expect(signals(`${ESC}]9;42;7${BEL}`)).toEqual([{ state: 'done', message: '42;7' }]);
+    expect(signals(`${ESC}]9;4;${BEL}`)).toEqual([]);
   });
 
   it('takes the body of an OSC 777 notify, and no other OSC 777', () => {
@@ -141,5 +170,6 @@ describe('a terminal taken over with what it printed before', () => {
     expect(signalsAfter(`${ESC}]9;Build${ESC}`, '\\')).toEqual([]);
     expect(signalsAfter(ESC, `]9;Build${BEL}`)).toEqual([{ state: 'done', message: 'Build' }]);
     expect(signalsAfter(`${ESC}Pq#0`, `${BEL}${ST}${BEL}`)).toEqual([bell]);
+    expect(signalsAfter(`${ESC}[3`, `${BEL}1m${BEL}`)).toEqual([bell]);
   });
 });

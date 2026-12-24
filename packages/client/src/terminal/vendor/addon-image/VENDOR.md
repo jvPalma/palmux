@@ -22,7 +22,8 @@ reply option):
 - **`kitty/KittyGraphicsHandler.ts`: a chunk may have no payload.** `chafa -f kitty` (1.14) opens a
   transfer with `ESC _G a=T,…,m=1 ESC \` and closes it with `ESC _G m=0 ESC \`, neither with a `;`. The
   handler took both for commands of their own: the keys were dropped, the transfer stayed pending and
-  nothing was drawn. `end()` now treats them as chunks with an empty payload (`_isChunk`).
+  nothing was drawn. An opening chunk that has the `;` and nothing after it was dropped as well. `end()`
+  now treats all of them as chunks with an empty payload (`_isChunk`).
 - **`ImageRenderer.ts`: no scaled copy of an image.** `_rescaleImage` kept a second canvas beside the
   original once the cells got smaller, and `ImageStorage` evicts only when an image arrives, so a smaller
   font took a phone past its limit. The method is gone, and tiles are scaled as they are drawn, which
@@ -60,7 +61,9 @@ reply option):
   the virtual ones, and an eviction or a reset takes the record out with the image.
 - **`kitty/KittyImageStorage.ts`: a placement shown again moves.** A second `a=p,i=7,p=1` left the first
   one on the screen and in the decoded store. `addImage` takes away the one with the same placement id,
-  as `addVirtualPlacement` does; placements with no id stay side by side.
+  as `addVirtualPlacement` does; placements with no id stay side by side. The two kinds share their ids:
+  `p=1` shown at placeholder cells (`U=1`) takes the `p=1` on the screen away, and the other way round,
+  once the new one is stored, so a refused one leaves the old one where it is.
 - **`kitty/KittyGraphicsHandler.ts`, `IIPHandler.ts`: a browser with no `createImageBitmap` draws no
   image, and nothing more.** The Kitty handler had a fallback that ended in the same missing function, so
   its promise never settled, and the iTerm2 handler threw out of the parser. Either way the terminal took
@@ -70,6 +73,20 @@ reply option):
   this option when it is given. By default they go through xterm's `triggerDataEvent`, which sends
   nothing while `disableStdin` is set, as it is on a phone, and says nothing of which connection a
   command came from.
+
+## Known limits
+
+- **Image numbers (the `I` key) are not supported**, here or upstream. The key is read only to refuse a
+  command that has `i` as well. An image sent with `I` alone is kept under an id the program is not told,
+  so `a=p,I=…` shows nothing and `a=d,d=n` deletes nothing, both without an answer.
+- **A placeholder cell names its placement only when it is underlined as well.** A program puts the
+  placement id in the cell's underline colour (`SGR 58`), and the protocol asks for no underline. xterm
+  keeps the extended attributes of a cell only while it has an underline style, a link or an image
+  (`ExtendedAttrs.isEmpty` does not look at the colour, and `SGR 58` alone does not mark the cell), so
+  the colour is gone before the cell is stored, and the addon, which reads stored cells, has nothing to
+  read it from. Such a cell counts as one that names no placement and shows the image's first one still
+  there. An image with one placement at placeholder cells is drawn right; one with several shows the first
+  in all of them, at that one's size in cells. A program that sets an underline style too gets each its own.
 
 ## Rules
 

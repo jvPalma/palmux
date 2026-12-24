@@ -5,6 +5,7 @@
 import { createRef } from 'react';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Destination } from '../session/destination';
 import { useFileUpload } from './useFileUpload';
 
 const file = (name: string, size = 4) =>
@@ -23,17 +24,21 @@ const mockUpload = (delays: Record<string, number> = {}) =>
     } as Response;
   });
 
+const TERMINAL: Destination = { terminal: { id: '0', nonce: 'aaaabbbb' }, message: null };
 const setup = (sendToPty = vi.fn((_text: string) => true)) => {
+  const onUploaded = vi.fn();
+  const onError = vi.fn();
   const view = renderHook(() =>
     useFileUpload({
       sendToPty,
-      sessionId: '0',
+      destination: () => TERMINAL,
       maxBytes: 1024,
       wrapRef: createRef<HTMLElement>(),
-      onError: vi.fn(),
+      onUploaded,
+      onError,
     }),
   );
-  return { view, sendToPty };
+  return { view, sendToPty, onUploaded, onError };
 };
 
 const input = (testId: string) =>
@@ -59,7 +64,8 @@ describe('useFileUpload', () => {
   it('types multi-picked paths in pick order, space-separated', async () => {
     // The slowest file is picked FIRST: a parallel upload would type it last.
     vi.stubGlobal('fetch', mockUpload({ 'a.png': 20 }));
-    const { sendToPty } = setup();
+    const { view, sendToPty } = setup();
+    view.result.current.openPicker();
 
     pick('upload-input', [file('a.png'), file('b.png'), file('c.png')]);
 
@@ -72,13 +78,59 @@ describe('useFileUpload', () => {
   });
 
   it('does not lead with a separator when the first file is rejected', async () => {
-    const { sendToPty } = setup();
+    const { view, sendToPty } = setup();
+    view.result.current.openPicker();
 
     // 2 KB against a 1 KB cap — rejected before any round trip.
     pick('upload-input', [file('big.png', 2048), file('ok.png')]);
 
     await waitFor(() => expect(sendToPty).toHaveBeenCalledTimes(1));
     expect(sendToPty).toHaveBeenCalledWith('/tmp/ok.png');
+  });
+
+  // The server has the file, under a name nobody can guess.
+  it('says where the file is when the terminal is disconnected by then', async () => {
+    const { view, onError } = setup(vi.fn(() => false));
+    await act(() => view.result.current.uploadFile(file('a.png')));
+    expect(onError.mock.calls).toEqual([['Disconnected — path not inserted (/tmp/a.png)']]);
+  });
+
+  // The button that opened the picker would take the Enter meant for the path. A field the user has gone
+  // to while the file was on its way keeps what is typed in it.
+  describe('gives the keyboard back to the terminal', () => {
+    const field = (tag: 'button' | 'input') => {
+      const el = document.body.appendChild(document.createElement(tag));
+      fields.push(el);
+      return el;
+    };
+    const fields: HTMLElement[] = [];
+    afterEach(() => fields.splice(0).forEach((el) => el.remove()));
+
+    it.each([
+      ['the button that opened the picker still has it', () => {}, 1],
+      ['nothing has it any more', (button: HTMLElement) => button.remove(), 1],
+      ['the user has gone to another field', () => field('input').focus(), 0],
+    ])('when %s', async (_label, meanwhile, times) => {
+      const { view, sendToPty, onUploaded } = setup();
+      const button = field('button');
+      button.focus();
+      const uploading = view.result.current.uploadFile(file('a.png'));
+      meanwhile(button);
+      await act(() => uploading);
+      expect(sendToPty).toHaveBeenCalledWith('/tmp/a.png');
+      expect(onUploaded).toHaveBeenCalledTimes(times);
+    });
+
+    it('not for a later file either, once the user has gone to another field', async () => {
+      const { view, sendToPty, onUploaded } = setup();
+      const button = field('button');
+      button.focus();
+      onUploaded.mockImplementation(() => field('input').focus());
+      view.result.current.openPicker();
+      pick('upload-input', [file('a.png'), file('b.png')]);
+      await waitFor(() => expect(sendToPty).toHaveBeenCalledTimes(2));
+      expect(onUploaded).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('gives the image picker an image-only accept — that is what skips Android’s chooser', () => {

@@ -10,6 +10,7 @@ import { DEFAULTS } from '../settings/settings';
 import { createSplitRegistry } from '../session/SplitFocusContext';
 import { resetTabFocus } from '../session/tab-focus';
 import { loadImageModule } from './image-module';
+import { resetCreations } from './creating';
 import { TerminalPane } from './TerminalPane';
 
 class FakeSocket {
@@ -65,11 +66,12 @@ const term = (): Terminal => terminal.instance!;
 const registry = createSplitRegistry();
 const onIdTaken = vi.fn<(id: string) => void>();
 const onAttached = vi.fn<(id: string, nonce: string | null) => void>();
-const view = (sessionId: string, nonce?: string) => (
+/** `nonce` null is a terminal the pane creates. */
+const view = (sessionId: string, nonce: string | null = sessionId.repeat(8)) => (
   <TerminalPane
     slot="p0"
     sessionId={sessionId}
-    nonce={nonce}
+    nonce={nonce ?? undefined}
     registry={registry}
     settings={DEFAULTS}
     mobileActive={false}
@@ -96,6 +98,18 @@ const accept = () =>
     socket().onopen?.();
   });
 const say = (msg: ServerMessage) => act(() => socket().onmessage?.({ data: JSON.stringify(msg) }));
+/** What the server sends on every attach it takes. */
+const greet = (id: string, nonce: string) => {
+  say({ type: 'opened', nonce });
+  say({ type: 'ready', cols: 80, rows: 24, maxUploadBytes: 1024, webApps: [], version: '2.0.0' });
+  say({
+    type: 'sessions',
+    ids: [id],
+    titles: {},
+    tabs: [{ id, kind: 'terminal', nonce }],
+    groups: [],
+  });
+};
 const output = (text: string) =>
   act(() => socket().onmessage?.({ data: new TextEncoder().encode(text).buffer }));
 const replay = (text: string) => {
@@ -166,6 +180,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   resetTabFocus();
+  resetCreations();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -382,30 +397,12 @@ describe('Reconnect on the end card', () => {
 // one is. Which terminal a pane is on is what its own connection said.
 describe('the terminal a reconnect asks for', () => {
   const asked = () => new URL(socket().url).searchParams.get('nonce');
-  /** What the server sends on every attach it takes. */
-  const greet = (nonce: string) => {
-    say({
-      type: 'ready',
-      cols: 80,
-      rows: 24,
-      maxUploadBytes: 1024,
-      webApps: [],
-      version: '2.0.0',
-    });
-    say({
-      type: 'sessions',
-      ids: ['0', '1'],
-      titles: {},
-      tabs: ['0', '1'].map((id) => ({ id, kind: 'terminal', nonce })),
-      groups: [],
-    });
-  };
   const card = () => screen.queryByRole('alertdialog');
 
   it('is the one it was on, and never the one that took its id', async () => {
     const mounted = render(view('0', 'aaaabbbb'));
     accept();
-    greet('aaaabbbb');
+    greet('0', 'aaaabbbb');
     await drop();
     mounted.rerender(view('0', 'bbbbcccc'));
     expect(card()).toHaveTextContent('This tab is another terminal now.');
@@ -420,22 +417,22 @@ describe('the terminal a reconnect asks for', () => {
   it('is the new one once the owner opens it', async () => {
     const mounted = render(view('0', 'aaaabbbb'));
     accept();
-    greet('aaaabbbb');
+    greet('0', 'aaaabbbb');
     mounted.rerender(view('0', 'bbbbcccc'));
     act(() => screen.getByTestId('exit-reconnect').click());
     expect(asked()).toBe('bbbbcccc');
     accept();
-    greet('bbbbcccc');
+    greet('0', 'bbbbcccc');
     expect(card()).toBeNull();
     await reconnect();
     expect(asked()).toBe('bbbbcccc');
   });
 
   it('is the one its first attach created, whatever the list says after it', async () => {
-    const mounted = render(view('0'));
+    const mounted = render(view('0', null));
     expect(asked()).toBe('');
     accept();
-    greet('aaaabbbb');
+    greet('0', 'aaaabbbb');
     await drop();
     expect(asked()).toBe('aaaabbbb');
     mounted.rerender(view('0', 'bbbbcccc'));
@@ -445,7 +442,7 @@ describe('the terminal a reconnect asks for', () => {
 
   // Another window may have picked the same free id, and the list names whichever terminal got it.
   it('is a new one still, when the connection ended before it said which one it had created', async () => {
-    const mounted = render(view('0'));
+    const mounted = render(view('0', null));
     accept();
     mounted.rerender(view('0', 'aaaabbbb'));
     await drop();
@@ -453,13 +450,13 @@ describe('the terminal a reconnect asks for', () => {
     expect(card()).toBeNull();
 
     accept();
-    greet('aaaabbbb');
+    greet('0', 'aaaabbbb');
     await drop();
     expect(asked()).toBe('aaaabbbb');
   });
 
   it('is none, once the id turns out to be taken, until the pane is given another', async () => {
-    const mounted = render(view('0'));
+    const mounted = render(view('0', null));
     accept();
     say({ type: 'idTaken' });
     expect(onIdTaken.mock.calls).toEqual([['0']]);
@@ -469,12 +466,12 @@ describe('the terminal a reconnect asks for', () => {
     expect(FakeSocket.all).toHaveLength(1);
     expect(card()).toBeNull();
 
-    mounted.rerender(view('1'));
+    mounted.rerender(view('1', null));
     expect(FakeSocket.all).toHaveLength(2);
     expect(new URL(socket().url).searchParams.get('session')).toBe('1');
     expect(asked()).toBe('');
     accept();
-    greet('bbbbcccc');
+    greet('1', 'bbbbcccc');
     await reconnect();
     expect(new URL(socket().url).searchParams.get('session')).toBe('1');
     expect(onIdTaken).toHaveBeenCalledTimes(1);
@@ -484,7 +481,7 @@ describe('the terminal a reconnect asks for', () => {
   it('is under the name the attach gave it', async () => {
     const mounted = render(view('0', 'aaaabbbb'));
     accept();
-    greet('bbbbcccc');
+    greet('0', 'bbbbcccc');
     mounted.rerender(view('0', 'bbbbcccc'));
     expect(card()).toBeNull();
     // Later lists are the control socket's to hear, for this pane as well.
@@ -523,11 +520,11 @@ describe('the connection the pane leaves for another tab', () => {
   });
 
   it('is heard no more, and does not come back', async () => {
-    const mounted = render(view('a', 'aaaabbbb'));
+    const mounted = render(view('a'));
     accept();
     output('from a');
     const [a] = FakeSocket.all;
-    mounted.rerender(view('b', 'bbbbcccc'));
+    mounted.rerender(view('b'));
     accept();
     onAttached.mockClear();
     act(() => {
@@ -574,23 +571,6 @@ describe('the connection the pane leaves for another tab', () => {
 // The attach gives a terminal of 1.4 the name it keeps, and the app can hear of that first: the list
 // comes on another connection. Only the pane's own knows whether it is still the same terminal.
 describe('a list that names another terminal while the pane is being attached', () => {
-  const greet = (nonce: string) => {
-    say({
-      type: 'ready',
-      cols: 80,
-      rows: 24,
-      maxUploadBytes: 1024,
-      webApps: [],
-      version: '2.0.0',
-    });
-    say({
-      type: 'sessions',
-      ids: ['0'],
-      titles: {},
-      tabs: [{ id: '0', kind: 'terminal', nonce }],
-      groups: [],
-    });
-  };
   const card = () => screen.queryByRole('alertdialog');
   const asked = () => new URL(socket().url).searchParams.get('nonce');
 
@@ -599,7 +579,7 @@ describe('a list that names another terminal while the pane is being attached', 
     accept();
     mounted.rerender(view('0', 'bbbbcccc'));
     expect(card()).toBeNull();
-    greet('bbbbcccc');
+    greet('0', 'bbbbcccc');
     expect(card()).toBeNull();
     expect(onAttached).toHaveBeenLastCalledWith('0', 'bbbbcccc');
     await drop();
@@ -610,7 +590,7 @@ describe('a list that names another terminal while the pane is being attached', 
     const mounted = render(view('0', 'aaaabbbb'));
     mounted.rerender(view('0', 'bbbbcccc'));
     accept();
-    greet('bbbbcccc');
+    greet('0', 'bbbbcccc');
     expect(card()).toBeNull();
     expect(onAttached).toHaveBeenLastCalledWith('0', 'bbbbcccc');
     await drop();
@@ -632,7 +612,7 @@ describe('a list that names another terminal while the pane is being attached', 
   it('is not taken for news when it is older than the answer', async () => {
     render(view('0', 'aaaabbbb'));
     accept();
-    greet('bbbbcccc');
+    greet('0', 'bbbbcccc');
     await drop();
     act(() => socket().close()); // it never opened
     await act(() => vi.advanceTimersByTimeAsync(400));
@@ -644,27 +624,10 @@ describe('a list that names another terminal while the pane is being attached', 
 
 /** The last word on each tab's terminal is what counts: none, until its own connection names one. */
 describe('the terminal the pane says it is on', () => {
-  const greet = (id: string, nonce: string) => {
-    say({
-      type: 'ready',
-      cols: 80,
-      rows: 24,
-      maxUploadBytes: 1024,
-      webApps: [],
-      version: '2.0.0',
-    });
-    say({
-      type: 'sessions',
-      ids: [id],
-      titles: {},
-      tabs: [{ id, kind: 'terminal', nonce }],
-      groups: [],
-    });
-  };
   const said = (id: string) => onAttached.mock.calls.findLast(([tab]) => tab === id)?.[1] ?? null;
 
   it('is the one its attach names, whatever the list has under the id before that', () => {
-    const mounted = render(view('0'));
+    const mounted = render(view('0', null));
     accept();
     mounted.rerender(view('0', 'bbbbcccc'));
     expect(said('0')).toBeNull();

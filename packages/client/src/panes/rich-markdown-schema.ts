@@ -155,17 +155,24 @@ const titled = (target: unknown, title: unknown): string =>
     ? `${destination(target)} "${String(title).replace(/["\\]/g, '\\$&')}"`
     : destination(target);
 
-/** Backticks enough to hold the ones inside. */
-const fenceFor = (text: string, least: number): string => {
-  const runs = (text.match(/`+/g) ?? []).map((run) => run.length);
-  let length = least;
-  while (least === 1 ? runs.includes(length) : runs.some((run) => run >= length)) length += 1;
+/** How long the runs of backticks in it are, each length once: a text can hold very many of them. */
+const backtickRuns = (text: string): ReadonlySet<number> =>
+  new Set(text.match(/`+/g)?.map((run) => run.length));
+
+/** Only a run at least as long as its fence ends a block. */
+function blockFence(text: string): string {
+  let length = 3;
+  for (const run of backtickRuns(text)) length = Math.max(length, run + 1);
   return '`'.repeat(length);
-};
+}
 
 function codeSpan(text: string): string {
-  const fence = fenceFor(text, 1);
-  const pad = /^`|`$|^ .*[^ ].* $/.test(text) ? ' ' : '';
+  // Only a run of the very length of its fence ends a span.
+  const taken = backtickRuns(text);
+  let length = 1;
+  while (taken.has(length)) length += 1;
+  const fence = '`'.repeat(length);
+  const pad = /^`|`$|^ +[^ ][^]* $/.test(text) ? ' ' : '';
   return `${fence}${pad}${text}${pad}${fence}`;
 }
 
@@ -371,7 +378,7 @@ const replaced = (
   codeBlock: {
     renderMarkdown: (node: JSONContent) => {
       const text = (node.content ?? []).map((child) => child.text ?? '').join('');
-      const fence = fenceFor(text, 3);
+      const fence = blockFence(text);
       return `${fence}${String(node.attrs?.['language'] ?? '')}\n${text}\n${fence}`;
     },
     ...(views ? { addNodeView: () => views.codeBlock } : {}),

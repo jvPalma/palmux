@@ -397,17 +397,18 @@ describe('EditorPane over a file path', () => {
   it('puts the cursor where palmux open asked, once the file has loaded, and only once', async () => {
     serveFile('a\nb\nc');
     requestGoto(FILE, { line: 3, column: 2 });
-    render(<EditorPane tabId={FILE} filePath={FILE} active onDirtyChange={vi.fn()} />);
-    await screen.findByText('saved');
-    expect(fakeEditor.setPosition).toHaveBeenCalledWith({ lineNumber: 3, column: 2 });
+    render(<FileTabPane path={FILE} focused onChangePath={vi.fn()} onDirtyChange={vi.fn()} />);
+    await waitFor(() =>
+      expect(fakeEditor.setPosition).toHaveBeenCalledWith({ lineNumber: 3, column: 2 }),
+    );
     expect(fakeEditor.revealPositionInCenter).toHaveBeenCalledWith({ lineNumber: 3, column: 2 });
     expect(hasGoto(FILE)).toBe(false);
 
     // An editor already open moves when asked again; no column means the line's start.
-    requestGoto(FILE, { line: 1 });
+    act(() => requestGoto(FILE, { line: 1 }));
     expect(fakeEditor.setPosition).toHaveBeenLastCalledWith({ lineNumber: 1, column: 1 });
     // Another file's request is left for that file.
-    requestGoto('/other.ts', { line: 9 });
+    act(() => requestGoto('/other.ts', { line: 9 }));
     expect(fakeEditor.setPosition).toHaveBeenCalledTimes(2);
     expect(hasGoto('/other.ts')).toBe(true);
   });
@@ -416,8 +417,8 @@ describe('EditorPane over a file path', () => {
     serveFile('a\nb');
     layoutHeight = 0;
     requestGoto(FILE, { line: 2 });
-    render(<EditorPane tabId={FILE} filePath={FILE} active onDirtyChange={vi.fn()} />);
-    await screen.findByText('saved');
+    render(<FileTabPane path={FILE} focused onChangePath={vi.fn()} onDirtyChange={vi.fn()} />);
+    await waitFor(() => expect(fakeEditor.setPosition).toHaveBeenCalled());
     expect(fakeEditor.revealPositionInCenter).not.toHaveBeenCalled();
     layoutListeners.forEach((cb) => cb({ height: 0 }));
     expect(fakeEditor.revealPositionInCenter).not.toHaveBeenCalled();

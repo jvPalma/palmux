@@ -224,6 +224,16 @@ export interface IdTakenMessage {
 }
 
 /**
+ * The attach was accepted, and this is the terminal it is on (`TabMeta.nonce`). It is the first frame on
+ * the data socket and goes out before the shell runs, so a pane that leaves or closes the tab right
+ * after asking for a terminal still knows which one it made.
+ */
+export interface OpenedMessage {
+  type: 'opened';
+  nonce: string;
+}
+
+/**
  * Another client attached to this session and took it over. A terminal session
  * has exactly ONE active client: the newest attach wins and every earlier one
  * gets this, then a close. Distinct from `exit` — the shell is alive and well,
@@ -409,6 +419,7 @@ export type ServerMessage =
   | ExitMessage
   | SpawnFailedMessage
   | IdTakenMessage
+  | OpenedMessage
   | DetachedMessage
   | DownloadMessage
   | CliOpenMessage
@@ -448,8 +459,8 @@ export interface ClientExtraKeysMessage {
 /**
  * Kill a workspace tab by id (a terminal's shell is terminated; any kind is removed). `nonce` is the
  * terminal's as the user was asked about it: where another tab has the id by now the server closes
- * nothing and answers with the list. Without one, whatever has the id goes: a tab that is no terminal
- * has none, and a window from before 2.0 sends none.
+ * nothing and answers with the list. A tab that is no terminal has none, so without one no terminal is
+ * closed, not even for a window from before 2.0, which knows none.
  */
 export interface KillMessage extends ShownTab {
   type: 'kill';
@@ -810,6 +821,10 @@ export function parseServerMessage(data: string): ServerMessage | null {
         : null;
     case 'idTaken':
       return { type: 'idTaken' };
+    case 'opened':
+      return typeof raw['nonce'] === 'string' && raw['nonce'] !== ''
+        ? { type: 'opened', nonce: raw['nonce'] }
+        : null;
     case 'detached':
       return raw['moved'] === true ? { type: 'detached', moved: true } : { type: 'detached' };
     case 'download': {

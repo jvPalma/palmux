@@ -10,13 +10,8 @@ import { join } from 'node:path';
 import { parse, Rule } from 'postcss';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DictationView } from './DictationView';
+import type { DictationState } from './useDictation';
 import { Icon } from '../ui/icons';
-
-// The recorder's state is the test's to set: the record button swaps its icon on it.
-const recorder = vi.hoisted(() => ({ state: 'idle' as 'idle' | 'recording' | 'working' }));
-vi.mock('./useDictation', () => ({
-  useDictation: () => ({ state: recorder.state, toggle: vi.fn(), deadline: null, analyser: null }),
-}));
 
 /** The drawn shapes of a registered icon, to compare against what a control
  *  rendered. Rendered into a detached node so `screen` never sees it. */
@@ -34,7 +29,6 @@ const ENTRIES = [
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
-  recorder.state = 'idle';
   fetchMock = vi.fn(async () => ({
     ok: true,
     status: 200,
@@ -44,9 +38,22 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-const renderView = async () => {
-  render(<DictationView onCopy={vi.fn()} onInsert={vi.fn()} />);
+/** The recorder is the app's, and so is its state: the view shows it. */
+const viewProps = (state: DictationState = 'idle') => ({
+  state,
+  onToggle: vi.fn(),
+  onCopy: vi.fn(),
+  onInsert: vi.fn(),
+});
+
+const renderView = async (state?: DictationState) => {
+  const props = viewProps(state);
+  const { rerender } = render(<DictationView {...props} />);
   await screen.findByTestId(`dv-card-${ENTRIES[0]!.name}`);
+  /** The recorder goes on to its next state. */
+  const goOn = (next: DictationState) =>
+    act(async () => rerender(<DictationView {...props} state={next} />));
+  return { ...props, goOn };
 };
 
 describe('DictationView', () => {
@@ -84,16 +91,16 @@ describe('DictationView', () => {
 
   // Stop is a square, not a second mic, and the label says which it is.
   it('swaps the record button to the stop icon while recording', async () => {
-    recorder.state = 'recording';
-    await renderView();
+    const { onToggle } = await renderView('recording');
     const record = screen.getByTestId('dictation-record');
     expect(record).toHaveTextContent('Stop');
     expect(record.querySelector('svg')?.innerHTML).toBe(iconPaths('stop'));
+    fireEvent.click(record);
+    expect(onToggle).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the mic, disabled, while a clip is being transcribed', async () => {
-    recorder.state = 'working';
-    await renderView();
+    await renderView('working');
     const record = screen.getByTestId('dictation-record');
     expect(record).toBeDisabled();
     expect(record).toHaveTextContent('Transcribing…');
@@ -137,10 +144,43 @@ describe('DictationView', () => {
 
   it('reports a history that will not load instead of rendering an empty list', async () => {
     fetchMock.mockImplementation(async () => ({ ok: false, status: 500, json: async () => ({}) }));
-    render(<DictationView onCopy={vi.fn()} onInsert={vi.fn()} />);
+    render(<DictationView {...viewProps()} />);
     expect(await screen.findByTestId('dictation-error')).toHaveTextContent(
       'Could not load history',
     );
+  });
+
+  // Its clip is on the server by then, with the words or without them.
+  it('reads the history again as a recording ends, and at no other time', async () => {
+    const { goOn } = await renderView();
+    await goOn('recording');
+    await goOn('working');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await goOn('idle');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does so for a recording that was on when the view opened', async () => {
+    const { goOn } = await renderView('recording');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await goOn('idle');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('takes back that the history would not load once it does', async () => {
+    fetchMock.mockImplementationOnce(async () => ({ ok: false, status: 500 }));
+    const props = viewProps('working');
+    const { rerender } = render(<DictationView {...props} />);
+    await screen.findByTestId('dictation-error');
+    await act(async () => rerender(<DictationView {...props} state="idle" />));
+    expect(screen.queryByTestId('dictation-error')).toBeNull();
+    expect(screen.getByTestId(`dv-card-${ENTRIES[0]!.name}`)).toBeTruthy();
+  });
+
+  it('inserts a stored entry as asked', async () => {
+    const { onInsert } = await renderView();
+    fireEvent.click(screen.getByTestId('dv-insert-20260901-2140'));
+    expect(onInsert.mock.calls).toEqual([['hello there']]);
   });
 });
 
@@ -181,7 +221,7 @@ const stubLayout = (): void => {
 };
 
 const renderLayout = async () => {
-  render(<DictationView onCopy={vi.fn()} onInsert={vi.fn()} />);
+  render(<DictationView {...viewProps()} />);
   await screen.findByTestId('dv-card-20260901-2200');
 };
 

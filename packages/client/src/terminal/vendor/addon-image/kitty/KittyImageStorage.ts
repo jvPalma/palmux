@@ -165,6 +165,8 @@ export class KittyImageStorage implements IDisposable {
     const placements = this._kittyIdToStorageId.get(kittyId) ?? new Set();
     this._kittyIdToStorageId.set(kittyId, placements.add(storageId));
     this._physicalStorageIds.set(storageId, { kittyId, placementId });
+    // palmux: a placement is on the screen or at its placeholder cells, never both.
+    if (placementId !== 0) this._deleteVirtualPlacements(kittyId, placementId);
   }
 
   public getImage(kittyId: number): IKittyImageData | undefined {
@@ -185,6 +187,8 @@ export class KittyImageStorage implements IDisposable {
     }
     placements.set(placementId, { placementId, storageId, cols, rows });
     this._virtualStorageIds.set(storageId, { kittyId, placementId });
+    // palmux: as in `addImage`.
+    if (placementId !== 0) this._deletePhysicalPlacements(kittyId, placementId);
     this._renderer.refreshAll();
   }
 

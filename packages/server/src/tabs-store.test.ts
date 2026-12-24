@@ -97,8 +97,34 @@ describe('session identity in tabs.json', () => {
     expect(createTabsStore(dir).load()).toEqual([record]);
   });
 
+  // It is typed into a shell, where a control character ends the line it is in.
+  it('keeps the command of a terminal while it is one line', () => {
+    const commands = [
+      "tmux new -A -s 'my work'",
+      '',
+      'a\nb',
+      'a\rb',
+      'a\x1b[A',
+      'a\x7f',
+      ['ls'],
+      1,
+    ];
+    expect(
+      load([
+        ...commands.map((command, id) => ({ id: String(id), kind: 'terminal', command })),
+        { id: '8', kind: 'editor', command: 'ls' },
+      ]).map((t) => t.command),
+    ).toEqual([commands[0], ...Array.from({ length: 8 }, () => undefined)]);
+  });
+
   const closing: PersistedTab = { id: '0', kind: 'terminal', gen: '0a1b2c3d', closing: true };
-  const next: PersistedTab = { id: '0', kind: 'terminal', gen: 'aaaaaaaa', name: 'new' };
+  const next: PersistedTab = {
+    id: '0',
+    kind: 'terminal',
+    name: 'new',
+    gen: 'aaaaaaaa',
+    command: 'tmux attach',
+  };
 
   it('round-trips the new terminal that waits for the id of a closing one', () => {
     const { dir, store } = open();

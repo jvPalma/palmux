@@ -17,6 +17,9 @@ import { closeManyMessage } from './close-many';
 /** Per-device collapsed-group ids (view-only state; the model is server-owned). */
 const COLLAPSED_KEY = 'palmux-collapsed-groups';
 
+/** The window's one way to kill a tab, as it was listed when the user was asked about it. */
+export type SendKill = (tab: Pick<TabMeta, 'id' | 'kind' | 'nonce'>) => void;
+
 interface UseTabGroupsOptions {
   /** Reactive — the auto-expand effect keys on these (every path that lands on a tab). */
   tabs: TabMeta[];
@@ -45,11 +48,7 @@ interface UseTabGroupsOptions {
   fullTabsRef?: MutableRefObject<TabMeta[]>;
   dirtyRef: MutableRefObject<{ [id: string]: boolean }>;
   wsRef: MutableRefObject<WsClient | null>;
-  /**
-   * The window's one way to kill a tab: what it holds for that tab goes with the kill. `nonce` is the
-   * terminal the user was asked about.
-   */
-  sendKill: (id: string, nonce: string | undefined) => void;
+  sendKill: SendKill;
   showToast: (msg: string) => void;
 }
 
@@ -226,7 +225,7 @@ export function useTabGroups({
         `Close all ${members.length} tabs in this group?`,
       );
       if (!message || !window.confirm(message)) return;
-      for (const t of members) sendKill(t.id, t.nonce);
+      members.forEach(sendKill);
     },
     [tabsRef, dirtyRef, sendKill],
   );

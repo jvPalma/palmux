@@ -404,6 +404,10 @@ describe('agents in a terminal', () => {
     registry.kill('0');
     const { gen } = await terminal('0');
     expect(await listed()).toEqual([]);
+    const named = async (nonce: string) =>
+      (await get(`/agent/sessions?tab=0&nonce=${nonce}`, COOKIE)).json<unknown>();
+    expect(await named(zero.gen)).toEqual({ error: 'another terminal' });
+    expect(await named(gen)).toEqual({ sessions: [] });
     await vi.waitFor(() => expect(app.tab('0')?.nonce).toBe(gen));
     expect(app.tab('0')).not.toHaveProperty('attention');
   });

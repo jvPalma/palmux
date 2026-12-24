@@ -6,7 +6,14 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createRef, useEffect, type ComponentProps, type ReactElement } from 'react';
+import {
+  createRef,
+  useCallback,
+  useEffect,
+  useRef,
+  type ComponentProps,
+  type ReactElement,
+} from 'react';
 import { flushSync } from 'react-dom';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -16,6 +23,7 @@ import {
   type AgentSessionInfo,
   type CliGoto,
   type CliResultEntry,
+  type ServerMessage,
   type ShownTab,
 } from '@palmux/shared';
 import { hasGoto, resetEditorGoto, takeGoto } from './panes/editor-goto';
@@ -24,16 +32,27 @@ import { App, shouldRestoreKeyboard, type DrawerCloseOptions } from './App';
 import { GROUP_DND_TYPE, TAB_DIRTY_DND_TYPE, TAB_DND_TYPE } from './session/SessionTabs';
 import { session as agentSession } from './agent/agent-test-support';
 import { readDraft, resetDrafts } from './agent/chat-drafts';
-import { followSessions, resetShown } from './agent/shown-session';
+import { followSessions, messageOf, resetShown } from './agent/shown-session';
 import { onTabFocusRequest, resetTabFocus, takeTabFocus } from './session/tab-focus';
 import type { SessionDrawer as SessionDrawerComponent } from './session/SessionDrawer';
 import { DOCK_SETTLE_MS } from './session/DockPanel';
 import type { DrawerDrop } from './session/drawer-tree';
 import type { CreateSpec } from './panes/DashboardBody';
 import type { PaneApi, SlotId, SplitRegistry } from './session/SplitFocusContext';
+import { sameTerminal, type Destination, type TerminalRef } from './session/destination';
 import { registerReview, resetReviewRegistry, type ReviewApi } from './review/review-registry';
 import { commentsStore } from './review/use-comments';
 import { scmStatusStore } from './scm/status-store';
+import {
+  cancelCreation,
+  creationOf,
+  endCreation,
+  leaveCreation,
+  resetCreations,
+  startCreation,
+} from './terminal/creating';
+import type { AskedTerminal } from './terminal/TerminalPane';
+import type { WsClient } from './lib/ws';
 import { useFileUpload } from './terminal/useFileUpload';
 import { Icon } from './ui/icons';
 import { DEFAULTS, type ClientSettings } from './settings/settings';
@@ -214,15 +233,34 @@ const paneApiFake = vi.hoisted(() => ({
   refits: 0,
   /** Every string a shared input surface sent the pane, typed or pasted: what reaches the PTY. */
   typed: [] as string[],
+  /** The panes (by slot) text was pasted into. */
+  pastedInto: [] as string[],
   /** The panes (by slot) a picker was opened on: which terminal an Upload reached. */
   pickers: [] as string[],
   /** How many times a pane was asked to re-rasterise its glyphs. */
   fontRefreshes: 0,
 }));
-const UploadingPaneApi = (p: { registry: SplitRegistry; slot: SlotId; sessionId: string }) => {
+const UploadingPaneApi = (p: {
+  registry: SplitRegistry;
+  slot: SlotId;
+  sessionId: string;
+  chatOn: boolean;
+}) => {
+  const terminalRef = useRef<TerminalRef>({ id: p.sessionId, nonce: undefined });
+  if (terminalRef.current.id !== p.sessionId)
+    terminalRef.current = { id: p.sessionId, nonce: undefined };
+  const chatOnRef = useRef(p.chatOn);
+  chatOnRef.current = p.chatOn;
+  const destination = useCallback(
+    (): Destination => ({
+      terminal: terminalRef.current,
+      message: chatOnRef.current ? messageOf(terminalRef.current.id) : null,
+    }),
+    [],
+  );
   const { openPicker, openImagePicker } = useFileUpload({
     sendToPty: () => true,
-    sessionId: p.sessionId,
+    destination,
     maxBytes: 0,
     wrapRef: createRef<HTMLElement>(),
   });
@@ -233,7 +271,11 @@ const UploadingPaneApi = (p: { registry: SplitRegistry; slot: SlotId; sessionId:
         paneApiFake.typed.push(t);
         return true;
       },
-      paste: (t) => {
+      destination,
+      paste: (t, to = destination()) => {
+        if (to.message) return to.message(t);
+        if (!sameTerminal(to.terminal, terminalRef.current)) return false;
+        paneApiFake.pastedInto.push(p.slot);
         paneApiFake.typed.push(t);
         return true;
       },
@@ -258,7 +300,7 @@ const UploadingPaneApi = (p: { registry: SplitRegistry; slot: SlotId; sessionId:
       container: () => null,
     };
     return p.registry.register(p.slot, api);
-  }, [p.registry, p.slot, openPicker, openImagePicker]);
+  }, [p.registry, p.slot, destination, openPicker, openImagePicker]);
   return null;
 };
 
@@ -271,10 +313,63 @@ const cliPane = vi.hoisted(() => ({
   } | null,
 }));
 
-// The pending tmux targets, through the callback the latest rendered terminal pane was handed.
-const tmuxPane = vi.hoisted(() => ({
-  take: null as ((id: string, peek?: 'peek') => string | null | undefined) | null,
+// What App holds of the terminals it asked for, through the callback the latest pane was handed.
+const askedPane = vi.hoisted(() => ({
+  read: null as ((id: string) => AskedTerminal | undefined) | null,
 }));
+/** The tmux session a new terminal is to open in: undefined for none. */
+const target = (id: string) => askedPane.read!(id)?.tmux;
+
+// The connections that are to create a terminal, by tab: the real pane opens one as it is drawn on a tab
+// that nothing has named, and leaves it behind as it goes to another (`terminal/creating.ts`).
+interface CreatingConnection {
+  hear: (msg: ServerMessage) => void;
+  isClosed: boolean;
+}
+const connections = vi.hoisted(() => ({
+  byTab: new Map<string, CreatingConnection>(),
+  /** False plays a pane that is not ready to open one. */
+  open: true,
+}));
+type PaneConnectionProps = {
+  sessionId: string;
+  nonce: string | undefined;
+  asked: ((id: string) => AskedTerminal | undefined) | undefined;
+  onAttached: ((id: string, nonce: string | null) => void) | undefined;
+  onIdTaken: ((id: string) => void) | undefined;
+};
+const usePaneConnection = (props: PaneConnectionProps) => {
+  const { sessionId } = props;
+  const latest = useRef(props);
+  latest.current = props;
+  useEffect(() => {
+    const { nonce, asked } = latest.current;
+    const isNamed = (nonce ?? asked?.(sessionId)?.nonce) !== undefined;
+    if (!connections.open || isNamed || creationOf(sessionId)) return;
+    const connection: CreatingConnection = { hear: () => {}, isClosed: false };
+    connections.byTab.set(sessionId, connection);
+    const ws = {
+      onOpen: () => {},
+      onClose: () => {},
+      onBinary: () => {},
+      onMessage: (handler: CreatingConnection['hear']) => void (connection.hear = handler),
+      nameTerminal: () => {},
+      destroy: () => void (connection.isClosed = true),
+    };
+    startCreation({ terminal: { id: sessionId, nonce: undefined }, ws: ws as unknown as WsClient });
+  }, [sessionId]);
+  useEffect(
+    () => () =>
+      leaveCreation(sessionId, {
+        onNamed: (nonce) => {
+          latest.current.onAttached?.(sessionId, nonce ?? null);
+          latest.current.onAttached?.(sessionId, null);
+        },
+        onTaken: () => latest.current.onIdTaken?.(sessionId),
+      }),
+    [sessionId],
+  );
+};
 
 // What the real pane calls as its end card goes up and away, from the latest pane rendered.
 const endCardPane = vi.hoisted(() => ({
@@ -307,7 +402,7 @@ vi.mock('./terminal/TerminalPane', () => ({
     onCliOpen: (paths: string[], goto?: CliGoto[]) => CliResultEntry[];
     onCliGit: (repo: string) => { results: CliResultEntry[]; note?: string };
     onCliWeb: (url: string) => CliResultEntry;
-    takeSpawnTmux?: (id: string, peek?: 'peek') => string | null | undefined;
+    askedTerminal?: (id: string) => AskedTerminal | undefined;
     resizePaused: boolean;
     chatOn?: boolean;
     onEndCard?: (sessionId: string, shown: boolean) => void;
@@ -315,10 +410,23 @@ vi.mock('./terminal/TerminalPane', () => ({
     onIdTaken?: (sessionId: string) => void;
     onAttached?: (sessionId: string, nonce: string | null) => void;
   }) => {
-    tmuxPane.take = p.takeSpawnTmux ?? null;
+    usePaneConnection({
+      sessionId: p.sessionId,
+      nonce: p.nonce,
+      asked: p.askedTerminal,
+      onAttached: p.onAttached,
+      onIdTaken: p.onIdTaken,
+    });
+    askedPane.read = p.askedTerminal ?? null;
     endCardPane.report = p.onEndCard;
-    takenPane.report = p.onIdTaken;
-    attachedPane.report = p.onAttached;
+    takenPane.report = (id) => {
+      cancelCreation(id);
+      p.onIdTaken?.(id);
+    };
+    attachedPane.report = (id, nonce) => {
+      if (nonce !== null) endCreation(id);
+      p.onAttached?.(id, nonce);
+    };
     // What the real pane calls when its data socket delivers `cliOpen` / `cliGit` / `cliWeb`.
     cliPane.props = { onCliOpen: p.onCliOpen, onCliGit: p.onCliGit, onCliWeb: p.onCliWeb };
     return (
@@ -338,7 +446,12 @@ vi.mock('./terminal/TerminalPane', () => ({
         onMouseDown={() => p.onFocusRequest(p.slot as never)}
       >
         {paneApiFake.enabled && (
-          <UploadingPaneApi registry={p.registry} slot={p.slot} sessionId={p.sessionId} />
+          <UploadingPaneApi
+            registry={p.registry}
+            slot={p.slot}
+            sessionId={p.sessionId}
+            chatOn={p.chatOn === true}
+          />
         )}
       </div>
     );
@@ -347,8 +460,8 @@ vi.mock('./terminal/TerminalPane', () => ({
 
 // The chat over a terminal: the real one asks the server for that terminal's sessions every second.
 vi.mock('./agent/ChatView', () => ({
-  ChatView: ({ tabId, onOpenTerminal }: { tabId: string; onOpenTerminal: () => void }) => (
-    <button data-testid={`chat-${tabId}`} onClick={onOpenTerminal} />
+  ChatView: (p: { tabId: string; nonce?: string; onOpenTerminal: () => void }) => (
+    <button data-testid={`chat-${p.tabId}`} data-nonce={p.nonce} onClick={p.onOpenTerminal} />
   ),
 }));
 
@@ -516,6 +629,8 @@ vi.mock('./terminal/download', async (orig) => ({
 // transcription without a microphone.
 const dictationSpy = vi.hoisted(() => ({
   params: null as null | Parameters<typeof import('./dictation/useDictation').useDictation>[0],
+  /** What App answered when the latest recording was asked for, which comes back with its words. */
+  begun: undefined as unknown,
 }));
 vi.mock('./dictation/useDictation', async (orig) => {
   const real = await orig<typeof import('./dictation/useDictation')>();
@@ -523,7 +638,8 @@ vi.mock('./dictation/useDictation', async (orig) => {
     ...real,
     useDictation: (params: Parameters<typeof real.useDictation>[0]) => {
       dictationSpy.params = params;
-      return real.useDictation(params);
+      const begin = () => (dictationSpy.begun = params.begin?.());
+      return real.useDictation({ ...params, begin });
     },
   };
 });
@@ -616,6 +732,9 @@ beforeEach(() => {
   sessionStorage.clear();
   localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode: 'off' }));
   history.replaceState(null, '', '/0');
+  resetCreations();
+  connections.byTab.clear();
+  connections.open = true;
 });
 
 const setup = (ids: string[] = ['0', '1', '2']) => {
@@ -1971,7 +2090,17 @@ describe('a close names the terminal the question was about', () => {
 
   it.each([
     ['its close button', close, ['1']],
+    [
+      'the middle button',
+      () =>
+        fireEvent(
+          screen.getByTestId('session-tab-1'),
+          new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }),
+        ),
+      ['1'],
+    ],
     ['Cmd+W', () => fireEvent.keyDown(document.body, { key: 'w', metaKey: true }), ['0']],
+    ['Close in the sidebar', () => menu('sidebar-tab-1', 'menu-close'), ['1']],
     ['Close other tabs', () => menu('session-tab-0', 'menu-close-others'), ['1', '2']],
     ['Close tabs to the right', () => menu('session-tab-1', 'menu-close-right'), ['2']],
     ['its group’s Close all', () => menu('group-chip-gaa111', 'group-menu-close-all'), ['1', '2']],
@@ -1986,6 +2115,44 @@ describe('a close names the terminal the question was about', () => {
     act(() => drawer().onKill('1'));
     expect(server().kills).toEqual([{ id: '1', nonce: 'old-1' }]);
   });
+
+  it('with the tab sheet', () => {
+    open('old', 'on');
+    act(() => drawer().onTabMenu('1'));
+    tapPress(screen.getByTestId('sheet-close-tab'));
+    expect(server().kills).toEqual([{ id: '1', nonce: 'old-1' }]);
+  });
+
+  // The server closes no terminal for a kill that names none.
+  it.each([
+    ['alone', close],
+    ['with others', () => menu('session-tab-0', 'menu-close-others')],
+    ['with its group', () => menu('group-chip-gaa111', 'group-menu-close-all')],
+  ])(
+    'names none for an editor closed %s, whose id is a terminal by the answer',
+    (_label, press) => {
+      const tabs = (one: { kind: string; nonce?: string }) => ({
+        type: 'sessions',
+        tabs: [
+          { id: '0', kind: 'terminal', nonce: 'old-0' },
+          { id: '1', groupId: 'gaa111', ...one },
+        ],
+        groups: [{ id: 'gaa111', color: 'blue' }],
+      });
+      localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode: 'off' }));
+      render(<App />);
+      send(tabs({ kind: 'editor' }));
+      act(() => paneHost.onDirtyChange!('1', true));
+      vi.spyOn(window, 'confirm').mockImplementation(() => {
+        server().handler!(tabs({ kind: 'terminal', nonce: 'new-1' }));
+        return true;
+      });
+      press();
+      expect(server().kills).toEqual([{ id: '1' }]);
+      clickTab('1');
+      expect(panes()).toEqual([{ slot: 'p0', session: '1', focused: false }]);
+    },
+  );
 
   it('by its id alone while the list does not say which one it is', () => {
     open(undefined);
@@ -2027,7 +2194,7 @@ describe('[+] opens the container', () => {
 
 // ── Tab grouping (App wiring: group ops, collapse guard, auto-expand, drag) ──
 const sendGroups = (
-  tabs: Array<{ id: string; kind?: string; groupId?: string }>,
+  tabs: Array<{ id: string; kind?: string; groupId?: string; nonce?: string }>,
   groups: Array<{ id: string; color: string; name?: string }>,
 ) =>
   send({
@@ -7998,6 +8165,35 @@ describe('the extra-keys bar over an editor tab', () => {
     expect(paneApiFake.typed).toEqual([]);
   });
 
+  // The tab under the finger can go, closed from another device.
+  it.each([
+    ['a terminal, over the next one', '0', ['0', '4'], '4'],
+    ['a terminal, over an editor', '0', ['0', '1'], '1'],
+    ['an editor, over the next one', '1', ['1', '2'], '2'],
+    ['an editor, over a terminal', '1', ['1', '0'], '0'],
+  ])('is for nobody when it was pressed over %s', (_label, from, [first, second], to) => {
+    const kinds = { '0': 'terminal', '4': 'terminal' } as Record<string, string>;
+    const tabOf = (id: string) => ({ id, kind: kinds[id] ?? 'editor', url: `/docs/${id}.md` });
+    const editors = [editor(), editor()];
+    editors.forEach(({ api }, i) => registerEditor(String(i + 1), api));
+    send({ type: 'sessions', tabs: [tabOf(first!), tabOf(second!)] });
+    act(() => drawer().onSwitch(from));
+    const key = screen.getByTestId('extra-key-/');
+    const at = { pointerId: 1, pointerType: 'touch', clientX: 100, clientY: 100 };
+    const pressed = () => [paneApiFake.typed, ...editors.map(({ keys }) => keys)].flat();
+
+    fireEvent.pointerDown(key, at);
+    send({ type: 'sessions', tabs: [tabOf(first!), { ...tabOf(second!), name: 'renamed' }] });
+    fireEvent.pointerUp(key, at);
+    expect(pressed()).toEqual(['/']);
+
+    fireEvent.pointerDown(key, at);
+    send({ type: 'sessions', tabs: [tabOf(second!)] });
+    expect(drawer().current).toBe(to);
+    fireEvent.pointerUp(key, at);
+    expect(pressed()).toEqual(['/']);
+  });
+
   it('never sends a macro anywhere but a terminal', () => {
     tap('CTRL b');
     expect(paneApiFake.typed).toEqual(['\x02']);
@@ -8005,6 +8201,42 @@ describe('the extra-keys bar over an editor tab', () => {
     act(() => drawer().onSwitch('1'));
     tap('CTRL b');
     expect(paneApiFake.typed).toEqual(['\x02']);
+  });
+});
+
+// What only App can say of `#mobile-kbd`: which terminal is on screen, and what its own handler of the
+// chord has left to the shell.
+describe('the phone’s keyboard over a terminal', () => {
+  const compose = (type: 'start' | 'update' | 'end', data: string) => {
+    const event = new Event(`composition${type}`, { bubbles: true });
+    Object.defineProperty(event, 'data', { value: data });
+    act(() => void keyboardTextarea().dispatchEvent(event));
+  };
+  beforeEach(() => {
+    localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode: 'on' }));
+    paneApiFake.enabled = true;
+    paneApiFake.typed = [];
+    render(<App />);
+    broadcast(['0', '1']);
+  });
+  afterEach(() => {
+    paneApiFake.enabled = false;
+    localStorage.clear();
+  });
+
+  it('corrects no word in another one than it was typed in', () => {
+    act(() => drawer().onSwitch('0'));
+    compose('start', '');
+    compose('update', 'teh');
+    broadcast(['1']); // closed from another device
+    compose('end', 'the');
+    expect(paneApiFake.typed).toEqual(['teh']);
+  });
+
+  it('erases a word with Ctrl+W, which closes nothing', () => {
+    fireEvent.keyDown(keyboardTextarea(), { key: 'w', code: 'KeyW', ctrlKey: true });
+    expect(paneApiFake.typed).toEqual(['\x17']);
+    expect(server().killed).toEqual([]);
   });
 });
 
@@ -10939,12 +11171,11 @@ describe('a chosen tab takes the keyboard', () => {
   });
 });
 
-// A terminal chosen "open in tmux <name>": App holds the name until the pane says the shell started,
-// because a spawn that fails is tried again by the pane's Reconnect (see `TerminalPane.spawn.test`).
+// A terminal chosen "open in tmux <name>": App holds the name until the server has made the terminal, and
+// from then on the server does.
 describe('the tmux target of a new terminal', () => {
-  const peek = (id: string) => tmuxPane.take!(id, 'peek');
   beforeEach(() => {
-    tmuxPane.take = null;
+    askedPane.read = null;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) => ({
@@ -10962,108 +11193,82 @@ describe('the tmux target of a new terminal', () => {
     tapPress(await screen.findByTestId('dash-tmux-build'));
   };
 
-  it('is held while the terminal is unlisted and listed, until the pane takes it', async () => {
+  const list = (nonce: string) =>
+    send({
+      type: 'sessions',
+      tabs: [
+        { id: '0', kind: 'terminal' },
+        { id: '1', kind: 'terminal', nonce },
+      ],
+    });
+
+  it('is held until the server has made the terminal, whatever the list has under the id', async () => {
     setup(['0']);
     await chooseTmux();
     expect(active()).toBe('1');
     broadcast(['0']); // a title change, before the attach has created the terminal
-    broadcast(['0', '1']);
-    expect(peek('1')).toBe('build');
-    expect(peek('1')).toBe('build');
-    expect(tmuxPane.take!('1')).toBe('build');
-    expect(peek('1')).toBeUndefined();
+    list('bbbb'); // another window's
+    expect(target('1')).toBe('build');
+    act(() => attachedPane.report!('1', 'aaaa'));
+    expect(target('1')).toBeUndefined();
   });
 
-  // A close in another window and a shell's exit end the same way.
-  it('goes with the tab when it leaves the list', async () => {
+  // What has the id by then is another window's terminal, and opening it would run this one's command.
+  it('goes with the id that is refused while another tab is shown', async () => {
     setup(['0']);
     await chooseTmux();
-    broadcast(['0', '1']);
-    broadcast(['0']);
-    expect(peek('1')).toBeUndefined();
+    clickTab('0');
+    act(() => connections.byTab.get('1')!.hear({ type: 'idTaken' }));
+    expect(target('1')).toBeUndefined();
+    list('bbbb');
+    clickTab('1');
+    expect(target('1')).toBeUndefined();
   });
 
-  // No broadcast is needed: the one that shows the id again can be of another terminal already.
-  describe('when this window closes the tab', () => {
-    let confirm: MockInstance<typeof window.confirm>;
-    beforeEach(async () => {
-      confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
-      setup(['0']);
-      await chooseTmux();
-      // Listed in a group of one, so that the group's Close all closes this tab alone.
-      sendGroups([{ id: '0' }, { id: '1', groupId: 'gaa111' }], [{ id: 'gaa111', color: 'blue' }]);
+  /** The phone's way to a new tab. */
+  const create = (spec: CreateSpec) => {
+    act(() => drawer().onCreate());
+    const chooser = drawer().newTabContent as ReactElement<{ onCreate: (s: CreateSpec) => void }>;
+    act(() => chooser.props.onCreate(spec));
+  };
+
+  it('stays with a terminal that has the id of an editor by the time its close is confirmed', () => {
+    localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode: 'on' }));
+    setup(['0']);
+    send({
+      type: 'sessions',
+      tabs: [
+        { id: '0', kind: 'terminal' },
+        { id: '1', kind: 'editor' },
+      ],
     });
-    afterEach(() => confirm.mockRestore());
-
-    const closeOne = () => fireEvent.pointerDown(screen.getByTestId('tab-close-1'), { button: 0 });
-    const closeOthers = () => {
-      fireEvent.contextMenu(screen.getByTestId('session-tab-0'));
-      fireEvent.click(screen.getByTestId('menu-close-others'));
-    };
-    const closeGroup = () => {
-      fireEvent.contextMenu(screen.getByTestId('group-chip-gaa111'));
-      fireEvent.click(screen.getByTestId('group-menu-close-all'));
-    };
-
-    it.each([
-      ['alone', closeOne],
-      ['with others', closeOthers],
-      ['with its group', closeGroup],
-    ])('goes at once with a tab closed %s', (_label, close) => {
-      close();
-      expect(server().killed).toEqual(['1']);
-      expect(peek('1')).toBeUndefined();
-      // Another terminal has the id before this window hears a list without it.
-      broadcast(['0', '1']);
-      expect(peek('1')).toBeUndefined();
-    });
-
-    // A server that is reconnecting to its shells refuses the close by ending the connection.
-    it('is back once the connection was lost, unless the tab has left the list', () => {
-      closeOne();
-      const reopen = () => act(() => server().openHandler!());
-      reopen();
-      expect(peek('1')).toBe('build');
-      closeOne();
-      expect(peek('1')).toBeUndefined();
+    act(() => paneHost.onDirtyChange!('1', true));
+    const confirm = vi.spyOn(window, 'confirm').mockImplementation(() => {
       broadcast(['0']);
-      reopen();
-      expect(peek('1')).toBeUndefined();
+      create({ kind: 'terminal', tmux: 'build' });
+      return true;
     });
-
-    it.each([
-      ['alone', closeOne],
-      ['with others', closeOthers],
-      ['with its group', closeGroup],
-    ])('stays with a tab whose close %s was cancelled or never sent', (_label, close) => {
-      confirm.mockReturnValueOnce(false);
-      close();
-      expect(server().killed).toEqual([]);
-      expect(peek('1')).toBe('build');
-      server().open = false;
-      close();
-      expect(confirm).toHaveBeenCalledTimes(2);
-      expect(peek('1')).toBe('build');
-    });
+    drawer().onKill('1');
+    confirm.mockRestore();
+    expect(server().kills).toEqual([{ id: '1' }]);
+    expect(active()).toBe('1');
+    expect(target('1')).toBe('build');
   });
 
   // Only the phone can free the id of a terminal the server never listed: it keeps no pane for a
   // tab it does not show.
   it('does not pass to a plain terminal that takes the same id', () => {
     localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode: 'on' }));
+    connections.open = false;
     setup(['0']);
-    const create = (spec: CreateSpec) => {
-      act(() => drawer().onCreate());
-      const chooser = drawer().newTabContent as ReactElement<{ onCreate: (s: CreateSpec) => void }>;
-      act(() => chooser.props.onCreate(spec));
-    };
     create({ kind: 'terminal', tmux: 'build' });
     expect(active()).toBe('1');
-    expect(peek('1')).toBe('build');
+    expect(target('1')).toBe('build');
     act(() => drawer().onSwitch('0'));
+    broadcast(['0']);
     create({ kind: 'terminal' });
     expect(active()).toBe('1');
-    expect(peek('1')).toBeUndefined();
+    expect(target('1')).toBeUndefined();
   });
 });
 
@@ -11071,7 +11276,9 @@ describe('the tmux target of a new terminal', () => {
 // gives the id to one and refuses the other, whose user still wants a terminal.
 describe('a new terminal whose id another window took', () => {
   const taken = (id: string) => act(() => takenPane.report!(id));
-  const opens = (id: string) => act(() => tmuxPane.take!(id, 'peek'));
+  /** The server says which terminal it made, on the connection a pane left behind on tab `id`. */
+  const answer = (id: string, nonce: string) =>
+    act(() => connections.byTab.get(id)!.hear({ type: 'opened', nonce }));
   const chord = () =>
     fireEvent.keyDown(window, { key: 'n', ctrlKey: true, altKey: true, shiftKey: true });
   const nonceOf = (pane: string) => screen.getByTestId(`term-pane-${pane}`).dataset['nonce'];
@@ -11139,8 +11346,8 @@ describe('a new terminal whose id another window took', () => {
     fireEvent.pointerDown(stripOf('p0').getByTestId('session-new'), { button: 0 });
     tapPress(await screen.findByTestId('dash-tmux-build'));
     taken('1');
-    expect(tmuxPane.take!('2', 'peek')).toBe('build');
-    expect(tmuxPane.take!('1', 'peek')).toBeUndefined();
+    expect(target('2')).toBe('build');
+    expect(target('1')).toBeUndefined();
   });
 
   it('gets it in the pane that asked, also when another pane has the focus by then', () => {
@@ -11165,20 +11372,23 @@ describe('a new terminal whose id another window took', () => {
     expect(active()).toBe('1');
     taken('1');
     expect(active()).toBe('2');
-    expect(tmuxPane.take!('2', 'peek')).toBe('build');
+    expect(target('2')).toBe('build');
     broadcast(['0', '1']);
     expect(active()).toBe('2');
     broadcast(['0', '1', '2']);
     expect(active()).toBe('2');
   });
 
-  // Listed under another window the tab leaves this one, and its pane with it.
+  // Listed under another window the tab leaves this one, and its pane with it. A connection that still
+  // asks for it would make the terminal after all, once the id is free again.
   it('gets it when the list says the id is a terminal of another window', () => {
     setup(['0']);
     chord();
     list({ id: '0' }, { id: '1', window: 'wabcdefgh01' });
     expect(active()).toBe('2');
     expect(strips()[0]!.tabs).toEqual(['0', '2']);
+    expect(connections.byTab.get('1')!.isClosed).toBe(true);
+    expect(connections.byTab.get('2')!.isClosed).toBe(false);
   });
 
   // The id went to an editor or a web tab, which no attach can tell apart from a terminal in time: the
@@ -11200,15 +11410,14 @@ describe('a new terminal whose id another window took', () => {
       fireEvent.pointerDown(stripOf('p0').getByTestId('session-new'), { button: 0 });
       tapPress(await screen.findByTestId('dash-tmux-build'));
       expect(active()).toBe('1');
-      opens('1'); // its connection opens, and is not answered yet
       send(sessions(LISTED));
       expect(panes()).toEqual([{ slot: 'p0', session: '2', focused: false }]);
       expect(screen.getByTestId('term-pane-p0')).toBe(pane);
-      expect(tmuxPane.take!('2', 'peek')).toBe('build');
-      expect(tmuxPane.take!('1', 'peek')).toBeUndefined();
+      expect(target('2')).toBe('build');
+      expect(target('1')).toBeUndefined();
+      expect(connections.byTab.get('1')!.isClosed).toBe(true);
       expect(takeTabFocus('2')).toBe(true);
       expect(strips()[0]!.tabs).toEqual(['0', '1', '2']);
-      taken('1'); // the refusal of the first connection, late
       send(sessions([...LISTED, { id: '2', kind: 'terminal', nonce: 'aaaa' }]));
       expect(active()).toBe('2');
       expect(strips()).toEqual([{ pane: 'p0', tabs: ['0', '1', '2'], focused: true }]);
@@ -11252,10 +11461,9 @@ describe('a new terminal whose id another window took', () => {
       act(() => drawer().onCreate());
       const chooser = drawer().newTabContent as ReactElement<{ onCreate: (s: CreateSpec) => void }>;
       act(() => chooser.props.onCreate({ kind: 'terminal', tmux: 'build' }));
-      opens('1');
       send(sessions([{ id: '0', kind: 'terminal' }, other]));
       expect(active()).toBe('2');
-      expect(tmuxPane.take!('2', 'peek')).toBe('build');
+      expect(target('2')).toBe('build');
     });
 
     // From then on the terminal was there, and what the list says is what became of it.
@@ -11271,7 +11479,6 @@ describe('a new terminal whose id another window took', () => {
     ])('gets none once %s', (_label, created) => {
       setup(['0']);
       chord();
-      opens('1');
       created();
       send(sessions(LISTED));
       expect(active()).toBe('0');
@@ -11295,13 +11502,284 @@ describe('a new terminal whose id another window took', () => {
     chord();
     list({ id: '0' }, { id: '1', nonce: 'bbbb' });
     expect(nonceOf('p0')).toBeUndefined();
-    opens('1');
+    // Not when the pane comes back to it either: only its own connection says which one it got.
+    clickTab('0');
     list({ id: '0' }, { id: '1', nonce: 'bbbb' });
-    expect(nonceOf('p0')).toBe('bbbb');
+    clickTab('1');
+    expect(nonceOf('p0')).toBeUndefined();
+    act(() => attachedPane.report!('1', 'aaaa'));
+    expect(nonceOf('p0')).toBe('aaaa');
     // One this window did not create is named at once.
-    list({ id: '0' }, { id: '1', nonce: 'bbbb' }, { id: '2', nonce: 'cccc' });
+    list({ id: '0' }, { id: '1', nonce: 'aaaa' }, { id: '2', nonce: 'cccc' });
     clickTab('2');
     expect(nonceOf('p0')).toBe('cccc');
+  });
+
+  // Two connections, and the pane's own can be the first to be heard.
+  describe('named by its own connection before a list has it', () => {
+    const named = () => {
+      setup(['0']);
+      chord();
+      act(() => attachedPane.report!('1', 'aaaa'));
+    };
+
+    it('is attached to by that name from then on', () => {
+      named();
+      expect(nonceOf('p0')).toBe('aaaa');
+      act(() => attachedPane.report!('1', null));
+      list({ id: '0' });
+      expect(nonceOf('p0')).toBe('aaaa');
+      list({ id: '0' }, { id: '1', nonce: 'aaaa' });
+      expect(nonceOf('p0')).toBe('aaaa');
+    });
+
+    it('is closed by it', () => {
+      named();
+      const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+      fireEvent.pointerDown(screen.getByTestId('tab-close-1'), { button: 0 });
+      confirm.mockRestore();
+      expect(server().kills).toEqual([{ id: '1', nonce: 'aaaa' }]);
+    });
+
+    it('is shown as chat and remembered by it', () => {
+      named();
+      fireEvent.keyDown(window, { key: 'a', ctrlKey: true, altKey: true });
+      expect(screen.getByTestId('chat-1').dataset['nonce']).toBe('aaaa');
+      expect(JSON.parse(localStorage.getItem('palmux-chat-tabs')!)).toEqual([
+        { id: '1', nonce: 'aaaa' },
+      ]);
+    });
+
+    it('gives way to what the list says of the id', () => {
+      named();
+      list({ id: '0' }, { id: '1', nonce: 'bbbb' });
+      expect(nonceOf('p0')).toBe('bbbb');
+    });
+
+    it('leaves no name behind for the next terminal with the id', () => {
+      localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode: 'on' }));
+      named();
+      act(() => drawer().onSwitch('0'));
+      list({ id: '0' });
+      chord();
+      expect(active()).toBe('1');
+      expect(nonceOf('p0')).toBeUndefined();
+    });
+  });
+
+  // A phone has no layout to keep the tab in while another one is shown.
+  describe('still being created when a phone shows another tab', () => {
+    const left = () => {
+      localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode: 'on' }));
+      setup(['0']);
+      chord();
+      act(() => drawer().onSwitch('0'));
+    };
+
+    it('is not taken for the terminal that a list has under its id', () => {
+      left();
+      list({ id: '0' });
+      list({ id: '0' }, { id: '1', nonce: 'bbbb' });
+      act(() => drawer().onSwitch('1'));
+      expect(nonceOf('p0')).toBeUndefined();
+      answer('1', 'aaaa');
+      expect(nonceOf('p0')).toBe('aaaa');
+    });
+
+    it('keeps its id from the next new terminal', () => {
+      left();
+      list({ id: '0' });
+      chord();
+      expect(active()).toBe('2');
+    });
+  });
+
+  it('is not moved to another window before the server has said which one it is', () => {
+    render(<App />);
+    send({
+      type: 'ready',
+      maxUploadBytes: 1024,
+      webApps: [],
+      detachedWindows: true,
+    });
+    list({ id: '0' });
+    chord();
+    list({ id: '0' }, { id: '1', nonce: 'bbbb' });
+    const open = vi.spyOn(window, 'open').mockReturnValue({} as Window);
+    fireEvent.contextMenu(screen.getByTestId('session-tab-1'));
+    fireEvent.click(screen.getByTestId('menu-popout'));
+    expect(server().moves).toEqual([]);
+    expect(open).not.toHaveBeenCalled();
+    expect(screen.getByText('Wait for the terminal to start')).toBeTruthy();
+    open.mockRestore();
+  });
+
+  describe('closed before the server has said which one it is', () => {
+    const G = { id: 'gaa111', color: 'blue' };
+    const attached = (id: string, nonce: string) => act(() => attachedPane.report!(id, nonce));
+    const closeOne = () => fireEvent.pointerDown(screen.getByTestId('tab-close-1'), { button: 0 });
+    const menu = (on: string, item: string) => {
+      fireEvent.contextMenu(screen.getByTestId(on));
+      fireEvent.click(screen.getByTestId(item));
+    };
+    const CLOSES: Array<[string, () => void]> = [
+      ['alone', closeOne],
+      ['with others', () => menu('session-tab-0', 'menu-close-others')],
+      ['with its group', () => menu('group-chip-gaa111', 'group-menu-close-all')],
+    ];
+    /** The other window's terminal is listed under the id this window's was to get. */
+    const listTheirs = () =>
+      sendGroups([{ id: '0' }, { id: '1', nonce: 'bbbb', groupId: G.id }], [G]);
+    let confirm: MockInstance<typeof window.confirm>;
+    beforeEach(() => {
+      confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    });
+    afterEach(() => confirm.mockRestore());
+
+    it.each(CLOSES)('goes, closed %s, once it is known, by its own name', (_label, close) => {
+      setup(['0']);
+      chord();
+      listTheirs();
+      close();
+      expect(server().kills).toEqual([]);
+      expect(active()).toBe('1');
+      attached('1', 'aaaa');
+      expect(server().kills).toEqual([{ id: '1', nonce: 'aaaa' }]);
+    });
+
+    it.each(CLOSES)('goes from here alone, closed %s, when the id is refused', (_label, close) => {
+      setup(['0']);
+      chord();
+      listTheirs();
+      close();
+      taken('1');
+      expect(server().kills).toEqual([]);
+      expect(active()).toBe('0');
+      expect(strips()[0]!.tabs).toEqual(['0', '1']);
+      // Theirs is a tab like any other, and is closed as one.
+      closeOne();
+      expect(server().kills).toEqual([{ id: '1', nonce: 'bbbb' }]);
+    });
+
+    it.each([
+      ['desktop', 'off', closeOne],
+      ['phone', 'on', () => act(() => drawer().onKill('1'))],
+    ])('leaves nothing when the list never had the id, on a %s', (_label, mobileMode, close) => {
+      localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode }));
+      setup(['0']);
+      chord();
+      expect(active()).toBe('1');
+      close();
+      taken('1');
+      expect(server().kills).toEqual([]);
+      expect(active()).toBe('0');
+      broadcast(['0']);
+      expect(active()).toBe('0');
+    });
+
+    it.each([
+      [
+        'desktop',
+        'off',
+        () => fireEvent.pointerDown(screen.getByTestId('tab-close-0'), { button: 0 }),
+      ],
+      ['phone', 'on', () => act(() => drawer().onKill('0'))],
+    ])('leaves the New-tab page when it was the only tab, on a %s', (_label, mobileMode, close) => {
+      localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode }));
+      history.replaceState(null, '', '/');
+      setup([]);
+      tapPress(within(screen.getByTestId('newtab-page')).getByTestId('dash-new-terminal'));
+      expect(active()).toBe('0');
+      close();
+      taken('0');
+      expect(panes()).toEqual([]);
+      expect(screen.getByTestId('newtab-page')).toBeTruthy();
+      expect(server().kills).toEqual([]);
+    });
+
+    // No connection asks for it, so nothing will say whose it is.
+    it.each([
+      ['desktop', 'off', () => clickTab('0'), closeOne],
+      [
+        'phone',
+        'on',
+        () => act(() => drawer().onSwitch('0')),
+        () => act(() => drawer().onKill('1')),
+      ],
+    ])(
+      'goes from here at once when no pane was ready to ask for it, on a %s',
+      (_label, mobileMode, leave, close) => {
+        localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode }));
+        connections.open = false;
+        setup(['0']);
+        chord();
+        leave();
+        listTheirs();
+        close();
+        expect(server().kills).toEqual([]);
+        close();
+        expect(server().kills).toEqual([{ id: '1', nonce: 'bbbb' }]);
+      },
+    );
+
+    // The connection of a pane that went to another tab is heard to the end (`creating.ts`).
+    it.each([
+      ['desktop', 'off', () => clickTab('0'), closeOne],
+      [
+        'phone',
+        'on',
+        () => act(() => drawer().onSwitch('0')),
+        () => act(() => drawer().onKill('1')),
+      ],
+    ])(
+      'goes once it is known, though another tab is shown by then, on a %s',
+      (_label, mobileMode, leave, close) => {
+        localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode }));
+        setup(['0']);
+        chord();
+        leave();
+        listTheirs();
+        close();
+        expect(server().kills).toEqual([]);
+        answer('1', 'aaaa');
+        expect(server().kills).toEqual([{ id: '1', nonce: 'aaaa' }]);
+      },
+    );
+
+    it('goes so when an address asked for it', () => {
+      history.replaceState(null, '', '/1');
+      setup(['0']);
+      expect(active()).toBe('1');
+      closeOne();
+      expect(server().kills).toEqual([]);
+      attached('1', 'aaaa');
+      expect(server().kills).toEqual([{ id: '1', nonce: 'aaaa' }]);
+    });
+
+    it('goes from here alone when the list has another kind of tab under its id', () => {
+      setup(['0']);
+      chord();
+      closeOne();
+      send({
+        type: 'sessions',
+        tabs: [
+          { id: '0', kind: 'terminal' },
+          { id: '1', kind: 'editor' },
+        ],
+      });
+      expect(server().kills).toEqual([]);
+      expect(active()).toBe('0');
+      expect(strips()[0]!.tabs).toEqual(['0', '1']);
+    });
+
+    it('goes once an older server, which names none, lists it', () => {
+      setup(['0']);
+      chord();
+      closeOne();
+      expect(server().kills).toEqual([]);
+      broadcast(['0', '1']);
+      expect(server().kills).toEqual([{ id: '1' }]);
+    });
   });
 });
 
@@ -11309,7 +11787,7 @@ describe('a new terminal whose id another window took', () => {
 describe('what is dictated in a chat', () => {
   const claude = agentSession({ reg: 'r0', id: 'c0' });
   const dictate = () => fireEvent.keyDown(window, { key: 'd', ctrlKey: true, altKey: true });
-  const words = (text: string) => act(() => dictationSpy.params!.onText(text));
+  const words = (text: string) => act(() => dictationSpy.params!.onText(text, dictationSpy.begun));
   const showChat = () => {
     fireEvent.contextMenu(screen.getByTestId('session-tab-0'));
     fireEvent.click(screen.getByTestId('menu-chat'));
@@ -11366,6 +11844,149 @@ describe('what is dictated in a chat', () => {
     dictate();
     words('hello');
     expect(paneApiFake.typed).toEqual(['hello']);
+  });
+
+  it('is typed nowhere when the pane is on another terminal by the time the words come', () => {
+    setup(['0', '1']);
+    dictate();
+    clickTab('1');
+    words('hello');
+    expect(paneApiFake.typed).toEqual([]);
+    expect(screen.getByText('Session changed — saved to dictation history')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Open history' })).toBeTruthy();
+  });
+
+  it('is typed in the pane it was dictated at, though another has the focus by then', () => {
+    setup(['0', '1']);
+    dictate();
+    splitVia('1');
+    words('hello');
+    expect(paneApiFake.typed).toEqual(['hello']);
+  });
+
+  it('is kept in the history when there was no terminal to type into', () => {
+    setup(['0']);
+    broadcast([]);
+    dictate();
+    words('hello');
+    expect(screen.getByText('No focused terminal — saved to dictation history')).toBeTruthy();
+  });
+});
+
+// The view shows the app's one recorder, and is only one of the places it is started and stopped from.
+describe('what is dictated in the Dictation view', () => {
+  class FakeRecorder {
+    static isTypeSupported = () => true;
+    static made = 0;
+    state = 'inactive';
+    mimeType = 'audio/webm';
+    ondataavailable: ((e: { data: Blob }) => void) | null = null;
+    onstop: (() => void) | null = null;
+    constructor() {
+      FakeRecorder.made += 1;
+    }
+    start() {
+      this.state = 'recording';
+    }
+    stop() {
+      this.state = 'inactive';
+      this.ondataavailable?.({ data: new Blob(['sound']) });
+      this.onstop?.();
+    }
+  }
+  const stored = { name: '20260901-2140', time: 1_756_000_000_000, text: 'stored', audio: false };
+  /** What the server makes of a clip. */
+  let transcribed: { ok: boolean; status: number; body: Record<string, unknown> };
+  const history = vi.fn(async (url: string) => {
+    if (url === '/transcripts')
+      return { ok: true, status: 200, json: async () => ({ entries: [stored] }) };
+    if (!url.startsWith('/dictate')) return { ok: false, status: 503, json: async () => ({}) };
+    const { ok, status, body } = transcribed;
+    return { ok, status, json: async () => body };
+  });
+  const reads = () => history.mock.calls.filter(([url]) => url === '/transcripts').length;
+  const openView = async () => {
+    setup(['0', '1']);
+    fireEvent.click(screen.getByTestId('dock-rail-dictation'));
+    await screen.findByTestId(`dv-card-${stored.name}`);
+  };
+  const press = (testId: string) =>
+    act(async () => void fireEvent.click(screen.getByTestId(testId)));
+  /** Starts a recording in the view, or ends it there. */
+  const record = () => press('dictation-record');
+  beforeEach(() => {
+    FakeRecorder.made = 0;
+    transcribed = { ok: true, status: 200, body: { text: 'hello' } };
+    history.mockClear();
+    vi.stubGlobal('fetch', history);
+    vi.stubGlobal('MediaRecorder', FakeRecorder);
+    vi.stubGlobal('AudioContext', undefined);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: () => Promise.resolve({ getTracks: () => [] }) },
+    });
+    paneApiFake.enabled = true;
+    paneApiFake.typed = [];
+    paneApiFake.pastedInto = [];
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'mediaDevices');
+    paneApiFake.enabled = false;
+  });
+
+  // Left to itself it would listen for minutes, with nothing on screen to say so.
+  it('can be stopped whatever the dock shows, and in the view when it is back', async () => {
+    await openView();
+    await record();
+    expect(screen.getByTestId('recording-toast')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('dock-rail-files'));
+    expect(screen.queryByTestId('dictation-view')).toBeNull();
+    expect(screen.getByTestId('recording-toast-stop')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('dock-rail-dictation'));
+    expect(screen.getByTestId('dictation-record')).toHaveTextContent('Stop');
+    await press('recording-toast-stop');
+    expect(screen.getByTestId('dictation-record')).toHaveTextContent('Record');
+    expect(paneApiFake.typed).toEqual(['hello']);
+    expect(FakeRecorder.made).toBe(1);
+  });
+
+  it('is typed in the pane it was recorded at, though another has the focus by then', async () => {
+    await openView();
+    await record();
+    splitVia('1');
+    await record();
+    expect(paneApiFake.typed).toEqual(['hello']);
+    expect(paneApiFake.pastedInto).toEqual(['p0']);
+  });
+
+  it('is typed nowhere when that terminal is off screen, and is in the list read again', async () => {
+    await openView();
+    await record();
+    clickTab('1');
+    await record();
+    expect(paneApiFake.typed).toEqual([]);
+    expect(screen.getByText('Session changed — saved to dictation history')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Open history' })).toBeTruthy();
+    expect(reads()).toBe(2);
+  });
+
+  it('is in the list read again when no words came of it, and the app says why', async () => {
+    transcribed = { ok: false, status: 502, body: { error: 'no model', recoverable: true } };
+    await openView();
+    await record();
+    await record();
+    expect(screen.getByText('Dictation: no model — recording kept')).toBeTruthy();
+    expect(reads()).toBe(2);
+  });
+
+  it('is not what Insert is for: a stored entry goes to the pane in focus', async () => {
+    await openView();
+    await record();
+    splitVia('1');
+    fireEvent.click(screen.getByTestId(`dv-insert-${stored.name}`));
+    expect(paneApiFake.typed).toEqual(['stored']);
+    expect(paneApiFake.pastedInto).toEqual(['p1']);
   });
 });
 
@@ -11543,7 +12164,6 @@ describe('viewing and interact', () => {
         });
       fireEvent.keyDown(window, { key: 'n', ctrlKey: true, altKey: true, shiftKey: true });
       expect(active()).toBe('2');
-      act(() => tmuxPane.take!('2', 'peek')); // its connection opens
       listed({ id: '2', nonce: 'eeee' });
       press();
       expect(lastViewing()).toEqual(looking('2'));
@@ -11709,6 +12329,8 @@ describe('a terminal shown as chat', () => {
   /** True when the app took the chord, false when it was left for the terminal. */
   const chord = (): boolean =>
     !fireEvent.keyDown(window, { key: 'a', ctrlKey: true, altKey: true });
+  const newTerminal = () =>
+    fireEvent.keyDown(window, { key: 'N', ctrlKey: true, altKey: true, shiftKey: true });
   const viaMenu = (id: string) => {
     fireEvent.contextMenu(screen.getByTestId(`session-tab-${id}`));
     fireEvent.click(screen.getByTestId('menu-chat'));
@@ -11806,14 +12428,200 @@ describe('a terminal shown as chat', () => {
     expect(chats()).toEqual([]);
   });
 
+  // One close and one create can come in a single list, which never shows the tab missing.
+  it('ends when another terminal has the tab, which shows as a terminal', () => {
+    const list = (nonce: string) =>
+      send({ type: 'sessions', tabs: [{ id: '0', kind: 'terminal', nonce }] });
+    render(<App />);
+    list('aaaa1111');
+    chord();
+    expect(stored()).toEqual([{ id: '0', nonce: 'aaaa1111' }]);
+    list('aaaa1111');
+    expect(chats()).toEqual(['chat-0']);
+
+    list('bbbb2222');
+    expect(chats()).toEqual([]);
+    expect(screen.getByTestId('term-pane-p0').dataset['chatOn']).toBe('false');
+    expect(stored()).toEqual([]);
+    chord();
+    expect(stored()).toEqual([{ id: '0', nonce: 'bbbb2222' }]);
+  });
+
+  // The storage is written by every window, and one can still have the list from before the close.
+  it('is not what another window stored for the terminal that had the tab before', () => {
+    render(<App />);
+    send({ type: 'sessions', tabs: [{ id: '0', kind: 'terminal', nonce: 'bbbb2222' }] });
+    const store = (nonce: string) => {
+      localStorage.setItem(KEY, JSON.stringify([{ id: '0', nonce }]));
+      act(() => void window.dispatchEvent(new StorageEvent('storage', { key: KEY })));
+    };
+    store('aaaa1111');
+    expect(chats()).toEqual([]);
+    expect(screen.getByTestId('term-pane-p0').dataset['chatOn']).toBe('false');
+    chord();
+    expect(chats()).toEqual(['chat-0']);
+    expect(stored()).toEqual([{ id: '0', nonce: 'bbbb2222' }]);
+    // The other way round, this window's list is the old one: the chat goes up with the next.
+    store('cccc3333');
+    expect(chats()).toEqual([]);
+    send({ type: 'sessions', tabs: [{ id: '0', kind: 'terminal', nonce: 'cccc3333' }] });
+    expect(chats()).toEqual(['chat-0']);
+  });
+
   it('stays on a terminal the server does not list yet', () => {
     setup(['0']);
-    fireEvent.keyDown(window, { key: 'N', ctrlKey: true, altKey: true, shiftKey: true });
+    newTerminal();
     chord();
-    expect(stored()).toEqual(['1']);
-    broadcast(['0']);
-    expect(stored()).toEqual(['1']);
     expect(chats()).toEqual(['chat-1']);
+    broadcast(['0']);
+    expect(chats()).toEqual(['chat-1']);
+    broadcast(['0', '1']);
+    expect(chats()).toEqual(['chat-1']);
+    expect(stored()).toEqual(['1']);
+  });
+
+  // It lists the sessions of the terminal it is told, so another window's would be one to write to.
+  it('is told which terminal it is for by that terminal alone, while this window creates it', () => {
+    const list = (nonce: string) =>
+      send({
+        type: 'sessions',
+        tabs: [
+          { id: '0', kind: 'terminal' },
+          { id: '1', kind: 'terminal', nonce },
+        ],
+      });
+    const nonce = () => screen.getByTestId('chat-1').dataset['nonce'];
+    setup(['0']);
+    newTerminal();
+    chord();
+    list('bbbb2222');
+    expect(nonce()).toBeUndefined();
+    act(() => attachedPane.report!('1', 'aaaa1111'));
+    expect(nonce()).toBe('aaaa1111');
+    list('aaaa1111');
+    expect(nonce()).toBe('aaaa1111');
+  });
+
+  // What it lists and answers is a Claude of that terminal: of one its pane was never let in to, never.
+  it.each(['the chord', 'another window of this device'])(
+    'is for the terminal its own pane was on, where the list has another one and %s shows it',
+    (how) => {
+      const list = (nonce: string) =>
+        send({ type: 'sessions', tabs: [{ id: '0', kind: 'terminal', nonce }] });
+      const nonce = () => screen.getByTestId('chat-0').dataset['nonce'];
+      render(<App />);
+      list('aaaa1111');
+      act(() => attachedPane.report!('0', 'aaaa1111'));
+      list('bbbb2222');
+      act(() => attachedPane.report!('0', null)); // The pane is under the card that says so.
+      if (how === 'the chord') chord();
+      else {
+        localStorage.setItem(KEY, JSON.stringify([{ id: '0', nonce: 'bbbb2222' }]));
+        act(() => void window.dispatchEvent(new StorageEvent('storage', { key: KEY })));
+      }
+      expect(nonce()).toBe('aaaa1111');
+      act(() => attachedPane.report!('0', 'bbbb2222')); // "Open it"
+      expect(nonce()).toBe('bbbb2222');
+    },
+  );
+
+  it('waits for its pane to say which terminal it is, and keeps that while the pane is away', () => {
+    const nonce = () => screen.getByTestId('chat-0').dataset['nonce'];
+    localStorage.setItem(KEY, JSON.stringify([{ id: '0', nonce: 'aaaa1111' }]));
+    render(<App />);
+    send({ type: 'sessions', tabs: [{ id: '0', kind: 'terminal', nonce: 'aaaa1111' }] });
+    expect(chats()).toEqual(['chat-0']);
+    expect(nonce()).toBeUndefined();
+    act(() => attachedPane.report!('0', 'aaaa1111'));
+    expect(nonce()).toBe('aaaa1111');
+    // Another window took the terminal over, or the connection is down: its Claude can be answered.
+    act(() => attachedPane.report!('0', null));
+    expect(nonce()).toBe('aaaa1111');
+  });
+
+  it('is remembered by the name the server gives the new terminal, or not at all', () => {
+    setup(['0']);
+    newTerminal();
+    chord();
+    act(() => attachedPane.report!('1', 'aaaa1111'));
+    expect(chats()).toEqual(['chat-1']);
+    expect(stored()).toEqual([{ id: '1', nonce: 'aaaa1111' }]);
+    newTerminal();
+    chord();
+    chord();
+    act(() => attachedPane.report!('2', 'bbbb2222'));
+    expect(chats()).toEqual([]);
+    expect(stored()).toEqual([{ id: '1', nonce: 'aaaa1111' }]);
+  });
+
+  it.each([
+    ['desktop', 'off'],
+    ['phone', 'on'],
+  ])(
+    'goes with a new terminal to another id, when the server refuses its own, on a %s',
+    (_label, mobileMode) => {
+      localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode }));
+      const other = { id: '1', kind: 'terminal', nonce: 'bbbb2222' };
+      setup(['0']);
+      newTerminal();
+      chord();
+      // Another window's terminal, listed before the refusal arrives.
+      send({ type: 'sessions', tabs: [{ id: '0', kind: 'terminal' }, other] });
+      act(() => takenPane.report!('1'));
+      expect(active()).toBe('2');
+      expect(chats()).toContain('chat-2');
+      send({ type: 'sessions', tabs: [{ id: '0', kind: 'terminal' }, other] });
+      expect(chats()).toContain('chat-2');
+      act(() => attachedPane.report!('2', 'cccc3333'));
+      expect(chats()).toContain('chat-2');
+      expect(stored()).toEqual([{ id: '2', nonce: 'cccc3333' }]);
+    },
+  );
+
+  // The storage is every window's, so what it says of an id that two of them picked is about the
+  // terminal the server gave it to.
+  describe.each([
+    ['desktop', 'off'],
+    ['phone', 'on'],
+  ])('with an id that another window has as a chat, on a %s', (_label, mobileMode) => {
+    const theirs = { id: '1', nonce: 'bbbb2222' };
+    /** This window's new terminal loses its id to that one. */
+    const refuse = () => {
+      const tabs = [
+        { id: '0', kind: 'terminal' },
+        { ...theirs, kind: 'terminal' },
+      ];
+      send({ type: 'sessions', tabs });
+      act(() => takenPane.report!('1'));
+      expect(active()).toBe('2');
+    };
+    beforeEach(() => {
+      localStorage.setItem('palmux-settings', JSON.stringify({ mobileMode }));
+      setup(['0']);
+      newTerminal();
+      localStorage.setItem(KEY, JSON.stringify([theirs]));
+      act(() => void window.dispatchEvent(new StorageEvent('storage', { key: KEY })));
+    });
+
+    it('opens the new terminal as one, and leaves the other alone', () => {
+      expect(chats()).toEqual([]);
+      refuse();
+      expect(chats()).toEqual([]);
+      act(() => attachedPane.report!('2', 'cccc3333'));
+      expect(chats()).toEqual([]);
+      expect(stored()).toEqual([theirs]);
+    });
+
+    it('shows the new terminal as chat when that is asked for here', () => {
+      chord();
+      expect(chats()).toContain('chat-1');
+      expect(stored()).toEqual([theirs]);
+      refuse();
+      expect(chats()).toContain('chat-2');
+      act(() => attachedPane.report!('2', 'cccc3333'));
+      expect(chats()).toContain('chat-2');
+      expect(stored()).toEqual([theirs, { id: '2', nonce: 'cccc3333' }]);
+    });
   });
 
   it('follows a change made in another window of this device', () => {

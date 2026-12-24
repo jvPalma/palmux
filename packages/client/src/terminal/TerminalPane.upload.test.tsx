@@ -8,9 +8,12 @@ import { readDraft, resetDrafts } from '../agent/chat-drafts';
 import { followSessions, pickSession, resetShown } from '../agent/shown-session';
 import { createSplitRegistry } from '../session/SplitFocusContext';
 import { DEFAULTS } from '../settings/settings';
+import { cancelCreation, resetCreations } from './creating';
 import { TerminalPane } from './TerminalPane';
+import type { TrzszBridgeOptions } from './trzsz';
 
-const { typed, sockets } = vi.hoisted(() => ({
+const { typed, sockets, bridges } = vi.hoisted(() => ({
+  bridges: [] as TrzszBridgeOptions[],
   /** What was typed, by the session it was typed into. */
   typed: [] as Array<[string, string]>,
   sockets: [] as Array<{ message: (msg: ServerMessage) => void }>,
@@ -28,12 +31,16 @@ vi.mock('../lib/ws', () => ({
     }
     onOpen() {}
     onClose() {}
+    isOpen() {
+      return true;
+    }
     connect() {}
+    holdInput() {}
     stopReconnect() {}
     retire() {}
     destroy() {}
     sendResize() {}
-    setNonce() {}
+    nameTerminal() {}
     sendInput(text: string) {
       typed.push([new URL(this.url).searchParams.get('session')!, text]);
       return true;
@@ -70,6 +77,15 @@ const terminal = {
 };
 vi.mock('./useTerminal', () => ({ useTerminal: () => terminal, openLink: () => {} }));
 vi.mock('../mobile/useMobileGestures', () => ({ useMobileGestures: () => {} }));
+vi.mock('./trzsz', async (original) => {
+  const { createTrzszBridge } = await original<typeof import('./trzsz')>();
+  return {
+    createTrzszBridge: (options: TrzszBridgeOptions) => {
+      bridges.push(options);
+      return createTrzszBridge(options);
+    },
+  };
+});
 
 const registry = createSplitRegistry();
 const errors: string[] = [];
@@ -101,16 +117,23 @@ let posts: Array<{ session: string | null; end: () => void }> = [];
 const arrive = () => act(async () => posts.shift()!.end());
 const file = (name: string) => new File(['x'], name, { type: 'image/png' });
 const drop = (name: string) => act(async () => registry.apiFor('p0')!.pasteImage(file(name)));
-const pick = (...names: string[]) => {
+const openPicker = () => registry.apiFor('p0')!.openPicker();
+/** What the picker that is open gives. */
+const choose = (...names: string[]) => {
   const input = document.querySelector<HTMLInputElement>('[data-testid="upload-input"]')!;
   Object.defineProperty(input, 'files', { value: names.map(file), configurable: true });
   return act(async () => void input.dispatchEvent(new Event('change')));
 };
+const pick = (...names: string[]) => {
+  openPicker();
+  return choose(...names);
+};
 
-/** The server's greeting on the pane's socket, which names the terminal it took the attach for. */
-const greet = (id: string, nonce: string) =>
+/** What the server says on the pane's socket as it takes the attach. */
+const greet = (nonce: string) =>
   act(() => {
     const { message } = sockets.at(-1)!;
+    message({ type: 'opened', nonce });
     message({
       type: 'ready',
       cols: 80,
@@ -118,13 +141,6 @@ const greet = (id: string, nonce: string) =>
       maxUploadBytes: 1024,
       webApps: [],
       version: '2.0.0',
-    });
-    message({
-      type: 'sessions',
-      ids: [id],
-      titles: {},
-      tabs: [{ id, kind: 'terminal', nonce }],
-      groups: [],
     });
   });
 
@@ -151,6 +167,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  resetCreations();
   resetShown();
   resetDrafts();
   vi.unstubAllGlobals();
@@ -186,6 +203,17 @@ describe('a file given to the chat', () => {
     act(() => pickSession('3', right));
     await arrive();
     expect(readDraft(left).text).toBe('/tmp/a.png /tmp/b.png');
+    expect([readDraft(right).text, typed]).toEqual(['', []]);
+  });
+
+  it('is named in the message its picker was opened for, whatever is shown when it is chosen', async () => {
+    const { rerender } = render(view('3', true));
+    openPicker();
+    act(() => pickSession('3', right));
+    rerender(view('3', false));
+    await choose('a.png');
+    await arrive();
+    expect(readDraft(left).text).toBe('/tmp/a.png');
     expect([readDraft(right).text, typed]).toEqual(['', []]);
   });
 
@@ -225,14 +253,35 @@ describe('a file given to the terminal', () => {
     ]);
   });
 
+  // The picker can be open for minutes, and the pane and its hidden inputs serve the next tab too.
+  it('is typed in no other terminal that the pane shows when it is chosen', async () => {
+    const { rerender } = render(view('3', false, 'aaaabbbb'));
+    openPicker();
+    rerender(view('4', false, 'ccccdddd'));
+    await choose('a.png');
+    expect(posts.map((post) => post.session)).toEqual(['3']);
+    await arrive();
+    expect(typed).toEqual([]);
+    expect(errors).toEqual(['Session changed — path not inserted (/tmp/a.png)']);
+  });
+
+  it('goes where the last picker was opened, not where one before it was', async () => {
+    const { rerender } = render(view('3', false, 'aaaabbbb'));
+    openPicker();
+    rerender(view('4', false, 'ccccdddd'));
+    await pick('a.png');
+    await arrive();
+    expect(typed).toEqual([['4', '/tmp/a.png']]);
+  });
+
   // An id is given out again once its terminal has closed.
   it('is not typed in another terminal that has its id by then', async () => {
     const { rerender } = render(view('3', false, 'aaaabbbb'));
-    greet('3', 'aaaabbbb');
+    greet('aaaabbbb');
     await pick('a.png', 'b.png');
     rerender(view('4', false, 'ccccdddd'));
     rerender(view('3', false, 'bbbbcccc'));
-    greet('3', 'bbbbcccc');
+    greet('bbbbcccc');
     await arrive();
     await arrive();
     expect(typed).toEqual([]);
@@ -244,7 +293,7 @@ describe('a file given to the terminal', () => {
 
   it('is typed there when the pane has been on another tab meanwhile', async () => {
     const { rerender } = render(view('3', false, 'aaaabbbb'));
-    greet('3', 'aaaabbbb');
+    greet('aaaabbbb');
     await drop('a.png');
     rerender(view('4', false, 'ccccdddd'));
     rerender(view('3', false, 'aaaabbbb'));
@@ -253,13 +302,46 @@ describe('a file given to the terminal', () => {
     expect(errors).toEqual([]);
   });
 
-  // Nothing says that the terminal named since is the one it was given to.
-  it('is not typed when the terminal it was given to had no name yet', async () => {
+  it('is typed in the terminal that was still being created when it was given to it', async () => {
     render(view('3', false));
     await drop('a.png');
-    greet('3', 'aaaabbbb');
+    greet('aaaabbbb');
+    await arrive();
+    expect(typed).toEqual([['3', '/tmp/a.png']]);
+    expect(errors).toEqual([]);
+  });
+
+  it('is typed there though its tab was left and shown again before the server had made it', async () => {
+    const { rerender } = render(view('3', false));
+    await drop('a.png');
+    rerender(view('4', false, 'ccccdddd'));
+    rerender(view('3', false));
+    greet('aaaabbbb');
+    await arrive();
+    expect(typed).toEqual([['3', '/tmp/a.png']]);
+    expect(errors).toEqual([]);
+  });
+
+  it('is not typed in the next terminal to be created under the same id', async () => {
+    const { rerender } = render(view('3', false));
+    await drop('a.png');
+    cancelCreation('3');
+    rerender(view('4', false, 'ccccdddd'));
+    rerender(view('3', false));
     await arrive();
     expect(typed).toEqual([]);
     expect(errors).toEqual(['Session changed — path not inserted (/tmp/a.png)']);
+  });
+});
+
+// A transfer (`trz`, `tsz`) talks to the shell it runs in, and what it says can come after the pane
+// has left that shell: the last word of one that is stopped by the tab switch does.
+describe('a file transfer in the shell', () => {
+  it('answers the shell it runs in', () => {
+    const { rerender } = render(view('3', false, 'aaaabbbb'));
+    const { sendToServer } = bridges.at(-1)!;
+    rerender(view('4', false, 'ccccdddd'));
+    sendToServer('#STOP:');
+    expect(typed).toEqual([['3', '#STOP:']]);
   });
 });

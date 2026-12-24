@@ -15,6 +15,7 @@
 
 import { useEffect } from 'react';
 import { NO_MODS, encodeExtraKey, type KeyMods } from './key-encoder';
+import { sameTerminal, type TerminalRef } from '../session/destination';
 import { extractPasteImage } from '../terminal/pasteFile';
 
 // Keeps the textarea non-empty so deleteContentBackward fires even with no real
@@ -76,6 +77,8 @@ export interface UseSoftKeyboardParams {
   taRef: React.RefObject<HTMLTextAreaElement | null>;
   active: boolean;
   sendInput: (text: string) => void;
+  /** The terminal `sendInput` types into now. */
+  getTerminal: () => TerminalRef | undefined;
   /** Snapshot + consume the armed sticky modifiers from the extra-keys bar. */
   getMods: () => KeyMods;
   isBlocked: () => boolean;
@@ -105,7 +108,7 @@ export interface SoftKeyboardController {
 }
 
 export function useSoftKeyboard(params: UseSoftKeyboardParams): SoftKeyboardController {
-  const { taRef, active, sendInput, getMods, isBlocked, pasteText, onImage } = params;
+  const { taRef, active, sendInput, getTerminal, getMods, isBlocked, pasteText, onImage } = params;
 
   useEffect(() => {
     const ta = taRef.current;
@@ -137,6 +140,18 @@ export function useSoftKeyboard(params: UseSoftKeyboardParams): SoftKeyboardCont
     // this, typing "4" then "p" sends 4, then "4p" → "44p".
     let composed = '';
     let committed = '';
+    /** The terminal each character of `committed` was typed in. */
+    let typedIn: (TerminalRef | undefined)[] = [];
+
+    // A word belongs to the terminal it began in. The keyboard does not know that another one has come
+    // on screen: its correction would erase there what was never typed there.
+    let begunIn: TerminalRef | undefined;
+    /** The rest of this composition is for no terminal. */
+    let isIgnored = false;
+    const isElsewhere = () => {
+      const now = getTerminal();
+      return begunIn !== now && !(begunIn && now && sameTerminal(begunIn, now));
+    };
 
     const onBeforeInput = (e: Event) => {
       const ie = e as InputEvent;
@@ -174,6 +189,8 @@ export function useSoftKeyboard(params: UseSoftKeyboardParams): SoftKeyboardCont
           else sendText(data);
           // Remember single committed word chars; a following composition may
           // re-include them. Whitespace / multi-char input ends the word.
+          if (committed === '') typedIn = [];
+          typedIn.push(getTerminal());
           committed = data.length === 1 && !/\s/.test(data) ? committed + data : '';
           break;
         }
@@ -214,11 +231,6 @@ export function useSoftKeyboard(params: UseSoftKeyboardParams): SoftKeyboardCont
 
     // Incremental composition forwarding.
     const sendCompositionDelta = (next: string) => {
-      if (!active || isBlocked()) {
-        composed = next;
-        committed = '';
-        return;
-      }
       // Samsung Keyboard opens that re-including composition with an EMPTY
       // update; consuming `committed` on it sent "1" then "12" → "112".
       if (composed === '' && next === '') return;
@@ -227,16 +239,20 @@ export function useSoftKeyboard(params: UseSoftKeyboardParams): SoftKeyboardCont
       // Only a SUFFIX comes back — Samsung re-includes the trailing digit run,
       // not the ":" or "[" before it — so match the longest suffix of
       // `committed` that opens `next` ("12:0" + "00" → "0" already sent).
-      if (composed === '' && committed) {
+      if (composed === '') {
+        begunIn = getTerminal();
         for (let n = Math.min(committed.length, next.length); n > 0; n--) {
           const tail = committed.slice(-n);
           if (next.startsWith(tail)) {
             composed = tail;
+            begunIn = typedIn.at(-n);
             break;
           }
         }
       }
       committed = '';
+      if (!active || isBlocked() || isElsewhere()) isIgnored = true;
+      if (isIgnored) return;
       let i = 0;
       const max = Math.min(composed.length, next.length);
       while (i < max && composed[i] === next[i]) i++;
@@ -275,6 +291,7 @@ export function useSoftKeyboard(params: UseSoftKeyboardParams): SoftKeyboardCont
 
     const onCompStart = () => {
       composed = '';
+      isIgnored = false;
     };
     const onCompUpdate = (e: Event) => {
       sendCompositionDelta((e as CompositionEvent).data ?? '');
@@ -340,7 +357,7 @@ export function useSoftKeyboard(params: UseSoftKeyboardParams): SoftKeyboardCont
       ta.removeEventListener('compositionend', onCompEnd);
       ta.removeEventListener('keydown', onKeyDown);
     };
-  }, [taRef, active, sendInput, getMods, isBlocked, pasteText, onImage]);
+  }, [taRef, active, sendInput, getTerminal, getMods, isBlocked, pasteText, onImage]);
 
   // Dismiss the keyboard when the mobile layer turns off.
   useEffect(() => {

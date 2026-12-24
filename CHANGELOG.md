@@ -71,9 +71,17 @@ session, a desktop sidebar, Kitty images, and a markdown editor you type into as
   number, the pane says "This tab is another terminal now." and offers to open it.
 - **Two windows that create a terminal at the same moment** each get one of their own.
 - **Closing a tab closes the terminal you were asked about**, never a new one that took its number.
-- **A window still on 1.4** only reconnects to a running terminal that no window shows. Reload it.
-- **What you type while a shell starts** reaches it, up to 64 KB.
-- **An uploaded file's path is typed only into the terminal you chose.** Otherwise a message shows the path.
+- **A window still on 1.4** only reconnects to a running terminal that no window shows, and it cannot close a
+  terminal. Reload it.
+- **What you type while a shell starts** reaches it, up to 64 KB, after the command palmux restores there.
+- **What you paste, upload or dictate goes only to the terminal you started it in**, also when the browser asks
+  first, and so does a key held on the extra-keys bar. Otherwise nothing is typed, and a message gives an uploaded
+  file's path.
+- **Ctrl+Shift+V and Ctrl+Shift+C work on a hardware keyboard connected to a phone**, and so does Ctrl+V with
+  "Ctrl+V pastes" on.
+- **A recording started in the Dictation view goes on when you open another view.** It shows the same message with
+  Stop as any other recording, and the phone's drawer no longer closes when the words arrive.
+- **A terminal's answers to a program** no longer land in another terminal after a tab switch.
 - **A tab switch no longer shows an image of the terminal you left.**
 - **A slow reconnect keeps the last screen** until the new one is there.
 - **An interrupted update no longer leaves palmux without a bundle.** The previous one goes back on the

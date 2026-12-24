@@ -22,7 +22,7 @@ import type { CSSProperties, ReactNode, RefObject } from 'react';
 import type { CliGoto, CliResultEntry, TabMeta, WebAppLink } from '@palmux/shared';
 import { ChatView } from '../agent/ChatView';
 import { firstFile } from '../terminal/pasteFile';
-import { TerminalPane, type MobileGestures, type TakeSpawnTmux } from '../terminal/TerminalPane';
+import { TerminalPane, type AskedTerminal, type MobileGestures } from '../terminal/TerminalPane';
 import { PaneHost } from '../panes/PaneHost';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
 import type { CreateSpec, QuickLink } from '../panes/DashboardBody';
@@ -90,7 +90,8 @@ interface GroupsViewProps {
   onCliGit: (repo: string) => { results: CliResultEntry[]; note?: string };
   onCliWeb: (url: string) => CliResultEntry;
   onFocusRequest: (slot: string) => void;
-  takeSpawnTmux: TakeSpawnTmux;
+  /** What is held of a terminal this window asked for, at the moment its pane opens a connection. */
+  askedTerminal?: ((id: string) => AskedTerminal | undefined) | undefined;
   terminalGestures: MobileGestures;
   /** The detached window this is, handed to every terminal for its data socket. Null/absent: the main window. */
   window?: string | null | undefined;
@@ -98,15 +99,16 @@ interface GroupsViewProps {
   onTerminalEndCard?: ((id: string, shown: boolean) => void) | undefined;
   /** Which terminal the pane of tab `id` is attached to, or none (see `TerminalPane`). */
   onTerminalAttached?: ((id: string, nonce: string | null) => void) | undefined;
+  /** Which terminal the pane of a tab was let in to last, by tab: whose chat that is. */
+  openedNonces?: ReadonlyMap<string, string> | undefined;
   /** The server would not create terminal `id` for this window (see `TerminalPane`). */
   onIdTaken?: ((id: string) => void) | undefined;
-  /** Whether `id` was picked here for a terminal that is still to be created. What the list has under
-   *  it is then another window's, which a pane told its nonce would attach to and take over. */
-  creates?: ((id: string) => boolean) | undefined;
   /** Ids of the terminals shown as their agent's chat. */
   chatOn?: ReadonlySet<string> | undefined;
   /** Swap a terminal between the chat and the terminal: the chat's own way back. */
   onToggleChat?: ((id: string) => void) | undefined;
+  /** Those terminals, by tab: what `tabs` has under the id of one can be another window's. */
+  newTerminals?: ReadonlyMap<string, AskedTerminal> | undefined;
   // ── PaneHost deps ──
   tabs: TabMeta[];
   webApps: WebAppLink[];
@@ -159,15 +161,16 @@ export const GroupsView = (props: GroupsViewProps) => {
     onCliGit,
     onCliWeb,
     onFocusRequest,
-    takeSpawnTmux,
+    askedTerminal,
     terminalGestures,
     window: windowId,
     onTerminalEndCard,
     onTerminalAttached,
+    openedNonces,
     onIdTaken,
-    creates,
     chatOn,
     onToggleChat,
+    newTerminals,
     tabs,
     webApps,
     quickLinks,
@@ -222,6 +225,13 @@ export const GroupsView = (props: GroupsViewProps) => {
 
   if (!layout) return null;
 
+  const nonceOf = (id: string) => (newTerminals?.get(id) ?? tabs.find((t) => t.id === id))?.nonce;
+  // Never the list's: a chat reads that terminal and types in it, and under one id the list can have a
+  // terminal the pane is not on. One still to come has no name yet, whatever had the id before it.
+  const chatNonceOf = (id: string) => {
+    const asked = newTerminals?.get(id);
+    return asked ? asked.nonce : openedNonces?.get(id);
+  };
   const panes = leaves(layout);
   const multiple = panes.length > 1;
   // With the chooser page up there is one pane (no tabs): its strip stays, so `+` is still there.
@@ -299,11 +309,9 @@ export const GroupsView = (props: GroupsViewProps) => {
                 onCliGit={onCliGit}
                 onCliWeb={onCliWeb}
                 onFocusRequest={onFocusRequest}
-                takeSpawnTmux={takeSpawnTmux}
+                askedTerminal={askedTerminal}
                 window={windowId ?? undefined}
-                nonce={
-                  creates?.(active.id) ? undefined : tabs.find((t) => t.id === active.id)?.nonce
-                }
+                nonce={nonceOf(active.id)}
                 onIdTaken={onIdTaken}
                 onEndCard={onTerminalEndCard}
                 onAttached={onTerminalAttached}
@@ -345,6 +353,7 @@ export const GroupsView = (props: GroupsViewProps) => {
               <ErrorBoundary label="Chat">
                 <ChatView
                   tabId={active.id}
+                  nonce={chatNonceOf(active.id)}
                   visible
                   onOpenTerminal={() => onToggleChat?.(active.id)}
                 />

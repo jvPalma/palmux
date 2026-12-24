@@ -17,6 +17,9 @@ export interface ShownSession {
   readonly kept: readonly AgentSessionInfo[];
   /** The one on screen is no longer listed. */
   readonly gone: boolean;
+  /** Which terminal the list is of (`TabMeta.nonce`): what is sent from here is for that one. None once
+   *  the tab is another terminal, and for a conversation no list has led to: nothing is sent from here. */
+  readonly nonce?: string | undefined;
   /** The owner chose it, over the active pane's. */
   readonly picked: boolean;
 }
@@ -104,16 +107,26 @@ function next(
 }
 
 /**
- * Take a new list of the terminal's sessions. A chat that is `opening` starts on the active pane's,
+ * Take a new list of the sessions of the terminal `nonce` names. A chat that is `opening` starts on the active pane's,
  * unless the owner picked another before or left a draft in it; an open one stays where it is.
  */
 export function followSessions(
   tabId: string,
   sessions: readonly AgentSessionInfo[],
   opening: boolean,
+  nonce?: string,
 ): void {
   listedTabs.add(tabId);
-  show(tabId, next(chatByTab.get(tabId), sessions, opening));
+  const shown = next(chatByTab.get(tabId), sessions, opening);
+  show(tabId, shown && { ...shown, nonce });
+}
+
+/**
+ * The tab is another terminal by now, whose sessions are not this chat's. It stays on the one it shows,
+ * with what is written there.
+ */
+export function leaveSessions(tabId: string, opening: boolean): void {
+  followSessions(tabId, [], opening);
 }
 
 /**
@@ -145,8 +158,6 @@ export function messageOf(tabId: string): (text: string) => boolean {
     return true;
   };
 }
-
-export const addToMessage = (tabId: string, text: string): boolean => messageOf(tabId)(text);
 
 /** Test seam: the module holds process-wide state by design. */
 export function resetShown(): void {
