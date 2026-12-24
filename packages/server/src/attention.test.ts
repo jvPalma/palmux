@@ -6,16 +6,21 @@ const PANE = 'tmux:/tmp/t:%1';
 function setup(places: Record<string, PlaceView> = {}) {
   const changes: AttentionChange[] = [];
   const logs: string[] = [];
+  /** The nonce of each tab. A test that is not about them names none, and neither do its windows. */
+  const nonces: Record<string, string> = {};
   let time = 0;
   const attention = createAttention({
     onChange: (change) => changes.push(change),
     resolvePlace: (key) => places[key] ?? { terminals: [] },
+    isCurrent: ({ id, nonce }) => nonces[id] === nonce,
     now: () => ++time,
     log: (line) => logs.push(line),
   });
   const entered = () => changes.flatMap((c) => (c.entered ? [c.entered] : []));
-  return { attention, changes, logs, places, entered };
+  return { attention, changes, logs, places, nonces, entered };
 }
+
+const tabs = (...ids: string[]) => ids.map((id) => ({ id }));
 
 /** Two control sockets, which the module only tells apart. */
 const laptop = {};
@@ -69,6 +74,43 @@ describe('setting a state', () => {
       state: 'waiting',
       message: 'Permission: Bash',
     });
+  });
+
+  it('shows the newest message of an event that says something new in the same state', () => {
+    const { attention, changes, entered } = setup({
+      'tab:0': { terminals: ['0'] },
+      [PANE]: { terminals: ['1'] },
+    });
+    const shows = (id: string, message: string): void =>
+      expect(attention.shownAttention(id)?.message).toBe(message);
+    attention.setTerminal('0', 'done', 'Tests passed');
+    attention.setPlace('tab:0', 'done', 'Built');
+    attention.setTerminal('0', 'done', 'Lint failed');
+    shows('0', 'Lint failed');
+    attention.setPlace('tab:0', 'done', 'Deployed');
+    shows('0', 'Deployed');
+    attention.setAgent('r1', PANE, 'waiting', 'Permission: Bash', { asks: true });
+    attention.setAgent('r1', PANE, 'waiting', 'Permission: Edit', { asks: true });
+    shows('1', 'Permission: Edit');
+    // The notification about the request says less than the request.
+    attention.setAgent('r1', PANE, 'waiting', 'Claude needs your permission');
+    shows('1', 'Permission: Edit');
+    // Each window hears of each message, and the phone of each source once.
+    expect(changes).toHaveLength(6);
+    expect(entered().map(({ source, message }) => [source, message])).toEqual([
+      ['term:0', 'Tests passed'],
+      ['tab:0', 'Built'],
+      ['agent:r1', 'Permission: Bash'],
+    ]);
+  });
+
+  it('keeps an unseen message when the same one, or none, comes in the same state', () => {
+    const { attention, changes } = setup();
+    attention.setTerminal('0', 'done', 'x'.repeat(2000));
+    attention.setTerminal('0', 'done', 'x'.repeat(2000));
+    attention.setTerminal('0', 'done');
+    expect(attention.shownAttention('0')?.message).toHaveLength(500);
+    expect(changes).toHaveLength(1);
   });
 
   it('clears a source on none, and says nothing when there was nothing', () => {
@@ -127,18 +169,18 @@ describe('looking at a tab', () => {
   it('acknowledges the mark without changing the state', () => {
     const { attention, changes } = setup(onZero());
     attention.setAgent('r1', PANE, 'waiting');
-    attention.setViewing(laptop, ['0'], true);
+    attention.setViewing(laptop, tabs('0'), true);
     expect(attention.shownAttention('0')).toBeUndefined();
     expect(attention.agentAttention('r1')).toMatchObject({ state: 'waiting', acked: true });
     expect(changes).toHaveLength(2);
-    attention.setViewing(laptop, ['0'], true);
+    attention.setViewing(laptop, tabs('0'), true);
     expect(changes).toHaveLength(2);
   });
 
   it('does not count a window that is hidden or without focus', () => {
     const { attention } = setup(onZero());
     attention.setAgent('r1', PANE, 'waiting');
-    attention.setViewing(laptop, ['0'], false);
+    attention.setViewing(laptop, tabs('0'), false);
     expect(attention.watched('0')).toBe(false);
     expect(attention.shownAttention('0')).toEqual({ state: 'waiting' });
   });
@@ -146,15 +188,15 @@ describe('looking at a tab', () => {
   it('shows a new state that arrives after the look', () => {
     const { attention } = setup(onZero());
     attention.setAgent('r1', PANE, 'done');
-    attention.setViewing(laptop, ['0'], true);
-    attention.setViewing(laptop, ['1'], true);
+    attention.setViewing(laptop, tabs('0'), true);
+    attention.setViewing(laptop, tabs('1'), true);
     attention.setAgent('r1', PANE, 'waiting');
     expect(attention.shownAttention('0')).toEqual({ state: 'waiting' });
   });
 
   it('takes a new state in a watched tab as seen, so nothing is pushed', () => {
     const { attention, entered } = setup(onZero());
-    attention.setViewing(laptop, ['0'], true);
+    attention.setViewing(laptop, tabs('0'), true);
     attention.setAgent('r1', PANE, 'waiting');
     expect(attention.shownAttention('0')).toBeUndefined();
     expect(entered()).toEqual([]);
@@ -163,7 +205,7 @@ describe('looking at a tab', () => {
   it('keeps an agent state hidden when it is only repeated after the look', () => {
     const { attention } = setup(onZero());
     attention.setAgent('r1', PANE, 'waiting');
-    attention.setViewing(laptop, ['0'], true);
+    attention.setViewing(laptop, tabs('0'), true);
     attention.setViewing(laptop, [], false);
     attention.setAgent('r1', PANE, 'waiting');
     expect(attention.shownAttention('0')).toBeUndefined();
@@ -174,7 +216,7 @@ describe('looking at a tab', () => {
     attention.setAgent('r1', PANE, 'waiting', 'Permission: Bash', { asks: true });
     attention.setAgent('r1', PANE, 'waiting', 'Permission: Edit', { asks: true });
     expect(entered()).toHaveLength(1);
-    attention.interact('0');
+    attention.interact({ id: '0' });
     // The notification that follows a request only repeats it.
     attention.setAgent('r1', PANE, 'waiting', 'Claude needs your permission');
     expect(attention.shownAttention('0')).toBeUndefined();
@@ -188,7 +230,7 @@ describe('looking at a tab', () => {
 
   it('marks a terminal signal again when it repeats after the look', () => {
     const { attention, changes, entered } = setup();
-    attention.setViewing(laptop, ['0'], true);
+    attention.setViewing(laptop, tabs('0'), true);
     attention.setTerminal('0', 'bell');
     attention.setTerminal('0', 'bell');
     // The second bell changes nothing anyone sees.
@@ -197,7 +239,7 @@ describe('looking at a tab', () => {
     attention.setTerminal('0', 'bell');
     expect(attention.shownAttention('0')).toEqual({ state: 'bell' });
     attention.setTerminal('1', 'done', 'one');
-    attention.interact('1');
+    attention.interact({ id: '1' });
     attention.setTerminal('1', 'done', 'two');
     expect(attention.shownAttention('1')).toEqual({ state: 'done', message: 'two' });
     expect(entered()).toHaveLength(2);
@@ -206,19 +248,19 @@ describe('looking at a tab', () => {
   it('is acknowledged by interaction with the pane', () => {
     const { attention, changes } = setup(onZero());
     attention.setAgent('r1', PANE, 'waiting');
-    attention.interact('1');
+    attention.interact({ id: '1' });
     expect(attention.shownAttention('0')).toEqual({ state: 'waiting' });
-    attention.interact('0');
+    attention.interact({ id: '0' });
     expect(attention.shownAttention('0')).toBeUndefined();
     expect(changes).toHaveLength(2);
-    attention.interact('0');
+    attention.interact({ id: '0' });
     expect(changes).toHaveLength(2);
   });
 
   it('stops counting a closed socket, and keeps counting the others', () => {
     const { attention } = setup();
-    attention.setViewing(laptop, ['0'], true);
-    attention.setViewing(phone, ['0'], true);
+    attention.setViewing(laptop, tabs('0'), true);
+    attention.setViewing(phone, tabs('0'), true);
     attention.setViewing(laptop, [], false);
     expect(attention.watched('0')).toBe(true);
     attention.setViewing(phone, [], false);
@@ -231,7 +273,7 @@ describe('looking at a tab', () => {
     const { attention, changes, places, entered } = setup({
       [PANE]: { terminals: [], session: 'work' },
     });
-    attention.setViewing(laptop, ['0'], true);
+    attention.setViewing(laptop, tabs('0'), true);
     attention.setAgent('r1', PANE, 'waiting');
     expect(entered()).toMatchObject([{ terminals: [], session: 'work' }]);
     places[PANE] = { terminals: ['1'], session: 'work' };
@@ -269,19 +311,42 @@ describe('forgetting', () => {
     expect(attention.places()).toEqual([]);
   });
 
-  it('does not take a terminal for watched because the one that had its id was', () => {
-    const { attention, entered } = setup();
-    attention.setViewing(laptop, ['1', '2'], true);
-    attention.setViewing(phone, ['1'], true);
+  it('does not take a terminal for seen because the one that had its id is', () => {
+    const { attention, nonces, entered } = setup();
+    const old = [{ id: '1', nonce: 'aaaaaaaa' }, { id: '2' }];
+    nonces['1'] = 'aaaaaaaa';
+    attention.setViewing(laptop, old, true);
+    expect(attention.watched('1')).toBe(true);
     attention.forgetTerminal('1');
+    nonces['1'] = 'bbbbbbbb';
     expect(attention.watched('1')).toBe(false);
     expect(attention.watched('2')).toBe(true);
     attention.setTerminal('1', 'done', 'new');
-    expect(attention.shownAttention('1')).toEqual({ state: 'done', message: 'new' });
+    const mark = { state: 'done', message: 'new' };
+    expect(attention.shownAttention('1')).toEqual(mark);
     expect(entered()).toMatchObject([{ source: 'term:1' }]);
-    // The window shows the new terminal once it says so.
-    attention.setViewing(laptop, ['1', '2'], true);
+
+    // A window that was offline meanwhile says what it still shows.
+    attention.setViewing(phone, old, true);
+    attention.interact(old[0]!);
+    // It can also not know which terminal it is.
+    attention.setViewing(laptop, tabs('1'), true);
+    attention.interact({ id: '1' });
+    attention.placesChanged();
+    expect(attention.shownAttention('1')).toEqual(mark);
+
+    attention.setViewing(phone, [{ id: '1', nonce: 'bbbbbbbb' }], true);
     expect(attention.shownAttention('1')).toBeUndefined();
+  });
+
+  it('counts what a window said before the server knew its tabs', () => {
+    const { attention, nonces, entered } = setup();
+    attention.setViewing(laptop, [{ id: '0', nonce: 'aaaaaaaa' }], true);
+    expect(attention.watched('0')).toBe(false);
+    nonces['0'] = 'aaaaaaaa';
+    attention.setTerminal('0', 'done');
+    expect(attention.shownAttention('0')).toBeUndefined();
+    expect(entered()).toEqual([]);
   });
 
   it('lists the places it holds and drops everything at one that is gone', () => {

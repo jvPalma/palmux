@@ -5,7 +5,7 @@
 // the first render) and apply later setting changes imperatively. All addons —
 // including WebGL, which must load after open() — are loaded in our own effect.
 
-import { useCallback, useEffect, useMemo, useRef, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useXTerm } from './useXTerm';
 import type { ITerminalInitOnlyOptions, ITerminalOptions, Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -16,7 +16,8 @@ import { createOsc8Tracker, findRegexLinkInRow, isSafeUrl, normalizeUrl } from '
 import { ClipboardAddon } from '@xterm/addon-clipboard';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebglAddon } from '@xterm/addon-webgl';
-import { ImageAddon } from '@xterm/addon-image';
+import type { ImageAddon } from './vendor/addon-image/ImageAddon';
+import { loadedImageModule, loadImageModule } from './image-module';
 import { imageAddonOptions } from './image-support';
 import { resolveMobileMode, type ClientSettings } from '../settings/settings';
 import { getProfile, toXtermTheme } from '../settings/themes';
@@ -26,7 +27,9 @@ import { stripTrailingSpaces } from './copy-text';
 
 export interface UseTerminalParams {
   settings: ClientSettings;
-  onData: (data: string) => void;
+  /** `byUser` is xterm's own word on where `data` comes from: true for a key, a paste and anything done
+   *  with the mouse, its reports included, and false for what the terminal says by itself. */
+  onData: (data: string, byUser: boolean) => void;
   onResize?: (cols: number, rows: number) => void;
   /** Called after copy-on-select lands text in the clipboard (e.g. show a toast). */
   onAutoCopy?: () => void;
@@ -38,6 +41,12 @@ export interface UseTerminalParams {
   getFocused?: () => boolean;
   /** Open this pane's search bar (used by the ctrlFSearch interception toggle). */
   onSearch?: () => void;
+  /** Takes what the terminal answers to a Kitty command and to a primary device-attributes query. By
+   *  default it goes to `onData`. */
+  onReply?: (reply: string) => void;
+  /** True once the server has said it answers primary device-attributes queries, which silences this
+   *  side. A ref, read per query, because the server says so after the terminal exists. */
+  answersDa1Ref?: { current: boolean };
 }
 
 // Ctrl+Shift+V paste: text when the clipboard has any, otherwise hand an image
@@ -78,8 +87,18 @@ export function openLink(url: string): void {
   window.open(target, '_blank', 'noopener,noreferrer');
 }
 
+/** What the terminal says it is: with the image addon, one that draws SIXEL (`4`). */
+const DA1_WITH_IMAGES = '\x1b[?62;4;9;22c';
+const DA1_PLAIN = '\x1b[?1;2c';
+
+/** The part of xterm's core read here, which is good for the version the client pins. */
+interface TerminalWithCore {
+  _core: { coreService: { onUserInput: (listener: () => void) => { dispose: () => void } } };
+}
+
 export interface UseTerminalResult {
   ref: RefObject<HTMLDivElement | null>;
+  /** Null until everything that parses its output is in it. */
   instance: Terminal | null;
   fit: () => void;
   search: () => SearchAddon | null;
@@ -101,6 +120,8 @@ export interface UseTerminalResult {
   clearLinks: () => void;
   /** Forget the OSC 133 output range — call alongside `Terminal.reset()`. */
   clearOutputZone: () => void;
+  /** Forget every image, drawn, kept or arriving — call alongside `Terminal.reset()`. */
+  clearImages: () => void;
 }
 
 export function useTerminal(params: UseTerminalParams): UseTerminalResult {
@@ -140,12 +161,14 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
   const instanceRef = useRef<Terminal | null>(null);
   instanceRef.current = instance;
   const onDataRef = useRef(params.onData);
+  const onReplyRef = useRef(params.onReply);
   const onResizeRef = useRef(params.onResize);
   const onAutoCopyRef = useRef(params.onAutoCopy);
   const onPasteImageRef = useRef(params.onPasteImage);
   const getFocusedRef = useRef(params.getFocused);
   useEffect(() => {
     onDataRef.current = params.onData;
+    onReplyRef.current = params.onReply;
     onResizeRef.current = params.onResize;
     onAutoCopyRef.current = params.onAutoCopy;
     onPasteImageRef.current = params.onPasteImage;
@@ -300,7 +323,18 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
     document.addEventListener('visibilitychange', onFocusVisibility);
     applyCursor();
 
-    const dataDisp = instance.onData((d) => onDataRef.current(d));
+    // xterm tells the two apart itself, though its public API does not: `onUserInput` fires within the
+    // same call, right before the `onData` of what the user did, and never for an answer to a query.
+    const { coreService } = (instance as unknown as TerminalWithCore)._core;
+    let fromUser = false;
+    const userDisp = coreService.onUserInput(() => {
+      fromUser = true;
+    });
+    const dataDisp = instance.onData((d) => {
+      const byUser = fromUser;
+      fromUser = false;
+      onDataRef.current(d, byUser);
+    });
     const resizeDisp = instance.onResize(({ cols, rows }) => onResizeRef.current?.(cols, rows));
 
     // Ctrl+Shift+C / Ctrl+Shift+V — the standard Linux-terminal clipboard combo.
@@ -389,6 +423,7 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
     if (host) ro.observe(host);
 
     return () => {
+      userDisp.dispose();
       dataDisp.dispose();
       resizeDisp.dispose();
       selDisp.dispose();
@@ -405,46 +440,88 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
     };
   }, [instance, ref, doFit, applyCursor]);
 
-  // ── Inline images (SIXEL + iTerm2 IIP) ──────────────────────────────────────
+  // ── Inline images (SIXEL, iTerm2 IIP, Kitty) and the DA1 answer ─────────────
   //
   // Its own effect rather than a line in the addon block above, because this one
   // is a LIVE TOGGLE and loading it is not a private decision: besides claiming
-  // `DCS q` and `OSC 1337`, the addon answers DA1 as a sixel-capable terminal
-  // (`CSI ?62;4;9;22c`) and switches on the pixel-geometry window reports
-  // (CSI 14t/16t/18t). That handshake is the whole point — it is what makes timg,
-  // chafa, yazi and friends emit actual pixels instead of unicode half-blocks —
-  // but it also means turning the setting off has to genuinely unregister them
-  // again, which only `dispose()` does. Hence create-and-dispose, not a flag.
+  // `DCS q`, `OSC 1337` and `APC G`, the addon answers DA1 as a sixel-capable
+  // terminal and switches on the pixel-geometry window reports (CSI 14t/16t/18t).
+  // Turning the setting off has to genuinely unregister them again, which only
+  // `dispose()` does. Hence create-and-dispose, not a flag.
   //
-  // Two things follow from that handshake being answered over our own wire:
-  //   • The DA1/`t` replies travel back through TerminalPane's REPORT_RE gate,
-  //     which drops reports while the document is unfocused or within a second
-  //     of regaining focus. A probe fired in that window sees no sixel support
-  //     and the app falls back to blocks — the gate exists to keep replayed
-  //     history from answering, and that trade stays as it is.
-  //   • Image storage is not cleaned up here. Each image is anchored to a buffer
-  //     marker, and `Terminal.reset()` (what a tab switch does) rebuilds the
-  //     buffers, so the markers dispose and the addon evicts on its own.
+  // The addon is a chunk of its own (`image-module.ts`), and the first terminal waits
+  // for it: the instance is handed over once it is in, so its parsers are there before
+  // the first output, or once it is known that it is not coming. Only that first time:
+  // a terminal that is in use keeps running while a setting changed later loads it.
   //
-  // Kitty's graphics protocol is deliberately absent: it exists only in this
-  // addon's 0.10 beta line, which requires xterm 6.1-beta — two majors ahead —
-  // and IIP already covers the same clients.
+  // DA1 has ONE owner, and it is the server when it says so (`answersDa1Ref`): a
+  // program that asks while no window is attached, or while this one replays, still
+  // gets its reply, and tmux learns `sixel` from nothing else. An older server leaves
+  // it to this side. xterm asks the NEWEST handler first and the addon registers one
+  // every time it loads, so the handler here is registered after it. It gives the
+  // reply too, instead of letting the addon's or xterm's own run: both send it as
+  // typed input, which goes nowhere while `disableStdin` is set, as it is on a phone.
+  //
+  // `readKittyFile` is never passed: it would let any program that prints here name
+  // a file to read (vendor/addon-image/VENDOR.md).
+  const { answersDa1Ref } = params;
+  const { inlineImages } = params.settings;
+  const [imageModule, setImageModule] = useState(loadedImageModule);
+  const [settled, setSettled] = useState(!inlineImages || imageModule !== null);
   useEffect(() => {
-    if (!instance || !params.settings.inlineImages) return;
-    const addon = new ImageAddon(imageAddonOptions(resolveMobileMode(params.settings.mobileMode)));
+    if (!inlineImages || imageModule) {
+      setSettled(true);
+      return;
+    }
+    let wanted = true;
+    void loadImageModule().then((module) => {
+      if (!wanted) return;
+      setImageModule(module);
+      setSettled(true);
+    });
+    return () => {
+      wanted = false;
+    };
+  }, [inlineImages, imageModule]);
+
+  const imagesRef = useRef<ImageAddon | null>(null);
+  useEffect(() => {
+    if (!instance) return;
+    // Not through xterm, for the reason above.
+    const reply = (data: string): void => {
+      if (onReplyRef.current) onReplyRef.current(data);
+      else onDataRef.current(data, false);
+    };
+    const addon =
+      inlineImages && imageModule
+        ? new imageModule.ImageAddon({
+            ...imageAddonOptions(resolveMobileMode(params.settings.mobileMode)),
+            kittySupport: true,
+            showPlaceholder: false,
+            onKittyReply: reply,
+          })
+        : null;
     try {
-      instance.loadAddon(addon);
+      if (addon) instance.loadAddon(addon);
     } catch {
       return; // terminal already disposed
     }
+    imagesRef.current = addon;
+    const da1 = instance.parser.registerCsiHandler({ final: 'c' }, (query) => {
+      if (query.length > 1 || (query.length === 1 && query[0] !== 0)) return false;
+      if (answersDa1Ref?.current !== true) reply(addon ? DA1_WITH_IMAGES : DA1_PLAIN);
+      return true;
+    });
     return () => {
+      da1.dispose();
+      imagesRef.current = null;
       try {
-        addon.dispose();
+        addon?.dispose();
       } catch {
         /* terminal disposed first — its own disposables already ran */
       }
     };
-  }, [instance, params.settings.inlineImages, params.settings.mobileMode]);
+  }, [instance, answersDa1Ref, inlineImages, imageModule, params.settings.mobileMode]);
 
   // Force a glyph re-measure/re-rasterize. Needed when a discovered web font
   // (settings/fonts.ts) finishes loading AFTER the terminal already measured
@@ -558,10 +635,12 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
     outStartRef.current = null;
     outEndRef.current = null;
   }, []);
+  // Stable for the same reason.
+  const clearImages = useCallback(() => void imagesRef.current?.reset(), []);
 
   return {
     ref,
-    instance,
+    instance: settled ? instance : null,
     fit: doFit,
     search: () => searchRef.current,
     serialize: serializeBuffer,
@@ -589,6 +668,13 @@ export function useTerminal(params: UseTerminalParams): UseTerminalResult {
      * output and the phone's tap resolver read the next session's rows as that session's output.
      */
     clearOutputZone,
+    /**
+     * Forget the images. MUST be called with `Terminal.reset()`, which disposes only the buffer
+     * markers that images drawn in cells hang on (`ESC c` is what resets the addon). A Kitty file, its
+     * virtual placement and an unfinished transfer have none, and are named by an id the program
+     * chose: the next session's placeholder cells for that id drew the previous session's image.
+     */
+    clearImages,
     /** Re-evaluate the focus-aware cursor (call when the pane's focus changes). */
     syncCursor: applyCursor,
   };

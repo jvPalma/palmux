@@ -4,6 +4,97 @@ All notable changes to palmux are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] — 2026-12-24
+
+Shells that outlive the server, agents you can follow from any device, a chat view of a Claude Code
+session, a desktop sidebar, Kitty images, and a markdown editor you type into as you read.
+
+### Highlights
+
+- **A restart no longer ends your shells.** They now belong to the PTY host, a small Rust program of its
+  own. Restarting or updating the server leaves them running, and every window reconnects to them.
+  **The first start of 2.0.0 is still a cold one**: see Upgrade notes.
+- **See which agent needs you.** A terminal tab carries a mark when its agent waits for an answer or has
+  finished. Run `palmux hooks install` once for Claude Code to report by itself, and set `notify` to get
+  a push on your phone when nobody is looking.
+- **A terminal as a chat.** Ctrl+Alt+A shows a Claude Code session as a conversation you can answer, on
+  the desktop and on a phone. It is the same session, and palmux calls no model API.
+- **A sidebar with every tab.** The desktop lists all tabs and groups down the left edge, whatever pane
+  they are in, and counts the terminals that wait or have finished.
+- **Type in the formatted markdown.** Read on a `.md` file is an editor, and the parts you do not touch
+  keep their exact source.
+
+### Added
+
+- **PTY host.** `yarn build:native` builds it (Rust, Linux x86-64). Without it palmux runs the shells in
+  the server, as before. `scripts/stop.sh --all` ends the host and its shells; plain `stop.sh` leaves them
+  running for the next start.
+- **Marks on terminal tabs**, on the strip, in the sidebar and in the phone's drawer: waiting, done and
+  bell. They come from Claude Code's hooks, `palmux notify <working|waiting|done|none>`, a bell, and the
+  OSC 9 and OSC 777 notifications. Looking at the terminal clears its mark. Inside tmux the mark follows
+  the pane to whichever tab shows it.
+- **Push notifications through ntfy.** Set `notify.ntfy` (`url`, `topic`, and a token in
+  `~/.config/palmux/env`). With `publicUrl` set, a tap opens the terminal.
+- **Chat view**, also as Show as chat in the tab menu, with a message field, Stop, and buttons to answer
+  a permission request. A Claude Code session started without the hooks can be read but not written to.
+- **Workspace sidebar.** Ctrl+Alt+B or the button at the top of the rail shows and hides it. Rows drag to
+  reorder and to join or leave a group.
+- **Kitty graphics**: `chafa -f kitty`, and inside tmux `chafa -f kitty --passthrough tmux` with
+  `set -g allow-passthrough on`.
+- **Mermaid diagrams** in markdown, in the theme's colours.
+- **HTML files have a Read view.** It runs the page's own scripts and styles and loads nothing from the
+  network.
+- **Ctrl+Alt+P goes to a file** of the active Source Control project by name.
+- **Phone width for a web tab.** A button in its header shows the page 390px wide.
+- **Ghostty themes.** Settings → Theme → Import takes a Ghostty theme's URL, or the whole file pasted.
+- **`palmux skill` and `palmux mcp`** let an agent use palmux: `claude mcp add palmux -- palmux mcp`. The
+  same text is at `/palmux-skill-and-mcp.txt`, with no login and nothing about the machine.
+- **`palmux` works from a bundle.** `bin/palmux open <file>` runs the command and `bin/palmux` the server.
+  In a checkout `yarn build:cli` makes the command start faster.
+- **`PALMUX_TAB_ID` and `PALMUX_TAB_GEN`** in every shell name the terminal it runs in.
+
+### Changed
+
+- **The desktop is denser.** Buttons, fields, tabs and menu items are 24px high (28px before). A phone
+  keeps 36px.
+- **A markdown file that formatted editing would change opens in Edit** and says so: front matter, some
+  HTML, link definitions, mixed line endings, or a very large file.
+- **A shell that cannot start says why.** The pane shows the error and keeps the tab and what it was
+  running, so Reconnect can try again.
+- **A phone holds less for terminal images**: 2.4 megapixels an image and at most 30 MB a terminal.
+- **The server answers a program's question about the terminal (DA1) itself**, so tmux learns that images
+  work even with no window open.
+
+### Fixed
+
+- **A reconnect no longer lands in another terminal.** When a terminal has closed and a new one took its
+  number, the pane says "This tab is another terminal now." and offers to open it. A window still on 1.4 never
+  starts a shell under a closed terminal's number and never takes a terminal another window shows.
+- **Two windows that create a terminal at the same moment** each get one of their own.
+- **A tab switch no longer shows an image of the terminal you left.**
+- **A slow reconnect keeps the last screen** until the new one is there.
+- **An interrupted update no longer leaves palmux without a bundle.** The previous one goes back on the
+  next start or the next check.
+
+### Removed
+
+- **The hand-over of shells on `SIGUSR1`.** The PTY host replaces it.
+
+### Upgrade notes
+
+- **The first restart into 2.0.0 is a cold start.** A 1.4 server owns its shells, so they end with it.
+  Terminals come back in their folder with their command typed again. `tmux` sessions reattach; a shell
+  that was not in `tmux` loses what it was running, so choose the moment. Later restarts keep the shells.
+- **Build the PTY host before that restart**: install `rustup`, run `rustup target add
+  x86_64-unknown-linux-musl`, then `yarn build:native`. Without it every restart stays a cold one.
+- **Run `palmux hooks install` once per machine** for Claude Code to report and to answer from the chat
+  view. A Claude Code session that was already open may need a new start to pick the hooks up.
+- **Reload each window** after the restart (Settings → Reload app).
+- **Kitty graphics in tmux** need `set -g allow-passthrough on` in `~/.tmux.conf`, and
+  `--passthrough tmux` on the `chafa` command.
+- **To go back to 1.4**, run `scripts/stop.sh --all` first. 1.4 does not know the PTY host, and its
+  shells would run on unseen.
+
 ## [1.4.0] — 2026-12-11
 
 Two new shortcuts, a chosen tab that takes the keyboard at once, app shortcuts inside a proxied web

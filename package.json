@@ -1,6 +1,6 @@
 {
   "name": "palmux",
-  "version": "1.4.0",
+  "version": "2.0.0",
   "description": "Self-hostable GPU-accelerated web terminal, built to make driving tmux from a phone feel like Termux.",
   "repository": {
     "type": "git",
@@ -14,6 +14,7 @@
   ],
   "scripts": {
     "build": "yarn workspace @palmux/shared build && yarn workspace @palmux/client build && yarn workspace @palmux/server build",
+    "build:cli": "node scripts/build-cli.mjs --out packages/server/dist/palmux-cli.mjs",
     "build:native": "cd native && cargo build --release --locked --target x86_64-unknown-linux-musl",
     "dev:server": "yarn workspace @palmux/server dev",
     "dev:client": "yarn workspace @palmux/client dev",
@@ -33,11 +34,12 @@
     "format:check": "oxfmt --check"
   },
   "devDependencies": {
+    "esbuild": "0.25.12",
     "oxfmt": "0.59.0",
     "oxlint": "1.74.0"
   },
   "resolutions": {
-    "@xterm/xterm": "6.0.0"
+    "@xterm/xterm": "6.1.0-beta.340"
   },
   "packageManager": "yarn@4.13.0"
 }

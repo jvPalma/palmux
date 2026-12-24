@@ -9,6 +9,7 @@ import {
   type ClientMessage,
   type CliResultMessage,
   type ServerMessage,
+  type ShownTab,
   type JsonObject,
   type TabKind,
 } from '@palmux/shared';
@@ -61,8 +62,12 @@ export class WsClient {
     // watchdog fired) may still be alive and slow rather than truly dead, and
     // anything it delivers now speaks for a connection we have already replaced
     // — including the server's takeover notice, which would otherwise surface as
-    // "opened somewhere else" for a session this client never lost.
-    this.abandon();
+    // "opened somewhere else" for a session this client never lost. That it is over is said here
+    // when the browser has not: a closing handshake can wait long after the network came back.
+    if (this.abandon()) {
+      this.closeHandlers.forEach((h) => h());
+      if (this.destroyed || this.stopped) return;
+    }
     try {
       this.ws = new WebSocket(this.url);
       this.ws.binaryType = 'arraybuffer';
@@ -85,6 +90,7 @@ export class WsClient {
       };
 
       this.ws.onclose = () => {
+        this.ws = null;
         this.stopHeartbeat();
         this.closeHandlers.forEach((h) => h());
         if (!this.destroyed && !this.stopped) {
@@ -106,20 +112,28 @@ export class WsClient {
    * Detach and close the current socket so nothing it emits from here on can
    * reach the app. Silencing `onclose` too is deliberate: the caller is already
    * making the replacement, so the abandoned socket must not also schedule one.
+   * True when it was one whose close the browser has not reported.
    */
-  private abandon(): void {
+  private abandon(): boolean {
     const ws = this.ws;
-    if (!ws) return;
+    if (!ws) return false;
+    this.silence();
     this.ws = null;
-    ws.onopen = null;
-    ws.onmessage = null;
-    ws.onclose = null;
-    ws.onerror = null;
     try {
       ws.close();
     } catch {
       /* already closing */
     }
+    return true;
+  }
+
+  /** Nothing the current socket emits from here on reaches anyone. */
+  private silence(): void {
+    if (!this.ws) return;
+    this.ws.onopen = null;
+    this.ws.onmessage = null;
+    this.ws.onclose = null;
+    this.ws.onerror = null;
   }
 
   /**
@@ -129,6 +143,15 @@ export class WsClient {
    */
   dropTmuxTarget(): void {
     this.url = this.url.replace(/&tmux=[^&]*/, '');
+  }
+
+  /**
+   * Later reconnects of this client name the terminal they are for. A terminal this window creates
+   * has no nonce until the server's greeting on this socket brings one, and without one a reconnect
+   * would start a new shell under the id once the shell is gone.
+   */
+  setNonce(nonce: string): void {
+    this.url = `${this.url.replace(/&nonce=[^&]*/, '')}&nonce=${nonce}`;
   }
 
   /** Halt auto-reconnect (e.g. after the PTY exits). A full reload restarts it. */
@@ -237,11 +260,25 @@ export class WsClient {
   sendExtraKeys(extraKeys: JsonObject): void {
     this.sendMessage({ type: 'extraKeys', extraKeys });
   }
-  sendKill(id: string): boolean {
-    return this.sendMessage({ type: 'kill', id });
+  /** Close tab `id`; with a `nonce`, only while it is that terminal (`TabMeta.nonce`). */
+  sendKill(id: string, nonce?: string): boolean {
+    return this.sendMessage({ type: 'kill', id, ...(nonce !== undefined ? { nonce } : {}) });
   }
-  sendImportTheme(source: string): boolean {
-    return this.sendMessage({ type: 'importTheme', source });
+  /** `content` is the text of a pasted theme file, which has no `source` to fetch it from. */
+  sendImportTheme(source: string, content?: string): boolean {
+    return this.sendMessage({
+      type: 'importTheme',
+      source,
+      ...(content !== undefined ? { content } : {}),
+    });
+  }
+  /** The tabs this window shows, one per pane, and whether the user is looking at them. */
+  sendViewing(tabs: ShownTab[], visible: boolean): boolean {
+    return this.sendMessage({ type: 'viewing', tabs, visible });
+  }
+  /** The user pressed a key or the pointer in the pane showing `id`, the terminal `nonce` names. */
+  sendInteract(id: string, nonce?: string): boolean {
+    return this.sendMessage({ type: 'interact', id, ...(nonce !== undefined ? { nonce } : {}) });
   }
   sendCreateTab(spec: {
     kind: TabKind;
@@ -302,13 +339,24 @@ export class WsClient {
     return this.sendMessage({ type: 'groupUpdate', ...patch });
   }
 
-  destroy(): void {
+  /**
+   * The owner is done with this connection but may still have something to send on it: nothing is heard
+   * from it any more and it does not come back, but an open socket takes frames until `destroy`. One
+   * that is not open yet is closed here, before the server hears of it.
+   */
+  retire(): void {
     this.destroyed = true;
     this.stopHeartbeat();
     clearTimeout(this.reconnectTimer);
     window.removeEventListener('online', this.onOnline);
     document.removeEventListener('visibilitychange', this.onVisible);
-    // Detach before closing: a frame arriving after the owner unmounted would
+    if (this.isOpen()) this.silence();
+    else this.abandon();
+  }
+
+  destroy(): void {
+    this.retire();
+    // Detached before it is closed: a frame arriving after the owner unmounted would
     // otherwise still run its handlers.
     this.abandon();
   }

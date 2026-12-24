@@ -1,20 +1,29 @@
 // The pane's answer to the server's eviction notice. xterm, the upload hook and the gestures are
 // mocked at their seams; the data socket is a fake that this test speaks for.
+import type { ComponentProps } from 'react';
 import { act, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CliGoto, CliResultEntry, CliResultMessage, ServerMessage } from '@palmux/shared';
 import { DEFAULTS } from '../settings/settings';
 import { createSplitRegistry } from '../session/SplitFocusContext';
 import { TerminalPane } from './TerminalPane';
-import { requestTabFocus, resetTabFocus } from '../session/tab-focus';
+import { session } from '../agent/agent-test-support';
+import { readDraft, resetDrafts } from '../agent/chat-drafts';
+import { followSessions, resetShown } from '../agent/shown-session';
+import { requestTabFocus, resetTabFocus, takeTabFocus } from '../session/tab-focus';
+import type { UseTerminalParams } from './useTerminal';
+import type { useFileUpload } from './useFileUpload';
 
 const { sockets } = vi.hoisted(() => ({
   sockets: [] as Array<{
     url: string;
     message: (msg: ServerMessage) => void;
     open: () => void;
+    close: () => void;
     stopped: boolean;
     results: CliResultMessage[];
+    sizes: Array<[number, number]>;
+    nonces: string[];
   }>,
 }));
 
@@ -23,8 +32,11 @@ vi.mock('../lib/ws', () => ({
     url: string;
     stopped = false;
     results: CliResultMessage[] = [];
+    sizes: Array<[number, number]> = [];
+    nonces: string[] = [];
     private readonly messageHandlers: Array<(msg: ServerMessage) => void> = [];
     private readonly openHandlers: Array<() => void> = [];
+    private readonly closeHandlers: Array<() => void> = [];
     constructor(url: string) {
       this.url = url;
       sockets.push(this as never);
@@ -35,6 +47,9 @@ vi.mock('../lib/ws', () => ({
     open() {
       for (const h of this.openHandlers) h();
     }
+    close() {
+      for (const h of this.closeHandlers) h();
+    }
     onBinary() {}
     onMessage(h: (msg: ServerMessage) => void) {
       this.messageHandlers.push(h);
@@ -42,12 +57,21 @@ vi.mock('../lib/ws', () => ({
     onOpen(h: () => void) {
       this.openHandlers.push(h);
     }
+    onClose(h: () => void) {
+      this.closeHandlers.push(h);
+    }
     connect() {}
     stopReconnect() {
       this.stopped = true;
     }
+    retire() {}
     destroy() {}
-    sendResize() {}
+    sendResize(cols: number, rows: number) {
+      this.sizes.push([cols, rows]);
+    }
+    setNonce(nonce: string) {
+      this.nonces.push(nonce);
+    }
     sendInput() {
       return true;
     }
@@ -87,15 +111,28 @@ const terminal = {
   outputZone: () => null,
   clearLinks: () => {},
   clearOutputZone: () => {},
+  clearImages: () => {},
 };
-vi.mock('./useTerminal', () => ({ openLink: () => {}, useTerminal: () => terminal }));
+/** What the pane hands the two hooks, read as they would read it: at the moment something happens. */
+let terminalParams: UseTerminalParams;
+let uploadParams: Parameters<typeof useFileUpload>[0];
+vi.mock('./useTerminal', () => ({
+  openLink: () => {},
+  useTerminal: (params: UseTerminalParams) => {
+    terminalParams = params;
+    return terminal;
+  },
+}));
 vi.mock('./useFileUpload', () => ({
-  useFileUpload: () => ({
-    dragActive: false,
-    openPicker: () => false,
-    openImagePicker: () => false,
-    uploadFile: () => Promise.resolve(),
-  }),
+  useFileUpload: (params: typeof uploadParams) => {
+    uploadParams = params;
+    return {
+      dragActive: false,
+      openPicker: () => false,
+      openImagePicker: () => false,
+      uploadFile: () => Promise.resolve(),
+    };
+  },
 }));
 vi.mock('../mobile/useMobileGestures', () => ({ useMobileGestures: () => {} }));
 const { downloadFromServer } = vi.hoisted(() => ({
@@ -111,6 +148,7 @@ const pane = (
     onCliGit?: (repo: string) => { results: CliResultEntry[]; note?: string };
     onCliWeb?: (url: string) => CliResultEntry;
   } = {},
+  extra: Partial<ComponentProps<typeof TerminalPane>> = {},
 ) => (
   <TerminalPane
     slot="p0"
@@ -129,8 +167,11 @@ const pane = (
     onCliWeb={cli.onCliWeb ?? ((url) => ({ path: url, ok: true }))}
     onFocusRequest={() => {}}
     gestures={{ getFontSize: () => 14, setFontSize: () => {}, focusKeyboard: () => {} }}
+    {...extra}
   />
 );
+const paneWith = (sessionId: string, extra: Partial<ComponentProps<typeof TerminalPane>>) =>
+  pane(sessionId, undefined, {}, extra);
 const overlay = () => screen.queryByRole('alertdialog');
 const socketFor = (id: string) => sockets.filter((s) => s.url.includes(`session=${id}&`)).at(-1)!;
 
@@ -223,6 +264,240 @@ describe('TerminalPane keyboard focus', () => {
     act(() => socketFor('3').message({ type: 'detached' }));
     requestTabFocus('3');
     expect(instance.focus).not.toHaveBeenCalled();
+  });
+});
+
+// The chat covers the terminal, which stays mounted and attached under it. Everything that would move
+// the keyboard, a paste or the focus to the hidden terminal has to go to the composer instead.
+describe('TerminalPane under the chat', () => {
+  beforeEach(() => {
+    sockets.length = 0;
+    instance.focus.mockClear();
+    resetTabFocus();
+    resetShown();
+    resetDrafts();
+  });
+
+  it('leaves the request for the keyboard to the composer, and takes it once the chat is off', () => {
+    const { rerender } = render(paneWith('3', { chatOn: true }));
+    requestTabFocus('3');
+    expect(instance.focus).not.toHaveBeenCalled();
+    rerender(paneWith('3', { chatOn: false }));
+    expect(instance.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('takes nothing the composer already took', () => {
+    const { rerender } = render(paneWith('3', { chatOn: true }));
+    requestTabFocus('3');
+    expect(takeTabFocus('3')).toBe(true);
+    rerender(paneWith('3', { chatOn: false }));
+    expect(instance.focus).not.toHaveBeenCalled();
+  });
+
+  it('is not the focused pane to a paste or a clipboard chord, and does not take focus after an upload', () => {
+    const { rerender } = render(paneWith('3', { chatOn: true }));
+    expect(terminalParams.getFocused?.()).toBe(false);
+    expect(uploadParams.getFocused?.()).toBe(false);
+    uploadParams.onUploaded?.();
+    expect(instance.focus).not.toHaveBeenCalled();
+
+    rerender(paneWith('3', { chatOn: false }));
+    expect(terminalParams.getFocused?.()).toBe(true);
+    expect(uploadParams.getFocused?.()).toBe(true);
+    uploadParams.onUploaded?.();
+    expect(instance.focus).toHaveBeenCalledTimes(1);
+  });
+
+  // Typed into the hidden terminal they would wait unseen on Claude's input line, and go out with the
+  // next message sent from the chat.
+  it('puts dictated words and an uploaded file’s path in the message, not in the terminal', () => {
+    const registry = createSplitRegistry();
+    const { rerender } = render(paneWith('3', { registry, chatOn: true }));
+    const typed = vi.spyOn(sockets[0] as unknown as { sendInput: () => boolean }, 'sendInput');
+    // No session to write to: the caller hears that nothing took the words.
+    expect(registry.apiFor('p0')?.paste('fix the bug')).toBe(false);
+    followSessions('3', [session()], true);
+    expect(registry.apiFor('p0')?.paste('fix the bug')).toBe(true);
+    expect(uploadParams.getMessage?.()?.('/tmp/shot.png')).toBe(true);
+    expect(readDraft(session()).text).toBe('fix the bug /tmp/shot.png');
+    expect(typed).not.toHaveBeenCalled();
+
+    rerender(paneWith('3', { registry, chatOn: false }));
+    expect(uploadParams.getMessage?.()).toBeNull();
+    expect(uploadParams.sendToPty('/tmp/shot.png')).toBe(true);
+    expect(registry.apiFor('p0')?.paste('ls')).toBe(true);
+    expect(typed.mock.calls).toEqual([['/tmp/shot.png'], ['ls']]);
+  });
+
+  // The terminal's overlays carry a z-index the chat's box does not outrank, and its controls would
+  // still take a Tab.
+  it('is hidden, and still says which terminal it is', () => {
+    const { rerender } = render(paneWith('3', { chatOn: true }));
+    const wrap = document.querySelector<HTMLElement>('.term-wrap')!;
+    expect(wrap).not.toBeVisible();
+    expect(wrap.dataset['terminalTab']).toBe('3');
+    rerender(paneWith('3', { chatOn: false }));
+    expect(wrap).toBeVisible();
+  });
+
+  it('does not pull focus onto the button of a card the chat hides, and does when the chat goes', () => {
+    const { rerender } = render(paneWith('3', { chatOn: true }));
+    act(() => socketFor('3').message({ type: 'detached' }));
+    expect(screen.getByTestId('exit-reconnect')).not.toHaveFocus();
+    rerender(paneWith('3', { chatOn: false }));
+    expect(screen.getByTestId('exit-reconnect')).toHaveFocus();
+  });
+});
+
+// On the phone the composer grows with the draft, and the keyboard comes and goes with it. The terminal
+// under the chat keeps its height through all of it, so it never refits and its shell is told nothing.
+describe('TerminalPane height under the chat on a phone', () => {
+  const host = () => document.querySelector<HTMLElement>('.term-host')!;
+  let room = 0;
+  beforeEach(() => {
+    sockets.length = 0;
+    room = 700;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () => ({ height: room, width: 390 }) as DOMRect,
+    );
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('keeps the height it had when the chat went up, and follows its pane again after', () => {
+    const { rerender } = render(paneWith('3', { mobileActive: true, chatOn: false }));
+    expect(host().style.height).toBe('');
+    rerender(paneWith('3', { mobileActive: true, chatOn: true }));
+    room = 320; // the keyboard came up and the draft grew
+    rerender(paneWith('3', { mobileActive: true, chatOn: true, focused: false }));
+    expect(host().style.height).toBe('700px');
+    rerender(paneWith('3', { mobileActive: true, chatOn: false }));
+    expect(host().style.height).toBe('');
+  });
+
+  it('follows its pane on a desktop, where the composer takes no height from it', () => {
+    render(paneWith('3', { chatOn: true }));
+    expect(host().style.height).toBe('');
+  });
+});
+
+// A toggle of a panel beside the panes refits every terminal several times over; the pane reports one.
+it('sends one size for a pause, however often the terminal is refitted in it', () => {
+  sockets.length = 0;
+  const { rerender } = render(paneWith('3', { resizePaused: true }));
+  act(() => terminalParams.onResize?.(70, 24));
+  act(() => terminalParams.onResize?.(60, 24));
+  act(() => terminalParams.onResize?.(50, 24));
+  rerender(paneWith('3', { resizePaused: false }));
+  expect(socketFor('3').sizes).toEqual([[50, 24]]);
+});
+
+// An id is given to another terminal once its shell closes. The nonce says which one the pane is on.
+describe('TerminalPane nonce', () => {
+  const nonceOf = (id: string) => new URL(socketFor(id).url).searchParams.get('nonce');
+  beforeEach(() => {
+    sockets.length = 0;
+  });
+
+  it('names the terminal it attaches to, or says that this window creates it', () => {
+    const { rerender } = render(paneWith('3', { nonce: '0a1b2c3d' }));
+    expect(nonceOf('3')).toBe('0a1b2c3d');
+    rerender(paneWith('4', {}));
+    expect(nonceOf('4')).toBe('');
+  });
+
+  it('keeps the socket when the list brings the nonce, which is for no reconnect of this pane yet', () => {
+    const { rerender } = render(paneWith('4', {}));
+    rerender(paneWith('4', { nonce: '0a1b2c3d' }));
+    expect(sockets).toHaveLength(1);
+    expect(socketFor('4').nonces).toEqual([]);
+  });
+
+  it('is not unsaid by the late close of the connection before this one', () => {
+    const onAttached = vi.fn();
+    render(paneWith('3', { nonce: '0a1b2c3d', onAttached }));
+    const [before] = sockets;
+    act(() => before!.message({ type: 'detached' }));
+    act(() => screen.getByTestId('exit-reconnect').click());
+    const now = socketFor('3');
+    act(() => {
+      now.message({
+        type: 'ready',
+        cols: 80,
+        rows: 24,
+        maxUploadBytes: 1024,
+        webApps: [],
+        version: '2.0.0',
+      });
+      now.message({
+        type: 'sessions',
+        ids: ['3'],
+        titles: {},
+        tabs: [{ id: '3', kind: 'terminal', nonce: '0a1b2c3d' }],
+        groups: [],
+      });
+    });
+    expect(onAttached).toHaveBeenLastCalledWith('3', '0a1b2c3d');
+    act(() => before!.close());
+    expect(onAttached).toHaveBeenLastCalledWith('3', '0a1b2c3d');
+    act(() => now.close());
+    expect(onAttached).toHaveBeenLastCalledWith('3', null);
+  });
+});
+
+// The app's own socket is no witness: after a restart either of the two can be back first, and the
+// server it is back on may not be the one that answered before.
+it('answers device queries itself unless the server of its own socket says it does', () => {
+  sockets.length = 0;
+  render(paneWith('3', {}));
+  const ready = (more: { answersDa1?: true } = {}) =>
+    act(() =>
+      socketFor('3').message({
+        type: 'ready',
+        cols: 80,
+        rows: 24,
+        maxUploadBytes: 1024,
+        webApps: [],
+        version: '2.0.0',
+        ...more,
+      }),
+    );
+  expect(terminalParams.answersDa1Ref?.current).toBe(false);
+  ready({ answersDa1: true });
+  expect(terminalParams.answersDa1Ref?.current).toBe(true);
+  act(() => socketFor('3').open());
+  ready();
+  expect(terminalParams.answersDa1Ref?.current).toBe(false);
+});
+
+// The app tells the server which terminals are being looked at, and nobody looks at one under a card.
+describe('TerminalPane end card report', () => {
+  const calls = (report: ReturnType<typeof vi.fn>) => report.mock.calls;
+  beforeEach(() => {
+    sockets.length = 0;
+  });
+
+  it('comes with the card and goes with it', () => {
+    const onEndCard = vi.fn();
+    render(paneWith('3', { onEndCard }));
+    expect(calls(onEndCard)).toEqual([]);
+    act(() => socketFor('3').message({ type: 'detached' }));
+    expect(calls(onEndCard)).toEqual([['3', true]]);
+    act(() => screen.getByTestId('exit-reconnect').click());
+    expect(calls(onEndCard)).toEqual([
+      ['3', true],
+      ['3', false],
+    ]);
+  });
+
+  it('is taken back when the pane goes, and not made for a card the chat hides', () => {
+    const onEndCard = vi.fn();
+    const { rerender, unmount } = render(paneWith('3', { onEndCard, chatOn: true }));
+    act(() => socketFor('3').message({ type: 'detached' }));
+    expect(calls(onEndCard)).toEqual([]);
+    rerender(paneWith('3', { onEndCard, chatOn: false }));
+    expect(calls(onEndCard)).toEqual([['3', true]]);
+    unmount();
+    expect(calls(onEndCard).at(-1)).toEqual(['3', false]);
   });
 });
 

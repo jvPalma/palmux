@@ -39,6 +39,8 @@ export interface PtySessionInit {
   title?: string;
   restoreCommand?: string;
   answerDa1?: boolean;
+  /** Hears what the shell prints from now on, never the seeded ring. */
+  onOutput?: (data: string) => void;
 }
 
 /**
@@ -159,12 +161,21 @@ const MODE_RE = /\x1b\[\?([\d;]+)([hl])/g;
 
 const DA1_RE = /(?:\x1b\[|\u009b)0?c/g;
 const DA1_REPLY = '\x1b[?62;4;9;22c';
+/** The longest query is four characters: this many of one can have come before the last. */
+const DA1_TAIL = 3;
 
 // A mode set/reset or a title that the end of a chunk cut short. Text that is
 // already complete never matches, so it is not applied twice. The optional last
 // ESC is the first half of a title's ST terminator.
 const UNFINISHED_SEQUENCE_RE = /\x1b(?:\](?:[02](?:;[^\x07\x1b]*\x1b?)?)?|\[(?:\?[\d;]*)?)?$/;
 const SCAN_TAIL_BYTES = 256;
+
+// The same question for a whole replay, asked of its raw bytes: any escape sequence or control
+// string its end cut short, of any length. A string stops at a C1 control (0xC2 and one more
+// byte in UTF-8), as in the client's parser. Only that byte repeats a group: a group repeated
+// for every byte overflows the matcher's stack on a string of some megabytes.
+const UNFINISHED_REPLAY_RE =
+  /(?:\x1b[\x00-\x17\x19\x1c-\x2f\x7f]*|(?:\x1b\[|\xc2\x9b)[\x00-\x17\x19\x1c-\x3f\x7f]*|(?:\x1b\]|\xc2\x9d)[^\x07\x18\x1a\x1b\xc2]*(?:\xc2(?![\x80-\x9f])[^\x07\x18\x1a\x1b\xc2]*)*\x1b?|(?:\x1b[PX^_]|\xc2[\x90\x98\x9e\x9f])[^\x18\x1a\x1b\xc2]*(?:\xc2(?![\x80-\x9f])[^\x18\x1a\x1b\xc2]*)*\x1b?)$/;
 
 /** What of `output` the next chunk may still complete. */
 function unfinishedSequence(output: string): string {
@@ -231,10 +242,13 @@ export class PtySession {
         this.chunks.push(Buffer.from(init.ring.subarray(at, at + SEED_CHUNK_BYTES)));
       }
       this.bufferedBytes = init.ring.length - start;
-      this.scanTail = unfinishedSequence(init.ring.subarray(-SCAN_TAIL_BYTES).toString('utf8'));
+      const end = init.ring.subarray(-SCAN_TAIL_BYTES).toString('utf8');
+      this.scanTail = unfinishedSequence(end);
+      // The query the ring ends in the middle of is answered as its rest arrives.
+      this.da1Tail = end.slice(-DA1_TAIL);
     }
     for (const [mode, on] of init.modes ?? []) this.modeState.set(mode, on);
-    const { restoreCommand, answerDa1 = false } = init;
+    const { restoreCommand, answerDa1 = false, onOutput } = init;
     if (restoreCommand) {
       this.restoreTimer = setTimeout(() => {
         this.restoreTimer = null;
@@ -247,6 +261,7 @@ export class PtySession {
       if (this.disposed) return;
       if (answerDa1) this.replyToDa1(data);
       this.attachment?.onData(data, bytes);
+      onOutput?.(data);
     });
     const offExit = this.pty.onExit((exitCode, signal) => {
       this.alive = false;
@@ -295,9 +310,8 @@ export class PtySession {
   private replyToDa1(data: string): void {
     const tailLength = this.da1Tail.length;
     const stream = this.da1Tail + data;
-    // The longest query is four characters. A match wholly in the tail was
-    // answered when its last character arrived.
-    this.da1Tail = stream.slice(-3);
+    // A match wholly in the tail was answered when its last character arrived.
+    this.da1Tail = stream.slice(-DA1_TAIL);
     for (const match of stream.matchAll(DA1_RE)) {
       if (match.index + match[0].length > tailLength) this.write(DA1_REPLY);
     }
@@ -372,10 +386,19 @@ export class PtySession {
       .toString('latin1')
       .replace(/\x1b\[(>?[\d;]*c|[56]n|1[468]t|\?[\d;]*\$p|\?u)/g, '');
     // Re-assert the live mode state so the client ends the replay in sync even
-    // if the toggling sequences were trimmed out of the ring.
+    // if the toggling sequences were trimmed out of the ring. It goes before a
+    // sequence the ring ends inside: the live output finishes that one, and anything
+    // in between would cut it short and draw the rest of it as text.
     let sync = '';
     for (const [mode, on] of this.modeState) sync += `\x1b[?${mode}${on ? 'h' : 'l'}`;
-    return Buffer.from(scrubbed + sync, 'latin1');
+    const end = UNFINISHED_REPLAY_RE.exec(scrubbed)?.index ?? scrubbed.length;
+    return Buffer.from(scrubbed.slice(0, end) + sync + scrubbed.slice(end), 'latin1');
+  }
+
+  /** Whether another logical client than `clientKey` has the session. */
+  heldByOther(clientKey: string): boolean {
+    if (this.attachment === null) return false;
+    return clientKey === '' || this.attachment.clientKey !== clientKey;
   }
 
   /**

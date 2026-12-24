@@ -80,6 +80,8 @@ const fakeMonaco = {
   KeyCode: { KeyS: 49 },
 };
 vi.mock('./monaco-loader', () => ({ getMonaco: () => fakeMonaco }));
+// A markdown file's formatted view needs a real buffer; its own test gives it one.
+vi.mock('./RichMarkdownEditor', () => ({ RichMarkdownEditor: () => null }));
 
 const simulateEdit = (next: string) => {
   value = next;
@@ -886,7 +888,7 @@ describe('EditorPane live reload', () => {
         tabId={FILE}
         filePath={FILE}
         active
-        shown
+        watching
         fileEtags
         onDirtyChange={onDirtyChange}
         onSaved={onSaved}
@@ -1196,10 +1198,10 @@ describe('EditorPane live reload', () => {
     expect(puts[1]?.ifMatch).toBe('"e1"');
   });
 
-  // Hidden, or in Read, no check runs on a timer and none goes out for a save that is over: the next
+  // Hidden, no check runs on a timer and none goes out for a save that is over: the next
   // save asks itself, and one that could not be sent keeps that save waiting for the save after it.
   it('a hidden pane asks only when a save needs it, and a check that could not be sent keeps the save waiting', async () => {
-    const { onConflict, onSaved } = await renderFile({ shown: false }, { watched: false });
+    const { onConflict, onSaved } = await renderFile({ watching: false }, { watched: false });
     putVersion = 'none';
     simulateEdit('mine');
     ctrlS();
@@ -1265,7 +1267,7 @@ describe('EditorPane live reload', () => {
         tabId={OTHER}
         filePath={OTHER}
         active
-        shown
+        watching
         fileEtags
         onDirtyChange={onDirtyChange}
         onSaved={onSaved}
@@ -1296,11 +1298,11 @@ describe('EditorPane live reload', () => {
   });
 
   it('asks nothing while the pane is hidden, and asks at once when it is shown', async () => {
-    const { view } = await renderFile({ shown: false }, { watched: false });
+    const { view } = await renderFile({ watching: false }, { watched: false });
     await tick(30_000);
     expect(fetchMock).toHaveBeenCalledTimes(1); // the load
     view.rerender(
-      <EditorPane tabId={FILE} filePath={FILE} active shown fileEtags onDirtyChange={vi.fn()} />,
+      <EditorPane tabId={FILE} filePath={FILE} active watching fileEtags onDirtyChange={vi.fn()} />,
     );
     await waitFor(() => expect(polls()).toHaveLength(1));
   });
@@ -1336,7 +1338,7 @@ describe('EditorPane live reload', () => {
         tabId={FILE}
         filePath={FILE}
         active
-        shown={shown}
+        watching={shown}
         fileEtags
         onDirtyChange={onDirtyChange}
         onSaved={onSaved}
@@ -1436,7 +1438,14 @@ describe('EditorPane live reload', () => {
             : answer({ text: 'v1', path: FILE, size: 2, ...named }, 200, header),
       );
       render(
-        <EditorPane tabId={FILE} filePath={FILE} active shown fileEtags onDirtyChange={vi.fn()} />,
+        <EditorPane
+          tabId={FILE}
+          filePath={FILE}
+          active
+          watching
+          fileEtags
+          onDirtyChange={vi.fn()}
+        />,
       );
       expect((await screen.findByTestId('editor-load-error')).textContent).toBe(
         'the server sent no file version; reopen the tab',
@@ -1469,7 +1478,14 @@ describe('EditorPane live reload', () => {
     expect(signal).toBeInstanceOf(AbortSignal);
     expect(signal?.aborted).toBe(false);
     view.rerender(
-      <EditorPane tabId={FILE} filePath={FILE} active shown={false} fileEtags onDirtyChange={vi.fn()} />,
+      <EditorPane
+        tabId={FILE}
+        filePath={FILE}
+        active
+        watching={false}
+        fileEtags
+        onDirtyChange={vi.fn()}
+      />,
     );
     expect(signal?.aborted).toBe(true);
   });
@@ -1726,7 +1742,7 @@ describe('EditorPane live reload', () => {
       status: 200,
       text: async () => 'stored note',
     }));
-    render(<EditorPane tabId="6" active shown fileEtags onDirtyChange={vi.fn()} />);
+    render(<EditorPane tabId="6" active watching fileEtags onDirtyChange={vi.fn()} />);
     await screen.findByText('saved');
     await tick(30_000);
     expect(fetchMock).toHaveBeenCalledTimes(1);

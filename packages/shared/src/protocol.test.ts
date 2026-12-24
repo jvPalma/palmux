@@ -132,37 +132,78 @@ describe('parseServerMessage ready.answersDa1', () => {
 const client = (msg: object) => parseClientMessage(JSON.stringify(msg));
 
 describe('parseClientMessage viewing and interact', () => {
-  it('keeps the shown tabs and the visibility', () => {
-    expect(client({ type: 'viewing', ids: ['0', '3'], visible: true })).toEqual({
+  it('keeps the shown tabs, each with the terminal it is, and the visibility', () => {
+    expect(
+      client({
+        type: 'viewing',
+        tabs: [
+          { id: '0', nonce: '0f9a3c21' },
+          { id: '3', more: 1 },
+        ],
+        visible: true,
+      }),
+    ).toEqual({
       type: 'viewing',
-      ids: ['0', '3'],
+      tabs: [{ id: '0', nonce: '0f9a3c21' }, { id: '3' }],
       visible: true,
     });
   });
 
   it('keeps an empty list: a window that shows no tab has to say so', () => {
-    expect(client({ type: 'viewing', ids: [], visible: false })).toEqual({
+    expect(client({ type: 'viewing', tabs: [], visible: false })).toEqual({
       type: 'viewing',
-      ids: [],
+      tabs: [],
       visible: false,
     });
   });
 
   it.each([
-    ['no ids', { visible: true }],
-    ['an id that is no tab id', { ids: ['../1'], visible: true }],
-    ['ids that are not a list', { ids: '0', visible: true }],
-    ['no visible', { ids: ['0'] }],
-    ['a visible that is not a boolean', { ids: ['0'], visible: 1 }],
+    ['the ids alone, as a window of before the nonces', { ids: ['0'], visible: true }],
+    ['no tabs', { visible: true }],
+    ['a tab that is only its id', { tabs: ['0'], visible: true }],
+    ['an id that is no tab id', { tabs: [{ id: '../1' }], visible: true }],
+    ['a nonce that is none', { tabs: [{ id: '0', nonce: 'nope' }], visible: true }],
+    ['tabs that are not a list', { tabs: { id: '0' }, visible: true }],
+    ['too many tabs', { tabs: Array.from({ length: 1001 }, () => ({ id: '0' })), visible: true }],
+    ['no visible', { tabs: [{ id: '0' }] }],
+    ['a visible that is not a boolean', { tabs: [{ id: '0' }], visible: 1 }],
   ])('refuses viewing with %s', (_label, fields) => {
     expect(client({ type: 'viewing', ...fields })).toBeNull();
   });
 
-  it('reads interact and refuses a bad id', () => {
+  it('reads interact and refuses a bad id or nonce', () => {
+    expect(client({ type: 'interact', id: '3', nonce: '0f9a3c21' })).toEqual({
+      type: 'interact',
+      id: '3',
+      nonce: '0f9a3c21',
+    });
     expect(client({ type: 'interact', id: '3' })).toEqual({ type: 'interact', id: '3' });
+    expect(client({ type: 'interact', id: '3', nonce: '' })).toBeNull();
     expect(client({ type: 'interact', id: 3 })).toBeNull();
     expect(client({ type: 'interact', id: 'x' })).toBeNull();
     expect(client({ type: 'interact' })).toBeNull();
+  });
+});
+
+describe('parseClientMessage kill', () => {
+  it('keeps which terminal is meant, and closes by id alone without one', () => {
+    expect(client({ type: 'kill', id: '3', nonce: '0f9a3c21' })).toEqual({
+      type: 'kill',
+      id: '3',
+      nonce: '0f9a3c21',
+    });
+    expect(client({ type: 'kill', id: '3' })).toEqual({ type: 'kill', id: '3' });
+  });
+
+  // Read as a kill without one, it would close whatever has the id.
+  it.each(['', '0F9A3C21', 12345678, null])('refuses the nonce %j', (nonce) => {
+    expect(client({ type: 'kill', id: '3', nonce })).toBeNull();
+  });
+});
+
+describe('parseServerMessage idTaken', () => {
+  it('reads the refusal of a terminal whose id was taken meanwhile', () => {
+    expect(parseServerMessage(JSON.stringify({ type: 'idTaken' }))).toEqual({ type: 'idTaken' });
   });
 });
 

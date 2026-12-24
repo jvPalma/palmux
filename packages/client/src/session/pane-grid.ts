@@ -211,6 +211,20 @@ export function addTab(
 }
 
 /**
+ * Put `tab` where `old` is: in its pane, in its place, and shown if it was. The same layout when no
+ * pane holds `old`, or one holds `tab` already.
+ */
+export function swapTab(layout: PaneLayout, old: string, tab: TabRef): PaneLayout {
+  const leaf = leafOf(layout, old);
+  if (!leaf || leafOf(layout, tab.id)) return layout;
+  return replaceLeaf(layout, leaf.id, (l) => ({
+    ...l,
+    tabs: l.tabs.map((t) => (t.id === old ? { id: tab.id, kind: tab.kind } : t)),
+    active: l.active === old ? tab.id : l.active,
+  }));
+}
+
+/**
  * Take a tab out of its pane. If the pane was showing it, the new active tab is its left
  * neighbour in that pane's strip, else its right: the strip is the SERVER's order filtered to the
  * pane, which is why `order` is needed (a tab appended to the pane last is not last in the strip).
@@ -535,14 +549,7 @@ export function reconcile(
   let current = layout;
   for (const tab of tabs) {
     const old = tab.replaces;
-    if (old === undefined || byId.has(old) || leafOf(current, tab.id) !== null) continue;
-    const leaf = leafOf(current, old);
-    if (leaf === null) continue;
-    current = replaceLeaf(current, leaf.id, (l) => ({
-      ...l,
-      tabs: l.tabs.map((t) => (t.id === old ? { id: tab.id, kind: tab.kind } : t)),
-      active: l.active === old ? tab.id : l.active,
-    }));
+    if (old !== undefined && !byId.has(old)) current = swapTab(current, old, tab);
   }
 
   // 1 + 2. Drop what is gone or recycled into another kind, and re-pick a pane's active tab if it

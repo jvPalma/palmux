@@ -162,6 +162,11 @@ export function wsUrlFor(
   /** The detached window attaching. Claims the tab only when THIS attach creates a new id; the
    *  server ignores it for a live or restored terminal, so a reconnect cannot steal one. */
   wid?: string,
+  /** The terminal this attach is for (`TabMeta.nonce`): the server refuses it when the id now names
+   *  another one, or none. `null` = the attach is to create it, and is refused where the id names one
+   *  already. Left out, as by a window of before nonces, it attaches only to a listed terminal that no
+   *  other pane shows: it starts no shell and evicts nobody. */
+  nonce?: string | null,
 ): string {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const k = kind ? `&kind=${encodeURIComponent(kind)}` : '';
@@ -174,7 +179,9 @@ export function wsUrlFor(
   // own session.
   const c = clientKey ? `&client=${encodeURIComponent(clientKey)}` : '';
   const w = wid ? `&window=${encodeURIComponent(wid)}` : '';
-  return `${proto}://${location.host}/ws?session=${id}${k}${c}${t}${w}`;
+  // Present-or-absent too, for the same reason.
+  const n = nonce === undefined ? '' : `&nonce=${encodeURIComponent(nonce ?? '')}`;
+  return `${proto}://${location.host}/ws?session=${id}${k}${c}${t}${w}${n}`;
 }
 
 /** The control WebSocket URL — a tab-unbound attach carrying the app's tab-list,

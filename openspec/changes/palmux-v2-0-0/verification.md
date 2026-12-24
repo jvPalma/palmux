@@ -47,3 +47,32 @@ Scratch server from source on 127.0.0.1:44099 with the release host; driver `~/.
 - 4: same shell, sockets closed with 1012 and reconnected; the reconnect log lines of D1 were missing (being fixed).
 - 5, 6, 7, 8, 9 pass.
 - **Found:** one terminal printing 135 MB filled the 16 MiB queue and closed every terminal's socket. D1 "Backpressure" now pauses the PTY read instead; to be measured again.
+
+## Live check of task 2.9, second run (2026-12-24, after the fixes)
+
+Same driver (`s29b.mjs`); every step passes.
+
+- 1: same shell (636227, start 245841995) after `kill -9`, output replayed, background `sleep` alive.
+- 2: host RSS 1,092 KiB idle, 4,228 KiB after 135 MB; 54 MB/s through the host, 93 MB/s in-process (one run each, on a shared machine).
+- 4a (new): 136,842,246 bytes arrive in one terminal, no socket closes, the other terminal answers in at most 201 ms.
+- 4: server stopped for 10 s: the host cut the connection, the server reconnected to the same host (`connection lost, reconnecting`, `reconnected sessions=1`), same shell.
+- 3, 5, 6, 7, 8, 9 pass; `pty-host gone, cold restore` is logged in 3.
+- Known, also in 1.4: output in very short lines (`yes`) runs at about 1 MB/s in both modes, because `PtySession.remember` shifts a long array per chunk. Not changed here.
+
+## Success measures (task 10.1, 2026-12-24)
+
+Scratch server from source on 127.0.0.1:44099 with the release PTY host, a client build in a scratch folder, Chrome 156 through Playwright, a real `claude` against a local stand-in for its API, and a local stand-in for ntfy (the real topic answers 403 without a token, so nothing was sent to a real phone). Drivers in `~/.claude/claudex/palmux-v2/live/`.
+
+| Measure | How | Observed | Result |
+|---|---|---|---|
+| A waiting Claude in tmux notifies within 5 s with no palmux tab open | `m1.mjs`: every browser closed, a prompt that needs permission typed through tmux | One message, "Permission: Bash", with the `?focus` link, 453 ms after Enter | Pass, against the stand-in |
+| `kill -9` of the server leaves a non-tmux `sleep 1000` alive | `m2.mjs` | `sleep` 581169 under shell 580345 before and after; the host took 15 sessions back; the pane shows the old output, and `echo $$` answers 580345 | Pass |
+| `chafa -f kitty`, `chafa -f sixel` and `timg -ps` draw inside a tmux pane | `p35b.mjs`, pixels on the image layer | 326, 792 and 648 pixels; 0 in another window and the same again on return; the Unicode placeholder fixture 512 | Pass. In tmux `chafa -f kitty` needs `--passthrough tmux` unless TERM starts with `screen`: chafa decides that by itself |
+| A Claude session in tmux is read and answered from the chat on a phone | `p55c.mjs`, 390x844 with touch | Permission answered with 1, the next reply in the chat 674 ms after Send, the drawer opens by swipe from both bars, no page errors | Pass, in an emulated phone |
+| An agent finds the instructions from the login page alone | `curl /auth`, then the link in it, with no cookie | The page links "Agent-only instructions" to `/palmux-skill-and-mcp.txt`, which answers the text | Pass |
+
+Also checked live: two windows creating a terminal at the same moment get two ids and no card (12 and 13); the sidebar toggles 240 px and 0; an edit of one paragraph in the formatted view leaves `*` bullets and `__bold__` as they were, a ticked task is saved, and a change on disk is followed; a Mermaid fence is drawn; an HTML file runs its script with no request answered and no access to palmux; a pasted Ghostty theme is listed; Quick Open finds and opens a file; the MCP server lists seven tools and opens a file; with inline images off nothing is drawn.
+
+Command line, median on this machine: `palmux status` 0.05 s and 64 MB built, 0.12 s and 77 MB through tsx; `palmux agent-hook` the same; `--version` 0.02 s.
+
+Not checked: a real phone, the real ntfy server, macOS, a real self-update (no signature file is published), and the production service, which was not restarted.

@@ -20,7 +20,17 @@ interface UseFileUploadParams {
    * Returns false when the socket is down and the text was dropped.
    */
   sendToPty: (text: string) => boolean;
+  /**
+   * What takes the paths instead of the PTY: the message being written in the chat over it. Asked as
+   * an upload starts, because the POST can outlast the chat, or the conversation it is on.
+   */
+  getMessage?: () => ((text: string) => boolean) | null;
   sessionId: string;
+  /**
+   * Which terminal `sessionId` names (`TabMeta.nonce`), for ids are given out again. Asked as an upload
+   * starts and again as its path arrives. None when the server names no terminals.
+   */
+  getNonce?: () => string | undefined;
   /** Server-enforced size cap (bytes); the client rejects oversize files early. */
   maxBytes: number;
   /** The `.term-wrap` element — the drop target. */
@@ -78,6 +88,20 @@ const formatSize = (bytes: number): string => {
   return mb >= 1 ? `${Math.round(mb)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 };
 
+/** Where the files of one pick go, whatever is on screen when they are done. */
+interface Destination {
+  sessionId: string;
+  nonce: string | undefined;
+  /** Null: the PTY of `sessionId`. */
+  message: ((text: string) => boolean) | null;
+}
+
+const destinationOf = ({ sessionId, getNonce, getMessage }: UseFileUploadParams): Destination => ({
+  sessionId,
+  nonce: getNonce?.(),
+  message: getMessage?.() ?? null,
+});
+
 export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult {
   const [dragActive, setDragActive] = useState(false);
   const paramsRef = useRef(params);
@@ -92,73 +116,84 @@ export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult 
    * already typed by an earlier file in the same batch — without it two paths
    * would run together into one unusable token. Returns whether a path landed.
    */
-  const upload = useCallback(async (file: File, prefix = ''): Promise<boolean> => {
-    const { sessionId, maxBytes, onError } = paramsRef.current;
-    // 0 is the server saying the user took the limit OFF (maxUploadBytes: 0), so
-    // it must NOT fall back to the default — that would keep rejecting files the
-    // server would happily accept. Only a missing value falls back.
-    const cap = maxBytes === undefined || maxBytes === null ? DEFAULT_MAX_UPLOAD_BYTES : maxBytes;
-    // Reject oversize files before spending the round-trip. The server enforces
-    // the same cap (413) as defense-in-depth.
-    if (cap > 0 && file.size > cap) {
-      onError?.(`File too large (max ${formatSize(cap)})`);
-      return false;
-    }
-    const query = new URLSearchParams({ session: sessionId });
-    if (file.name) query.set('filename', file.name);
-    let res: Response;
-    try {
-      res = await fetch(`/upload?${query.toString()}`, {
-        method: 'POST',
-        headers: { 'Content-Type': file.type || 'application/octet-stream' },
-        body: file,
-      });
-    } catch {
-      onError?.('Upload failed — server unreachable');
-      return false;
-    }
-    if (!res.ok) {
-      onError?.(
-        res.status === 413
-          ? `File too large (max ${formatSize(cap)})`
-          : res.status === 404
-            ? 'Session not running'
-            : `Upload failed (${res.status})`,
-      );
-      return false;
-    }
-    let path: string;
-    try {
-      path = ((await res.json()) as { path: string }).path;
-    } catch {
-      onError?.('Upload failed — bad server response');
-      return false;
-    }
-    // Re-read params: the user may have switched sessions while the POST was in
-    // flight — injecting into the *new* session's PTY would type into whatever
-    // runs there, so drop with an explicit message instead.
-    const { sendToPty, sessionId: nowSession, onUploaded, onError: err } = paramsRef.current;
-    if (nowSession !== sessionId) {
-      err?.(`Session changed — path not inserted (${path})`);
-      return false;
-    }
-    // No trailing newline — the user reviews and submits the path.
-    if (!sendToPty(prefix + path)) {
-      err?.('Disconnected — path not inserted');
-      return false;
-    }
-    onUploaded?.();
-    return true;
-  }, []);
+  const upload = useCallback(
+    async (file: File, prefix = '', to?: Destination): Promise<boolean> => {
+      const { sessionId, nonce, message } = to ?? destinationOf(paramsRef.current);
+      const { maxBytes, onError } = paramsRef.current;
+      // 0 is the server saying the user took the limit OFF (maxUploadBytes: 0), so
+      // it must NOT fall back to the default — that would keep rejecting files the
+      // server would happily accept. Only a missing value falls back.
+      const cap = maxBytes === undefined || maxBytes === null ? DEFAULT_MAX_UPLOAD_BYTES : maxBytes;
+      // Reject oversize files before spending the round-trip. The server enforces
+      // the same cap (413) as defense-in-depth.
+      if (cap > 0 && file.size > cap) {
+        onError?.(`File too large (max ${formatSize(cap)})`);
+        return false;
+      }
+      const query = new URLSearchParams({ session: sessionId });
+      if (file.name) query.set('filename', file.name);
+      let res: Response;
+      try {
+        res = await fetch(`/upload?${query.toString()}`, {
+          method: 'POST',
+          headers: { 'Content-Type': file.type || 'application/octet-stream' },
+          body: file,
+        });
+      } catch {
+        onError?.('Upload failed — server unreachable');
+        return false;
+      }
+      if (!res.ok) {
+        onError?.(
+          res.status === 413
+            ? `File too large (max ${formatSize(cap)})`
+            : res.status === 404
+              ? 'Session not running'
+              : `Upload failed (${res.status})`,
+        );
+        return false;
+      }
+      let path: string;
+      try {
+        path = ((await res.json()) as { path: string }).path;
+      } catch {
+        onError?.('Upload failed — bad server response');
+        return false;
+      }
+      if (message) {
+        if (message(prefix + path)) return true;
+        paramsRef.current.onError?.(`No conversation — path not inserted (${path})`);
+        return false;
+      }
+      // Re-read params: the user may have switched sessions while the POST was in
+      // flight — injecting into the *new* session's PTY would type into whatever
+      // runs there, so drop with an explicit message instead. The same id is no proof
+      // of the same terminal: another may have been given it since.
+      const { sendToPty, getNonce, onUploaded, onError: err } = paramsRef.current;
+      if (paramsRef.current.sessionId !== sessionId || getNonce?.() !== nonce) {
+        err?.(`Session changed — path not inserted (${path})`);
+        return false;
+      }
+      // No trailing newline — the user reviews and submits the path.
+      if (!sendToPty(prefix + path)) {
+        err?.('Disconnected — path not inserted');
+        return false;
+      }
+      onUploaded?.();
+      return true;
+    },
+    [],
+  );
 
   // A multi-file pick uploads STRICTLY in sequence. The paths are typed as each
   // upload lands, so the order the user picked in is the order they arrive in —
   // firing the POSTs in parallel would let a small file overtake a large one.
   const uploadAll = useCallback(
     async (files: File[]) => {
+      const to = destinationOf(paramsRef.current);
       let typed = false;
       for (const file of files) {
-        if (await upload(file, typed ? ' ' : '')) typed = true;
+        if (await upload(file, typed ? ' ' : '', to)) typed = true;
       }
     },
     [upload],

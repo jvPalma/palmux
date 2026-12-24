@@ -37,6 +37,7 @@ const fresh = (): string => {
 };
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  vi.unstubAllEnvs();
 });
 
 let proc: string;
@@ -58,7 +59,8 @@ const run = (
     group = pid,
     foreground = -1,
     cwd = '',
-    argv = [comm],
+    argv = [] as string[],
+    env = {} as Record<string, string>,
   } = {},
 ): void => {
   const dir = join(proc, String(pid));
@@ -72,6 +74,8 @@ const run = (
   );
   writeFileSync(join(dir, 'comm'), `${comm}\n`);
   writeFileSync(join(dir, 'cmdline'), argv.map((arg) => `${arg}\0`).join(''));
+  const vars = Object.entries(env).map(([name, value]) => `${name}=${value}\0`);
+  writeFileSync(join(dir, 'environ'), vars.join(''));
   if (cwd !== '') symlinkSync(cwd, join(dir, 'cwd'));
 };
 const exit = (pid: number): void => rmSync(join(proc, String(pid)), { recursive: true });
@@ -543,6 +547,25 @@ describe('a Claude no hook has reported', () => {
     transcript('-a', 'a');
     expect(await find()).toHaveLength(1);
     expect(panesNow.mock.calls).toEqual([['/run/w', 'pts/7']]);
+  });
+
+  it('is found on the server of that client, wherever palmux itself would look for one', async () => {
+    vi.stubEnv('TMUX_TMPDIR', '/run/palmux');
+    inTmux();
+    run(201, { ppid: 70, cwd: '/a' });
+    transcript('-a', 'a');
+    const askedBy = async (argv: string[], env: Record<string, string>): Promise<string[]> => {
+      run(90, { comm: 'tmux: client', argv, env });
+      panesNow.mockClear();
+      expect(await find()).toHaveLength(1);
+      return panesNow.mock.calls.map(([socket]) => socket);
+    };
+    const uid = process.getuid!();
+    const own = { PATH: '/bin', TMUX_TMPDIR: '/run/a=b' };
+    expect(await askedBy(['tmux'], own)).toEqual([`/run/a=b/tmux-${uid}/default`]);
+    expect(await askedBy(['tmux', '-L', 'x'], own)).toEqual([`/run/a=b/tmux-${uid}/x`]);
+    expect(await askedBy(['tmux', '-S', '/run/w'], own)).toEqual(['/run/w']);
+    expect(await askedBy(['tmux'], { PATH: '/bin' })).toEqual([`/tmp/tmux-${uid}/default`]);
   });
 
   it('asks tmux nothing when the poll holds the session', async () => {

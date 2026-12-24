@@ -20,6 +20,8 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
+import { DEFAULT_APP_CONFIG } from './app-config';
+import { linkPtyHost } from './boot';
 import { PtySession, prepareRestoreRing, type PtySessionInit } from './pty';
 import {
   connectPtyHost,
@@ -42,6 +44,9 @@ import {
   type HostMsg,
   type HostSession,
 } from './pty-host-protocol';
+import { createSessionRegistry } from './server';
+import { createHintStore, memoryRestoreStore } from './session-restore';
+import { memoryGroupsStore, memoryTabsStore, type PersistedTab } from './tabs-store';
 
 const BIN = process.env['PALMUX_PTY_HOST_BIN'];
 const HOOKS_BIN = process.env['PALMUX_PTY_HOST_TEST_BIN'];
@@ -673,8 +678,14 @@ it.skipIf(!BIN || !HOOKS_BIN)('shuts a host of another protocol down', async () 
 hostIt('starts a host once, and only when none answers', async () => {
   const host = hostFixture();
   const spawnHost = vi.fn(spawnPtyHost);
+  const info = vi.spyOn(console, 'info').mockImplementation(() => {});
   const first = await host.connect({ spawnHost });
   const dir = realpathSync(host.dir);
+  const [pid] = hostPids(host.dir);
+  const sock = join(dir, 'run', `pty-host-${host.port}.sock`);
+  expect(info.mock.calls).toEqual([
+    [`palmux: pty-host started pid=${pid} sock=${sock} bin=${BIN}`],
+  ]);
   expect(spawnHost).toHaveBeenCalledTimes(1);
   expect(spawnHost).toHaveBeenCalledWith(
     BIN,
@@ -685,6 +696,7 @@ hostIt('starts a host once, and only when none answers', async () => {
   first.detach();
   await host.connect({ spawnHost });
   expect(spawnHost).toHaveBeenCalledTimes(1);
+  expect(info).toHaveBeenCalledTimes(1);
 });
 
 hostIt('uses a live host although there is no binary to start', async () => {
@@ -1182,6 +1194,10 @@ describe('a validated inventory', () => {
     ['the end of an unadvertised ring', () => [welcome(), ringEnd('2', 'bbbbbbbb'), ready]],
     ['one id twice', () => emptyReplay(listed('1', 'aaaaaaaa'), listed('1', 'bbbbbbbb'))],
     ['a frame that is no frame', () => [Buffer.from([0, 0, 0, 0])]],
+    [
+      'an answer nobody asked for, right after ready',
+      () => [...good(), control({ type: 'renamed', id: '1', gen: 'aaaaaaaa', newId: '3' })],
+    ],
   ];
 
   it.each(bad)('asks the same host again after %s', async (_label, replay) => {
@@ -1234,11 +1250,13 @@ describe('a validated inventory', () => {
       peer.send(control({ type: 'welcome', protocol: 2, sessions: [] }));
       greeted(peer);
     });
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
     fakeClock();
     const result = connectPtyHost(host.options());
     const settled = vi.fn();
     void result.then(settled);
     await (await arrived).next('shutdown');
+    expect(info.mock.calls).toEqual([['palmux: pty-host incompatible protocol=2, cold restore']]);
     await vi.advanceTimersByTimeAsync(4999);
     expect(settled).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
@@ -1365,6 +1383,53 @@ describe('a live connection', () => {
     peer.send(control({ type: 'renamed', ...key, newId: '3' }));
     await lost;
     await peer.closed;
+  });
+
+  it('is lost before an answer from the read that broke the protocol is heard, and only once', async () => {
+    const { client, peer } = await connected();
+    const order: string[] = [];
+    client.onClose(() => order.push('lost'));
+    const heard = client.rename(key, '3').then(({ ok }) => order.push(`renamed ${ok}`));
+    await peer.next('rename');
+    const renamed = control({ type: 'renamed', ...key, newId: '3' });
+    peer.send(renamed, renamed);
+    await heard;
+    await peer.closed;
+    await new Promise((done) => setImmediate(done));
+    expect(order).toEqual(['lost', 'renamed true']);
+  });
+
+  it('gives the registry nothing from a pass whose last read broke the protocol', async () => {
+    const host = await fakeHost((peer) => peer.send(...emptyReplay(listed('0', key.gen))));
+    const saved: PersistedTab[] = [{ id: '0', kind: 'editor' }];
+    const tabs = memoryTabsStore(saved);
+    const registry = createSessionRegistry(
+      DEFAULT_APP_CONFIG,
+      tabs,
+      memoryGroupsStore(),
+      null,
+      memoryRestoreStore(),
+      createHintStore(makeDir()),
+    );
+    const published = vi.fn();
+    registry.onReady(published);
+    registry.onListChanged(published);
+    const { detach } = linkPtyHost({
+      registry,
+      connect: () => connectPtyHost(host.options()),
+      onSuperseded: () => {},
+    });
+    await vi.waitFor(() => expect(host.peers).toHaveLength(1));
+    await host.peers[0]!.next('rename');
+    const renamed = control({ type: 'renamed', id: '0', gen: key.gen, newId: '1' });
+    host.peers[0]!.send(renamed, renamed);
+    // It asks for the inventory again, and what that one needs is all it knows.
+    await vi.waitFor(() => expect(host.peers).toHaveLength(2));
+    await host.peers[1]!.next('rename');
+    expect(published).not.toHaveBeenCalled();
+    expect(registry.ready()).toBe(false);
+    expect(tabs.snapshot()).toBe(saved);
+    detach();
   });
 
   it('drops a connection that replays a ring after ready', async () => {

@@ -36,6 +36,7 @@ import {
   type CliResultMessage,
   type JsonObject,
   type ScmCommentList,
+  type ShownTab,
   type TabGroup,
   type TabKind,
   type TabMeta,
@@ -68,6 +69,7 @@ import {
 import { configDir, loadExtraKeys, loadSettings, saveExtraKeys, saveSettings } from './config';
 import { buildShellEnv, prepareRestoreRing, PtySession } from './pty';
 import {
+  failedSpawn,
   keyOf,
   type HostedSession,
   type PtyHostClient,
@@ -151,6 +153,20 @@ import { registerCliRoutes } from './cli-api';
 import { registerPortsRoutes } from './ports';
 import { discoverFonts } from './fonts';
 import { isTmuxSessionName, listTmuxSessions, tmuxAttachCommand } from './tmux';
+import { AGENT_DOC_PATHS, registerAgentDocs } from './agent-docs';
+import { registerAgentRoutes } from './agent-routes';
+import {
+  createAgentSessions,
+  paneKey,
+  paneOfKey,
+  type AgentSessions,
+  type AgentTerminal,
+} from './agent-sessions';
+import { createAttention, type Attention, type PlaceView } from './attention';
+import { createNtfyPublisher } from './notify-ntfy';
+import { createOutputSignals, type OutputSignal } from './output-signals';
+import { listScmFiles } from './scm-files';
+import { createTmuxClients, every, type Every, type TmuxClients } from './tmux-clients';
 import { ipAllowed, wsOriginAllowed } from './net-rules';
 import { appConfigPath, type AppConfig } from './app-config';
 import type { FontInfo } from '@palmux/shared';
@@ -193,10 +209,10 @@ interface TabRecord {
   /** Terminals only: which terminal this is. Ids are recycled, a gen never. */
   gen?: string;
   /**
-   * Its snapshot is one of 1.4 that could not be given `gen` yet. Until its shell runs `gen` is not
-   * saved either: beside a saved one, the next server would take the snapshot for a stranger's.
+   * A terminal 1.4 saved, until both its files hold `gen`: the snapshot is `tagged` first, and only
+   * then the tab is saved with it. See `upgrade14`.
    */
-  untagged?: true;
+  upgrade?: 'untagged' | 'tagged';
   pty?: PtySession;
   /** Set until the shell asked for runs or has failed to start. */
   starting?: Promise<OpenedTerminal>;
@@ -331,8 +347,15 @@ export interface SessionRegistry {
   /** Fired each time the registry becomes ready with a host it was not ready with before. */
   onReady(cb: () => void): void;
   /**
+   * Reads the saved tabs, unless they were read before. While a file is there and cannot be read it
+   * is tried again every second, until `suspend` or `beginShutdown`: the tabs are not known to be
+   * gone.
+   */
+  load(): Promise<void>;
+  /**
    * Takes over the shells `client` holds and becomes ready. The answer is a promise when shells
-   * have to be renamed first. False: nothing changed, and the inventory has to be read again.
+   * have to be renamed or the saved tabs to be read first. False: nothing changed, and the
+   * inventory has to be read again.
    */
   adopt(client: PtyHostClient): true | Promise<boolean>;
   /** The connection to the host was lost: nothing is saved, published or started until `adopt`. */
@@ -394,8 +417,21 @@ export interface SessionRegistry {
   tabsOfWindow(wid: string): string[];
   /** The detached window holding `id`; undefined for the main window or an unknown id. */
   windowOf(id: string): string | undefined;
+  /** Whether `id` is still the tab that was listed with `nonce`, which only a terminal has. */
+  isCurrent(tab: ShownTab): boolean;
   /** The live terminal whose shell is on `tty` (`pts/16`, as `ttyOf` names it); the `palmux` CLI's join key. */
   terminalOnTty(tty: string): string | undefined;
+  /** The PTY of terminal `id` while its shell runs. It never starts one, as `get` does. */
+  running(id: string): PtySession | undefined;
+  /** What an agent in terminal `id` is reached through, while its shell runs. */
+  terminal(id: string): AgentTerminal | undefined;
+  /** Fired when the program in a listed terminal calls for the owner through its output. */
+  onOutputSignal(cb: (id: string, signal: OutputSignal) => void): void;
+  /**
+   * Fired when the record of a terminal is removed, with the tty its shell was on. The list without
+   * it is not on disk yet: `onListChanged` or `onReady` follows once it is.
+   */
+  onTerminalRemoved(cb: (id: string, tty: string | undefined) => void): void;
   /** Fired when the tab list or any tab's metadata changes. */
   onListChanged(cb: () => void): void;
   /** Fired on every title change; the subscriber coalesces. */
@@ -427,6 +463,7 @@ const YOUNG_SHELL_MS = 5000;
 /** How long an attach waits for the closed shell of its id: a host kills it after 3 s. */
 const RELEASE_WAIT_MS = 5000;
 const FLUSH_RETRY_MS = 2000;
+const LOAD_RETRY_MS = 1000;
 
 const newGen = (): string => randomBytes(4).toString('hex');
 
@@ -463,8 +500,14 @@ export function createSessionRegistry(
   let pass = 0;
   /** The stores were read. */
   let loaded = false;
+  let loading: Promise<void> | undefined;
+  /** Gives up on reading them, while that still goes on. */
+  let stopLoading: (() => void) | undefined;
+  let loadFailed = false;
   /** The first inventory was taken over. */
   let booted = false;
+  /** Saved tabs that waited for the shell which had their id before: made after it was closed. */
+  const reopened = new Set<string>();
   /** Closed terminals whose shell has not ended yet: in no list, and with a host still on disk. */
   const closing = new Map<string, { key: SessionKey; rec?: TabRecord }>();
   /** Ended shells their host still remembers, until the stores have lost their tab for good. */
@@ -497,8 +540,12 @@ export function createSessionRegistry(
   let listChanged: () => void = () => {};
   let titleChanged: () => void = () => {};
   let becameReady: () => void = () => {};
+  let outputSignal: (id: string, signal: OutputSignal) => void = () => {};
+  let terminalRemoved: (id: string, tty: string | undefined) => void = () => {};
 
   const orderedIds = () => [...order];
+  /** What others may see: nothing until an inventory has said which saved terminals still run. */
+  const listedIds = () => (booted ? orderedIds() : []);
   /** The ids a shell that is closing, or whose tab may still be on disk, keeps from others. */
   const reservedIds = (): string[] =>
     host?.mode.type === 'process'
@@ -567,14 +614,15 @@ export function createSessionRegistry(
   const persist = () => {
     // The next inventory saves everything again.
     if (!host) return;
-    const ending = host.mode.type === 'process' ? [...closing.values()].map(({ key }) => key) : [];
-    // An id has one record on disk. Until the closed shell is gone it is the closing one, not that
-    // of a new tab on the id, which has no shell yet: without it the next server would not know
-    // that the old shell has to end.
-    const saved = orderedIds().filter((id) => !ending.some((key) => key.id === id));
-    const out: PersistedTab[] = saved.map((id) => {
+    const ending = new Map<string, PersistedTab>();
+    if (host.mode.type === 'process') {
+      for (const { key } of closing.values()) {
+        ending.set(key.id, { id: key.id, kind: 'terminal', gen: key.gen, closing: true });
+      }
+    }
+    const out = orderedIds().map((id): PersistedTab => {
       const r = tabs.get(id)!;
-      return {
+      const tab: PersistedTab = {
         id,
         kind: r.kind,
         ...(r.name !== undefined ? { name: r.name } : {}),
@@ -582,11 +630,15 @@ export function createSessionRegistry(
         ...(r.url !== undefined ? { url: r.url } : {}),
         ...(r.groupId !== undefined ? { groupId: r.groupId } : {}),
         ...(r.preview ? { preview: true as const } : {}),
-        ...(r.gen !== undefined && (!r.untagged || r.pty?.pid) ? { gen: r.gen } : {}),
+        ...(r.gen !== undefined && r.upgrade !== 'untagged' ? { gen: r.gen } : {}),
       };
+      // An id has one record on disk. Until the closed shell is gone it is that of the shell,
+      // which the next server has to end, with the new tab that waits for the id inside it.
+      const old = ending.get(id);
+      ending.delete(id);
+      return old ? { ...old, next: tab } : tab;
     });
-    for (const { id, gen } of ending) out.push({ id, kind: 'terminal', gen, closing: true });
-    store.save(out);
+    store.save([...out, ...ending.values()]);
     const g: PersistedGroup[] = [...groups].map(([id, m]) => ({
       id,
       color: m.color,
@@ -595,51 +647,106 @@ export function createSessionRegistry(
     groupsStore.save(g);
   };
 
+  /**
+   * The tty of a terminal's shell. The capture at its start can lose the race with the child's dup2
+   * of its tty, so a record without one reads it now, and keeps it for when the process is gone.
+   */
+  const ttyOfRecord = (rec: TabRecord): string | undefined => {
+    if (rec.tty === undefined && rec.pty?.alive) rememberTty(rec, rec.pty.pid);
+    return rec.tty;
+  };
+
   const removeTab = (id: string) => {
+    const rec = tabs.get(id);
+    const tty = rec && ttyOfRecord(rec);
     tabs.delete(id);
     dropFromOrder(id);
     pruneEmptyGroups();
+    if (rec?.kind === 'terminal') terminalRemoved(id, tty);
+  };
+
+  /** `unreadable` for a snapshot that may well be there: nothing is known about it. */
+  const savedSnapshot = (id: string): SessionSnapshot | 'unreadable' | null => {
+    if (!restoreEnabled) return null;
+    try {
+      return restoreStore.load(id);
+    } catch (error) {
+      console.warn(`restore: the snapshot of terminal ${id} cannot be read: ${error}`);
+      return 'unreadable';
+    }
   };
 
   /**
    * The snapshot of this very terminal. One of another gen is of a terminal that had the id
    * before: using it would bring back a shell closed weeks ago in a new tab, so it is deleted.
+   * A terminal whose own gen is on no disk yet has no other to be told from.
    */
-  const ownSnapshot = (id: string, rec: TabRecord): SessionSnapshot | null => {
-    const snap = restoreEnabled ? restoreStore.load(id) : null;
-    if (!snap || snap.gen === rec.gen || (snap.gen === undefined && rec.untagged)) return snap;
+  const ownSnapshot = (id: string, rec: TabRecord): SessionSnapshot | 'unreadable' | null => {
+    const snap = savedSnapshot(id);
+    if (!snap || snap === 'unreadable') return snap;
+    if (snap.gen === rec.gen || rec.upgrade === 'untagged') return snap;
     restoreStore.forget(id);
     return null;
   };
 
   /**
-   * Gives every terminal that 1.4 saved a gen. The snapshot gets it first, so an upgrade that stops
-   * between the two files goes on from the snapshot's.
+   * Writes the gen of every terminal that 1.4 saved to the disk. The snapshot gets it first, so an
+   * upgrade that stops between the two files goes on from the snapshot's. What cannot be read or
+   * written stays as 1.4 left it, for the next call or the next server: a tab saved with a gen
+   * disowns a snapshot without one.
    */
-  const upgrade14 = (): void => {
-    for (const [id, rec] of tabs) {
-      if (rec.kind !== 'terminal' || rec.gen !== undefined) continue;
-      rec.gen = newGen();
-      const snap = restoreEnabled ? restoreStore.load(id) : null;
-      if (snap && !restoreStore.save(id, { ...snap, gen: rec.gen })) rec.untagged = true;
+  function upgrade14(): void {
+    const old = [...tabs].filter(([, rec]) => rec.upgrade);
+    if (old.length === 0) return;
+    const listed = new Map(old.map(([id, rec]) => [id, rec.gen]));
+    for (const [id, rec] of old) {
+      const snap = ownSnapshot(id, rec);
+      if (snap === 'unreadable') continue;
+      // It could not be read with the tabs. A shell that runs keeps the gen it was started with.
+      if (snap?.gen !== undefined && !rec.pty) rec.gen = snap.gen;
+      const tagged = !snap || snap.gen === rec.gen;
+      if (tagged || restoreStore.save(id, { ...snap, gen: rec.gen! })) rec.upgrade = 'tagged';
     }
-  };
+    persist();
+    const saved = saveNow();
+    // A window names the terminal by its gen, and is refused under the one it was told before.
+    if (old.some(([id, rec]) => rec.gen !== listed.get(id))) listChanged();
+    if (!saved) return;
+    for (const [, rec] of old) if (rec.upgrade === 'tagged') delete rec.upgrade;
+  }
 
   /**
    * Reads the stores: every tab comes back, a terminal without a shell. It writes nothing, because
-   * the files are this server's only once it has taken an inventory over.
+   * the files are this server's only once it has taken an inventory over. False when one of them
+   * cannot be read.
    */
-  function loadTabs(): void {
-    for (const g of groupsStore.load()) {
+  function loadTabs(): boolean {
+    if (loaded) return true;
+    let savedGroups: PersistedGroup[];
+    let savedTabs: PersistedTab[];
+    try {
+      savedGroups = groupsStore.load();
+      savedTabs = store.load();
+    } catch (error) {
+      if (!loadFailed) console.warn(`palmux: the tabs cannot be read, trying again: ${error}`);
+      loadFailed = true;
+      return false;
+    }
+    loaded = true;
+    for (const g of savedGroups) {
       groups.set(g.id, { color: g.color, ...(g.name !== undefined ? { name: g.name } : {}) });
     }
-    for (const t of store.load()) {
-      if (t.closing && t.gen !== undefined) {
-        const key = { id: t.id, gen: t.gen };
+    for (const saved of savedTabs) {
+      if (saved.closing && saved.gen !== undefined) {
+        const key = { id: saved.id, gen: saved.gen };
         closing.set(keyOf(key), { key });
-        continue;
       }
-      const gen = t.gen ?? (restoreEnabled ? restoreStore.load(t.id)?.gen : undefined);
+      const t = saved.closing ? saved.next : saved;
+      if (!t) continue;
+      if (saved.closing) reopened.add(t.id);
+      const old = t.kind === 'terminal' && t.gen === undefined;
+      const snap = old ? savedSnapshot(t.id) : null;
+      const gen = old ? (snap !== 'unreadable' && snap?.gen) || newGen() : t.gen;
       tabs.set(t.id, {
         kind: t.kind,
         ...(t.name !== undefined ? { name: t.name } : {}),
@@ -647,23 +754,46 @@ export function createSessionRegistry(
         ...(t.url !== undefined ? { url: t.url } : {}),
         ...(t.preview === true ? { preview: true as const } : {}),
         ...(t.kind === 'terminal' && gen !== undefined ? { gen } : {}),
+        ...(old ? { upgrade: 'untagged' as const } : {}),
         // Keep membership only if the group survived the sidecar restore.
         ...(t.groupId !== undefined && groups.has(t.groupId) ? { groupId: t.groupId } : {}),
       });
       order.push(t.id);
     }
+    return true;
   }
+
+  const load = (): Promise<void> => {
+    if (loading) return loading;
+    let stopped = shuttingDown;
+    stopLoading = () => {
+      stopped = true;
+      loading = undefined;
+      stopLoading = undefined;
+      wake();
+    };
+    loading = (async () => {
+      while (!stopped && !loadTabs()) await waitUntil(() => loaded || stopped, LOAD_RETRY_MS);
+      if (!stopped) stopLoading = undefined;
+    })();
+    return loading;
+  };
 
   /**
    * Drops what no shell and no tab stands behind any more. A terminal without a shell stays, as a
    * DORMANT tab that is listed, switchable, renamable and killable and starts a shell on attach,
    * only if it has something worth keeping: a name, a colour, a group, or a restore snapshot, which
-   * is the most important kind, because it is what the terminal was doing.
+   * is the most important kind, because it is what the terminal was doing. One that waited for its
+   * id has had no shell to leave a snapshot, so it stays too.
    */
   function dropLeftovers(): void {
     for (const [id, r] of tabs) {
       if (r.kind !== 'terminal' || r.pty) continue;
-      const worthKeeping = r.name !== undefined || r.color !== undefined || r.groupId !== undefined;
+      const worthKeeping =
+        r.name !== undefined ||
+        r.color !== undefined ||
+        r.groupId !== undefined ||
+        reopened.has(id);
       if (!worthKeeping && !ownSnapshot(id, r)) {
         tabs.delete(id);
         dropFromOrder(id);
@@ -686,6 +816,12 @@ export function createSessionRegistry(
     if (tty) rec.tty = tty;
   };
 
+  /** Reads what the shell of `rec` prints. A closed one prints on, and its id may be another's. */
+  const readSignals = (id: string, rec: TabRecord, printed?: Buffer): ((data: string) => void) =>
+    createOutputSignals((signal) => {
+      if (tabs.get(id) === rec) outputSignal(id, signal);
+    }, printed?.toString('utf8'));
+
   /** A shell the host was already running becomes this tab's, with the screen it had. */
   function reattach(rec: TabRecord, client: PtyHostClient, id: string, from: HostedSession): void {
     const { gen, pid, cols, rows, ring, trimmed, modes, title } = from;
@@ -698,6 +834,8 @@ export function createSessionRegistry(
       trimmed,
       modes,
       title,
+      answerDa1: true,
+      onOutput: readSignals(id, rec, ring),
     });
     rec.pty.onTitle(() => titleChanged());
     rememberTty(rec, pid);
@@ -715,27 +853,29 @@ export function createSessionRegistry(
     if (rec && rec === current) removeTab(key.id);
     closing.delete(name);
     if (!restoreEnabled) return;
-    if (restoreStore.load(key.id)?.gen === key.gen) restoreStore.forget(key.id);
+    const snap = savedSnapshot(key.id);
+    if (snap !== 'unreadable' && snap?.gen === key.gen) restoreStore.forget(key.id);
     if (rec?.tty) hints.clear(rec.tty);
   }
 
   /**
    * Writes the tabs now instead of on the stores' debounce, and tells the hosts to forget the ended
    * shells once their tabs are gone from the disk: a server that died in between would restore a
-   * tab whose end nobody could tell it any more. A write that failed is tried again.
+   * tab whose end nobody could tell it any more. False for a write that failed: it is tried again.
    */
-  function saveNow(): void {
+  function saveNow(): boolean {
     clearTimeout(flushRetry);
     // Groups first: a tab may name one.
     if (!groupsStore.flush() || !store.flush()) {
       flushRetry = setTimeout(saveNow, FLUSH_RETRY_MS);
       flushRetry.unref();
-      return;
+      return false;
     }
-    if (unforgotten.size === 0) return;
+    if (unforgotten.size === 0) return true;
     for (const { key, client } of unforgotten.values()) client.forget(key);
     unforgotten.clear();
     wake();
+    return true;
   }
 
   /**
@@ -789,14 +929,12 @@ export function createSessionRegistry(
         tabs.set(key.id, rec);
         order.push(key.id);
         reattach(rec, client, key.id, session);
+        console.info(`palmux: pty-host recovered session ${session.id} as tab ${key.id}`);
       }
     }
     closing.clear();
     for (const [name, entry] of stillClosing) closing.set(name, entry);
-    if (!booted) {
-      upgrade14();
-      dropLeftovers();
-    }
+    if (!booted) dropLeftovers();
     booted = true;
     pruneEmptyGroups();
     applyNormalizedOrder();
@@ -808,6 +946,7 @@ export function createSessionRegistry(
       if (host) saveNow();
       listChanged();
     });
+    upgrade14();
     if (unforgotten.size > 0) saveNow();
     wake();
     becameReady();
@@ -815,8 +954,7 @@ export function createSessionRegistry(
 
   function adopt(client: PtyHostClient): true | Promise<boolean> {
     const current = ++pass;
-    if (!loaded) loadTabs();
-    loaded = true;
+    if (!loadTabs()) return load().then(() => loaded && current === pass && adopt(client));
     const plan = planRecovery(client.sessions);
     if (plan.size === 0) {
       commit(client, plan);
@@ -839,11 +977,23 @@ export function createSessionRegistry(
   const spawnInto = (id: string, rec: TabRecord, wanted?: string): PtySession => {
     const client = host;
     if (!client) throw new Error('the terminals are not connected yet');
+    upgrade14();
+    // Without its gen on disk a terminal of 1.4 cannot be told from another. The next server would
+    // take a shell that a host keeps for a stranger's, and start a second one here. Without a host
+    // it would find the old snapshot unmarked, and type once more what this shell already ran.
+    const unsaved = rec.upgrade !== undefined;
     // An explicitly requested command (today: a tmux attach chosen in the
     // new-tab chooser) beats a restore snapshot. The user just
     // said what this terminal is for; replaying what a previous one was doing
     // and then typing a second command on top of it would be neither.
-    const snap = wanted ? null : ownSnapshot(id, rec);
+    const own = wanted ? null : ownSnapshot(id, rec);
+    const snap = own === 'unreadable' ? null : own;
+    // A shell started beside a snapshot nobody could read would soon be captured over it.
+    const refusal = unsaved
+      ? 'the tab could not be saved'
+      : own === 'unreadable'
+        ? 'its saved state cannot be read'
+        : null;
     const ring = snap?.ring
       ? prepareRestoreRing(
           Buffer.from(snap.ring, 'base64'),
@@ -857,20 +1007,24 @@ export function createSessionRegistry(
     const command = wanted || snap?.command || (snap?.argv ? quoteArgv(snap.argv) : '');
     const key = { id, gen: rec.gen! };
     const size = { cols: 80, rows: 24 };
-    const transport = client.spawn({
-      ...key,
-      ...size,
-      shell: cfg.shell || process.env['SHELL'] || '/bin/bash',
-      cwd: snap?.cwd || cfg.cwd || homedir(),
-      env: buildShellEnv(process.env, restoreEnabled ? hints.dir() : undefined),
-      ...(ring.length ? { restoreRing: ring } : {}),
-      ...(command ? { restoreCommand: command } : {}),
-    });
+    const transport = refusal
+      ? failedSpawn(refusal)
+      : client.spawn({
+          ...key,
+          ...size,
+          shell: cfg.shell || process.env['SHELL'] || '/bin/bash',
+          cwd: snap?.cwd || cfg.cwd || homedir(),
+          env: buildShellEnv(process.env, restoreEnabled ? hints.dir() : undefined, id, rec.gen),
+          ...(ring.length ? { restoreRing: ring } : {}),
+          ...(command ? { restoreCommand: command } : {}),
+        });
     const pty = new PtySession({
       transport,
       ...size,
       scrollbackBytes: cfg.scrollbackBytes,
       ring,
+      answerDa1: true,
+      onOutput: readSignals(id, rec),
       ...(transport.restoreCommand ? { restoreCommand: transport.restoreCommand } : {}),
     });
     pty.onTitle(() => titleChanged());
@@ -881,7 +1035,6 @@ export function createSessionRegistry(
       transport.onPid(({ pid }) => {
         delete rec.starting;
         rec.spawnedAt = Date.now();
-        if (rec.untagged) persist();
         rememberTty(rec, pid);
         // pts numbers are recycled, so a hint left by a PREVIOUS terminal on this
         // same tty would restore the wrong thing. Clearing here — before the shell
@@ -916,6 +1069,8 @@ export function createSessionRegistry(
     // A dormant terminal (restored, or created but not yet attached) keeps its
     // name/color; a brand-new id becomes a fresh terminal.
     if (existing) return existing;
+    // As in `createTab`: what is saved under a free id is a stranger's, readable or not.
+    if (restoreEnabled) restoreStore.forget(id);
     // `window` is set on the record BEFORE the first broadcast that lists it, so
     // a terminal born in a detached window never shows in the main one.
     const rec: TabRecord = {
@@ -971,18 +1126,16 @@ export function createSessionRegistry(
     // keep were written.
     restoreStore.forget(id);
     removeTab(id);
-    if (host && rec.pty?.alive) {
+    const key = host && rec.pty?.alive ? { id, gen: rec.gen! } : undefined;
+    if (key) {
       if (rec.tty) hints.clear(rec.tty);
-      const key = { id, gen: rec.gen! };
       closing.set(keyOf(key), { key, rec });
-      persist();
-      // On disk before anybody hears of it: a server that died with the close lost and nothing
-      // saved would bring the closed tab back.
-      if (host.mode.type === 'process') saveNow();
-      host.close(key);
-    } else {
-      persist();
     }
+    persist();
+    // On disk before anybody hears of it: a server that died with the close lost and nothing
+    // saved would bring the closed tab back.
+    if (host?.mode.type === 'process') saveNow();
+    if (key) host?.close(key);
     listChanged();
   }
 
@@ -1002,6 +1155,12 @@ export function createSessionRegistry(
     }, period);
     sweep.unref?.();
   }
+
+  const running = (id: string): PtySession | undefined => {
+    const pty = tabs.get(id)?.pty;
+    // Until the host has answered there is no process, and without the host nobody knows of one.
+    return host && pty?.alive && pty.pid !== 0 ? pty : undefined;
+  };
 
   const registry: SessionRegistry = {
     get(id, spawn) {
@@ -1024,10 +1183,12 @@ export function createSessionRegistry(
     onReady: (cb) => {
       becameReady = cb;
     },
+    load,
     adopt,
     suspend() {
       pass++;
       host = null;
+      stopLoading?.();
       // The files may be another server's by now.
       store.hold();
       groupsStore.hold();
@@ -1035,17 +1196,20 @@ export function createSessionRegistry(
     },
     forgotten: () => waitUntil(() => unforgotten.size === 0).then(() => {}),
     hostMode: () => host?.mode ?? null,
-    has: (id) => tabs.has(id),
+    has: (id) => booted && tabs.has(id),
     snapshotForRestore(includeRing = false) {
       // Without the host nobody knows which shells still run, so what is saved stays.
       if (!restoreEnabled || !host) return 0;
+      upgrade14();
       let saved = 0;
       for (const [id, r] of tabs) {
         if (r.kind !== 'terminal' || !r.pty?.alive || r.pty.pid === 0) continue;
-        // A shell that just started has not brought back yet what its snapshot holds.
+        // A shell that just started has not brought back yet what its snapshot holds, and nobody
+        // knows what one that cannot be read holds.
         const young =
           r.starting !== undefined || Date.now() - (r.spawnedAt ?? -Infinity) < YOUNG_SHELL_MS;
-        if (young && ownSnapshot(id, r)) continue;
+        const kept = ownSnapshot(id, r);
+        if (kept === 'unreadable' || (young && kept)) continue;
         const scraped = captureProcess(r.pty.pid);
         if (scraped.gone) continue;
         const ring = includeRing ? r.pty.ringBytes() : null;
@@ -1054,14 +1218,13 @@ export function createSessionRegistry(
         // such as which tmux session a client is on after a switch-client.
         const tty = ttyOf(r.pty.pid);
         const hint = tty ? hints.read(tty) : null;
-        const written = restoreStore.save(id, {
+        restoreStore.save(id, {
           at: Date.now(),
           gen: r.gen!,
           ...(scraped.cwd ? { cwd: scraped.cwd } : {}),
           ...(hint ?? (scraped.argv ? { argv: scraped.argv } : {})),
           ...(ring?.length ? { ring: ring.toString('base64') } : {}),
         });
-        if (written) delete r.untagged;
         saved++;
       }
       // Cheap, and it keeps a long uptime from re-accumulating what the boot
@@ -1071,16 +1234,17 @@ export function createSessionRegistry(
     },
     beginShutdown() {
       shuttingDown = true;
+      stopLoading?.();
     },
     kill: killTab,
-    ids: orderedIds,
+    ids: listedIds,
     titles: () => {
       const titles: { [id: string]: string } = {};
       for (const [id, r] of tabs) if (r.pty?.title) titles[id] = r.pty.title;
       return titles;
     },
     tabs: () =>
-      orderedIds().map((id) => {
+      listedIds().map((id) => {
         const r = tabs.get(id)!;
         return {
           id,
@@ -1093,6 +1257,7 @@ export function createSessionRegistry(
           ...(r.window !== undefined ? { window: r.window } : {}),
           ...(r.preview ? { preview: true as const } : {}),
           ...(r.replaces !== undefined ? { replaces: r.replaces } : {}),
+          ...(r.kind === 'terminal' && r.gen !== undefined ? { nonce: r.gen } : {}),
         };
       }),
     setWindow(ids, window) {
@@ -1108,23 +1273,33 @@ export function createSessionRegistry(
     },
     tabsOfWindow: (wid) => orderedIds().filter((id) => tabs.get(id)?.window === wid),
     windowOf: (id) => tabs.get(id)?.window,
+    isCurrent({ id, nonce }) {
+      const rec = tabs.get(id);
+      return rec !== undefined && nonce === (rec.kind === 'terminal' ? rec.gen : undefined);
+    },
     terminalOnTty(tty) {
       for (const [id, r] of tabs) {
         if (r.kind !== 'terminal' || !r.pty?.alive) continue;
-        // The spawn-time capture can lose the race with the child's dup2 of its tty, so
-        // a record without one reads it now (and keeps it, for the exit path too).
-        if (r.tty === undefined) {
-          const now = ttyOf(r.pty.pid);
-          if (now) r.tty = now;
-        }
-        if (r.tty === tty) return id;
+        if (ttyOfRecord(r) === tty) return id;
       }
       return undefined;
+    },
+    running,
+    terminal(id) {
+      const pty = running(id);
+      if (!pty) return undefined;
+      return { pid: pty.pid, tty: ttyOfRecord(tabs.get(id)!), write: (data) => pty.write(data) };
+    },
+    onOutputSignal: (cb) => {
+      outputSignal = cb;
+    },
+    onTerminalRemoved: (cb) => {
+      terminalRemoved = cb;
     },
     groups: () => {
       const out: TabGroup[] = [];
       const seen = new Set<string>();
-      for (const id of order) {
+      for (const id of listedIds()) {
         const g = tabs.get(id)?.groupId;
         if (!g || seen.has(g)) continue;
         const meta = groups.get(g);
@@ -1138,7 +1313,7 @@ export function createSessionRegistry(
       }
       return out;
     },
-    kindOf: (id) => tabs.get(id)?.kind,
+    kindOf: (id) => (booted ? tabs.get(id)?.kind : undefined),
     createTab(spec) {
       // A web tab needs a url, and it MUST be embeddable — reject javascript:/
       // data:/protocol-relative so a hostile frame can't be stored + rebroadcast
@@ -1406,6 +1581,150 @@ function isJsonObject(body: unknown): body is Record<string, unknown> {
 /** A request value as text; anything else reads as blank, which every scm check refuses. */
 const textOrBlank = (value: unknown): string => (typeof value === 'string' ? value : '');
 
+// ── Attention and agents ──────────────────────────────────────────────────────
+
+/** `run` for a caller that catches nothing: a timer, a shell's output, a poll nobody waits for. */
+const guarded =
+  <A extends unknown[], R>(what: string, otherwise: R, run: (...args: A) => R) =>
+  (...args: A): R => {
+    try {
+      return run(...args);
+    } catch (error) {
+      console.warn(`palmux: ${what} failed: ${String(error)}`);
+      return otherwise;
+    }
+  };
+
+interface AgentWiring {
+  attention: Attention;
+  agentSessions: AgentSessions;
+  tmux: TmuxClients;
+  /** Ends the polls; none starts after it. */
+  stop(): void;
+}
+
+/** What marks a terminal, and the agents that run in one, over the terminals of `registry`. */
+function wireAgents(
+  registry: SessionRegistry,
+  { notify, publicUrl }: Pick<AppConfig, 'notify' | 'publicUrl'>,
+  broadcastSessions: () => void,
+): AgentWiring {
+  let stopped = false;
+  const stops = new Set<() => void>();
+  const repeat: Every = (ms, run) => {
+    if (stopped) return () => {};
+    const stop = every(ms, guarded('a poll', undefined, run));
+    stops.add(stop);
+    return () => {
+      stops.delete(stop);
+      stop();
+    };
+  };
+
+  /** Several sources can go with one tab or one tmux server, and one list tells of them all. */
+  let quiet = false;
+  const quietly = (run: () => void): void => {
+    quiet = true;
+    try {
+      run();
+    } finally {
+      quiet = false;
+    }
+  };
+
+  const tmux = createTmuxClients({
+    tracked: guarded('tracked panes', [], () => [
+      ...agentSessions.panes(),
+      ...attention.places().flatMap((place) => paneOfKey(place) ?? []),
+    ]),
+    onGone: guarded('closed panes', undefined, (panes) => {
+      quietly(() => {
+        agentSessions.evictPanes(panes);
+        for (const pane of panes) attention.forgetPlace(paneKey(pane));
+      });
+      broadcastSessions();
+    }),
+    onChange: guarded('shown panes', undefined, () => attention.placesChanged()),
+    every: repeat,
+  });
+
+  const agentSessions = createAgentSessions({
+    tmux,
+    shellPid: guarded('a shell', undefined, (place) => {
+      const id = 'tab' in place ? place.tab : registry.terminalOnTty(place.tty);
+      return id === undefined ? undefined : registry.terminal(id)?.pid;
+    }),
+    onState: guarded('an agent state', undefined, ({ reg, key, attn }, event) =>
+      attention.setAgent(reg, key, attn.state, attn.message, {
+        asks: event === 'PermissionRequest',
+      }),
+    ),
+    onRemoved: guarded('an ended agent', undefined, ({ reg }) => attention.forgetAgent(reg)),
+    every: repeat,
+  });
+
+  const resolvePlace = (key: string): PlaceView => {
+    const pane = paneOfKey(key);
+    if (pane) {
+      const session = tmux.pane(pane)?.sessionName;
+      return {
+        terminals: tmux.ttysShowing(pane).flatMap((tty) => registry.terminalOnTty(tty) ?? []),
+        ...(session === undefined ? {} : { session }),
+      };
+    }
+    const [, where, name = ''] = /^(tab|tty):(.*)$/.exec(key) ?? [];
+    const id = where === 'tty' ? registry.terminalOnTty(name) : name;
+    return { terminals: id === undefined ? [] : [id] };
+  };
+
+  const publish =
+    notify.ntfy &&
+    createNtfyPublisher({
+      ntfy: notify.ntfy,
+      publicUrl,
+      terminal: guarded('a notification title', undefined, (id) => {
+        const tab = registry.tabs().find((t) => t.id === id);
+        if (!tab) return undefined;
+        const { name, title, nonce } = tab;
+        return { title: name || title || '', ...(nonce === undefined ? {} : { nonce }) };
+      }),
+    });
+
+  const attention = createAttention({
+    onChange: guarded('attention', undefined, (change) => {
+      if (!quiet) broadcastSessions();
+      void publish?.(change);
+    }),
+    resolvePlace: guarded<[string], PlaceView>('a place', { terminals: [] }, resolvePlace),
+    isCurrent: registry.isCurrent,
+  });
+
+  registry.onOutputSignal(
+    guarded('an output signal', undefined, (id, { state, message }) =>
+      attention.setTerminal(id, state, message),
+    ),
+  );
+  registry.onTerminalRemoved(
+    guarded('a removed terminal', undefined, (id, tty) =>
+      quietly(() => {
+        agentSessions.forgetTerminal(id, tty);
+        attention.forgetTerminal(id);
+      }),
+    ),
+  );
+
+  return {
+    attention,
+    agentSessions,
+    tmux,
+    stop() {
+      stopped = true;
+      for (const stop of stops) stop();
+      stops.clear();
+    },
+  };
+}
+
 /**
  * How long a detached window's tabs wait for its control socket to come back
  * before they return to the main window. Long enough for a reload, a network
@@ -1464,6 +1783,11 @@ export async function createServer(
     registry.kill(id);
   };
 
+  // Set once the sockets are there; until then nobody could hear.
+  let broadcastSessions: () => void = () => {};
+  const agents = wireAgents(registry, cfg, () => broadcastSessions());
+  app.addHook('preClose', async () => agents.stop());
+
   await app.register(fastifyCookie);
   await app.register(fastifyFormbody); // parse the POST /auth token form
 
@@ -1504,6 +1828,14 @@ export async function createServer(
       path === '/manifest.webmanifest' ||
       path.startsWith('/icons/') ||
       path.startsWith('/webfonts/')
+    ) {
+      return;
+    }
+    // What an agent reads before it has a cookie. A page of another port asks for its own file under
+    // these names too, and no port is reachable without the cookie.
+    if (
+      AGENT_DOC_PATHS.includes(path) &&
+      !targetFromReferer(req.url, req.headers.referer, cfg.port)
     ) {
       return;
     }
@@ -1567,6 +1899,7 @@ export async function createServer(
   });
 
   app.get('/ping', async (_req, reply) => reply.code(204).send());
+  registerAgentDocs(app);
 
   // Dictation history (cookie-gated by the onRequest hook like every route).
   // Full text rides along — snippets are small and it saves a per-entry fetch.
@@ -1889,6 +2222,19 @@ export async function createServer(
       if (!res.ok) return sendScmFailure(reply, res);
       // The answer is shared with every concurrent caller: copy it, never add to it.
       return reply.send({ ...res.status, commentsRev: latestRev(repo.top) });
+    }),
+  );
+
+  app.get(
+    '/scm/files',
+    scmRoute(async (req, reply) => {
+      const q = req.query as Record<string, unknown>;
+      const repo = await checkRepo(q['repo']);
+      if (!repo.ok) return sendScmFailure(reply, repo);
+      const res = await listScmFiles(repo.top);
+      if (!res.ok) return sendScmFailure(reply, res);
+      const { root, files, truncated } = res;
+      return reply.send({ root, files, truncated });
     }),
   );
 
@@ -2218,6 +2564,15 @@ export async function createServer(
     maxEditBytes: maxUploadBytes,
     answerMs: opts.cliAnswerMs,
     waitMs: opts.cliWaitMs,
+    attention: agents.attention,
+    agentSessions: agents.agentSessions,
+    tmux: agents.tmux,
+  });
+  registerAgentRoutes(app, {
+    registry,
+    agentSessions: agents.agentSessions,
+    tmux: agents.tmux,
+    allowedOrigins: cfg.allowedOrigins,
   });
   await app.register(async (scope) => {
     // `'*'` is a FALLBACK, not a catch-all: Fastify ships parsers for
@@ -2470,9 +2825,11 @@ export async function createServer(
       if (path.startsWith('/artifacts/') || path === '/pane-file') {
         return reply.code(404).send('not found');
       }
-      // A mistyped /scm/ path or method is a JSON 404 the caller can read, not the
-      // app shell (which a `res.json()` would choke on, naming nothing).
-      if (path.startsWith('/scm/')) return reply.code(404).send({ error: 'not found' });
+      // A mistyped /scm/ or /agent/ path or method is a JSON 404 the caller can read, not
+      // the app shell (which a `res.json()` would choke on, naming nothing).
+      if (path.startsWith('/scm/') || path.startsWith('/agent/')) {
+        return reply.code(404).send({ error: 'not found' });
+      }
       return reply.sendFile('index.html');
     });
   } else {
@@ -2483,12 +2840,22 @@ export async function createServer(
     );
   }
 
-  attachWebSocket(app, authCfg, fonts.faces, cfg, registry, killTab, opts);
+  broadcastSessions = attachWebSocket(
+    app,
+    authCfg,
+    fonts.faces,
+    cfg,
+    registry,
+    killTab,
+    agents.attention,
+    opts,
+  );
   return app;
 }
 
 // ── WebSocket ↔ PTY bridge ──────────────────────────────────────────────────────
 
+/** Answers how to send every client the tab list as it is now. */
 function attachWebSocket(
   app: FastifyInstance,
   authCfg: AuthConfig,
@@ -2496,8 +2863,9 @@ function attachWebSocket(
   cfg: AppConfig,
   registry: SessionRegistry,
   killTab: (id: string) => void,
+  attention: Attention,
   opts: ServerOptions,
-): void {
+): () => void {
   const wss = new WebSocketServer({ noServer: true });
   const sockets = new Set<WebSocket>();
   /** The sockets that had their handshake: only they hear broadcasts. */
@@ -2561,7 +2929,10 @@ function attachWebSocket(
       type: 'sessions',
       ids: registry.ids(),
       titles: registry.titles(),
-      tabs: registry.tabs(),
+      tabs: registry.tabs().map((tab) => {
+        const shown = tab.kind === 'terminal' ? attention.shownAttention(tab.id) : undefined;
+        return shown ? { ...tab, attention: shown } : tab;
+      }),
       groups: registry.groups(),
     });
   // While the registry is not ready its list is partial or out of date.
@@ -2718,13 +3089,14 @@ function attachWebSocket(
     // if the param were absent: the socket then claims and leases nothing.
     const windowParam = params.get('window');
     const windowId = isWindowId(windowParam) ? windowParam : undefined;
+    const nonce = params.get('nonce') ?? undefined;
     wss.handleUpgrade(req, socket, head, (ws) => {
       sockets.add(ws);
       // Only a control socket is the window's lease; a pane's data socket comes and
       // goes with its tab and only claims a terminal it spawns.
       const leased = isControl ? windowId : undefined;
       if (leased) joinWindow(leased, ws);
-      void handleConnection(ws, sessionId, expectKind, isControl, clientKey, tmuxTarget, windowId, {
+      const deps: ConnectionDeps = {
         connections,
         attached,
         readyWaitMs: opts.readyWaitMs ?? READY_WAIT_MS,
@@ -2737,16 +3109,30 @@ function attachWebSocket(
         webApps: cfg.webApps,
         windows,
         terminalSockets,
+        attention,
         cliAnswered: (socket, msg) => app.cliAnswered(socket, msg),
-      });
+      };
+      void handleConnection(
+        ws,
+        sessionId,
+        expectKind,
+        isControl,
+        clientKey,
+        tmuxTarget,
+        windowId,
+        nonce,
+        deps,
+      );
       ws.on('close', () => {
         sockets.delete(ws);
         connections.delete(ws);
         attached.delete(ws);
+        attention.setViewing(ws, [], false);
         if (leased) leaveWindow(leased, ws);
       });
     });
   });
+  return broadcastSessions;
 }
 
 interface ConnectionDeps {
@@ -2762,6 +3148,7 @@ interface ConnectionDeps {
   maxUploadBytes: number;
   webApps: WebAppLink[];
   terminalSockets: Map<string, WebSocket>;
+  attention: Attention;
   /** A `cliResult` arrived on `ws`. */
   cliAnswered: (ws: WebSocket, msg: CliResultMessage) => void;
   windows: {
@@ -2786,6 +3173,15 @@ const INVENTORY_MESSAGES: ReadonlySet<ClientMessage['type']> = new Set([
   'moveToWindow',
 ]);
 
+/**
+ * What a browser's terminal answers when a program asks what it is (primary device attributes). The
+ * server has answered already, for every program and with no browser open.
+ */
+const DEVICE_REPLY_RE = /^\x1b\[\?[\d;]*c$/;
+
+/** How much a pane may type before its shell runs, in bytes. */
+const EARLY_INPUT_MAX = 64 * 1024;
+
 async function handleConnection(
   ws: WebSocket,
   sessionId: string,
@@ -2796,6 +3192,8 @@ async function handleConnection(
   spawnCommand: string | undefined,
   /** The detached window this socket belongs to (already validated), if any. */
   window: string | undefined,
+  /** The terminal this pane had, by its tab's `nonce`. Empty: it creates one. */
+  nonce: string | undefined,
   deps: ConnectionDeps,
 ): Promise<void> {
   // Identity of this connection as THE active client of the session (one per
@@ -2805,18 +3203,40 @@ async function handleConnection(
   const client = {};
   let detach: () => void = () => {};
   let pty: PtySession | null = null;
+  /** What the client typed while the shell it attaches to starts, which can take seconds. */
+  let early: { input: string; room: number } | null = null;
   /** The last grid the client sent, which may be before it has a shell to give it to. */
   const grid: { last?: { cols: number; rows: number } } = {};
   ws.on('message', (raw: Buffer, isBinary: boolean) => {
     if (isBinary) {
-      if (deps.registry.ready()) pty?.write(raw.toString('utf8'));
+      const input = raw.toString('utf8');
+      if (!deps.registry.ready() || DEVICE_REPLY_RE.test(input)) return;
+      if (!early) {
+        pty?.write(input);
+        return;
+      }
+      // Once a frame does not fit, none after it does either: without the paste before it, a
+      // command would be another one.
+      const fitted = early.room >= 0;
+      early.room -= raw.length;
+      if (early.room >= 0) early.input += input;
+      else if (fitted) {
+        console.warn(
+          `palmux: input refused: over ${EARLY_INPUT_MAX} bytes before terminal ${sessionId} started`,
+        );
+      }
       return;
     }
     const msg = parseClientMessage(raw.toString('utf8'));
     if (!msg) return;
     // Anything but the heartbeat after `windowClosing` means the unload was
-    // cancelled, so a later real disconnect is a blip and gets the full grace.
-    if (msg.type !== 'ping' && msg.type !== 'windowClosing') deps.windows.resumed(ws);
+    // cancelled, so a later real disconnect is a blip and gets the full grace. Except the word that
+    // nobody looks at the window: a page is hidden as it unloads, after it said that it closes.
+    const unloading =
+      msg.type === 'ping' ||
+      msg.type === 'windowClosing' ||
+      (msg.type === 'viewing' && !msg.visible);
+    if (!unloading) deps.windows.resumed(ws);
     if (INVENTORY_MESSAGES.has(msg.type) && !deps.registry.ready()) {
       // Its answer would come from a list that is not there yet. The app asks again after it
       // reconnects; a pane's socket has nothing to ask.
@@ -2857,6 +3277,11 @@ async function handleConnection(
         break;
       }
       case 'kill': {
+        // The window asked its user first. By the answer the id may be another tab's.
+        if (msg.nonce !== undefined && !deps.registry.isCurrent(msg)) {
+          if (deps.connections.has(ws)) ws.send(deps.sessionsMessage());
+          break;
+        }
         deps.killTab(msg.id);
         break;
       }
@@ -2867,18 +3292,27 @@ async function handleConnection(
         // Async: the fetch must not block the socket. On success the themes-dir
         // watcher rebroadcasts `themes` to everyone; the reply goes only to the
         // asker, which is the one that can select it and show the toast.
-        void importTheme(msg.source).then((r) => {
-          if (ws.readyState !== ws.OPEN) return;
-          ws.send(
-            encodeServerMessage(
-              r.ok
-                ? { type: 'themeImported', ok: true, id: r.id, detail: r.name }
-                : { type: 'themeImported', ok: false, detail: r.error },
-            ),
-          );
-        });
+        void importTheme(msg.source, msg.content)
+          .catch(() => ({ ok: false as const, error: 'Could not import that theme' }))
+          .then((r) => {
+            if (ws.readyState !== ws.OPEN) return;
+            ws.send(
+              encodeServerMessage(
+                r.ok
+                  ? { type: 'themeImported', ok: true, id: r.id, detail: r.name }
+                  : { type: 'themeImported', ok: false, detail: r.error },
+              ),
+            );
+          });
         break;
       }
+      // What the app shows, and only its own socket says it: a pane's socket ends with the pane.
+      case 'viewing':
+        if (isControl) deps.attention.setViewing(ws, msg.tabs, msg.visible);
+        break;
+      case 'interact':
+        if (isControl) deps.attention.interact(msg);
+        break;
       case 'reorderTabs': {
         // The registry validates; a real change fires listChanged → broadcast.
         deps.registry.reorder(msg.ids);
@@ -2952,12 +3386,28 @@ async function handleConnection(
 
   ws.on('close', () => detach());
   ws.on('error', () => detach());
-  if (!(await deps.registry.whenReady(deps.readyWaitMs))) {
-    ws.close(1013);
-    return;
+  // Asked again after each wait: the connection to the host may be lost before this goes on.
+  while (!deps.registry.ready()) {
+    if (!(await deps.registry.whenReady(deps.readyWaitMs))) {
+      ws.close(1013);
+      return;
+    }
   }
   // The browser may have left meanwhile, and an attach that nobody waits for would open a tab.
   if (ws.readyState !== ws.OPEN) return;
+  // Ids are recycled: this one may name no tab now, or a tab that another pane shows. Nothing may
+  // wait between this and the `open` below.
+  // An empty name is a pane that creates a terminal, which it may do only where there is no tab. It
+  // is told so, or it would read the name of the one it found from the list and take that one over.
+  const isOther =
+    nonce === ''
+      ? deps.registry.has(sessionId)
+      : nonce !== deps.registry.tabs().find((tab) => tab.id === sessionId)?.nonce;
+  if (!isControl && nonce !== undefined && isOther) {
+    if (nonce === '') ws.send(encodeServerMessage({ type: 'idTaken' }));
+    ws.close();
+    return;
+  }
 
   // Terminal tabs get the full PTY bridge; non-terminal tabs (and control
   // sockets) get a metadata-only attach — same handshake (so settings/fonts/
@@ -2969,12 +3419,29 @@ async function handleConnection(
   const kind = isControl
     ? 'control'
     : (deps.registry.kindOf(sessionId) ?? expectKind ?? 'terminal');
-  // Only the attach that creates the id claims it; a reconnect to a tab that
-  // exists must not restart its window's grace.
-  const claims = window !== undefined && kind === 'terminal' && !deps.registry.has(sessionId);
   let opened: OpenedTerminal | null = null;
-  if (kind === 'terminal') {
+  let typed = '';
+  if (kind === 'terminal' && nonce === undefined) {
+    // No name at all is a window loaded before panes had one. It keeps the terminals that outlive a
+    // restart, but cannot say that this id is still one of them: so it gets a shell that runs and
+    // that no pane shows, and never starts one. `exit` is the answer it does not retry. Not even its
+    // own connection makes room: this can be the late one of the two. It is closed without a word
+    // then, and the window tries again until the other has ended.
+    const running = deps.registry.running(sessionId);
+    if (!running || running.emptySince() === null) {
+      if (!running) ws.send(encodeServerMessage({ type: 'exit', code: null, signal: null }));
+      else if (running.heldByOther(clientKey)) ws.send(encodeServerMessage({ type: 'detached' }));
+      ws.close();
+      return;
+    }
     deps.attached.add(ws);
+    opened = { pty: running };
+  } else if (kind === 'terminal') {
+    // Only the attach that creates the id claims it; a reconnect to a tab that
+    // exists must not restart its window's grace.
+    const claims = window !== undefined && !deps.registry.has(sessionId);
+    deps.attached.add(ws);
+    early = { input: '', room: EARLY_INPUT_MAX };
     const opening = deps.registry.open(sessionId, {
       ...(spawnCommand ? { command: spawnCommand } : {}),
       ...(window ? { window } : {}),
@@ -2982,6 +3449,11 @@ async function handleConnection(
     // A window that is not connected yet gets the clock now, as a move into it does.
     if (claims) deps.windows.moved(window);
     opened = await opening;
+    typed = early.input;
+    early = null;
+    // The connection to the host was lost right after the answer: what is known here is old. The
+    // next inventory closes this socket, and the pane attaches again.
+    if (!deps.registry.ready()) return;
   }
   if (ws.readyState !== ws.OPEN) return;
 
@@ -3000,6 +3472,7 @@ async function handleConnection(
       scmBatchWrites: true,
       fileViewers: true,
       fileEtags: true,
+      answersDa1: true,
     }),
   );
   ws.send(encodeServerMessage({ type: 'settings', settings: loadSettings() }));
@@ -3019,12 +3492,10 @@ async function handleConnection(
   if (session) {
     // Replay recent output so a refreshed/reconnected client restores its screen.
     // The 'snapshot' marker tells the client to discard any input the terminal
-    // emits while processing the replay (e.g. responses to replayed queries).
-    const snap = session.snapshot();
-    if (snap.length && ws.readyState === ws.OPEN) {
-      ws.send(encodeServerMessage({ type: 'snapshot' }));
-      ws.send(snap);
-    }
+    // emits while processing the replay (e.g. responses to replayed queries). It goes out for an
+    // empty screen as well: the pane may still show the shell it had before, with its modes.
+    ws.send(encodeServerMessage({ type: 'snapshot' }));
+    ws.send(session.snapshot());
 
     // Attach to the live stream, TAKING OVER from any earlier client; detach
     // (NOT kill) when this client goes away.
@@ -3066,6 +3537,8 @@ async function handleConnection(
     );
     pty = session;
     if (grid.last) pty.resizeClient(client, grid.last.cols, grid.last.rows);
+    // Not to a shell whose tab was closed while it started.
+    if (typed && deps.registry.running(sessionId) === session) pty.write(typed);
     deps.terminalSockets.set(sessionId, ws);
     ws.on('close', () => {
       if (deps.terminalSockets.get(sessionId) === ws) deps.terminalSockets.delete(sessionId);

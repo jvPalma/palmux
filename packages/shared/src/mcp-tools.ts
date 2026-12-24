@@ -1,7 +1,7 @@
 // The tools `palmux mcp` offers, as data: the MCP server builds its schemas from it and the agent
 // skill lists it.
 
-import type { CliCommand } from './cli-commands';
+import { NOTIFY_STATES, type CliCommand } from './cli-commands';
 
 export interface McpField {
   type: 'string' | 'integer' | 'strings';
@@ -108,7 +108,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
       state: {
         type: 'string',
         description: 'The state to show; none takes the mark back.',
-        values: ['working', 'waiting', 'done', 'none'],
+        values: NOTIFY_STATES,
       },
       message: { type: 'string', description: 'A short text shown with it.', optional: true },
     },

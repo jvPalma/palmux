@@ -8,9 +8,19 @@
 // theme background — the same surface the user sees behind the grid.
 
 import { act, cleanup, render } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type MockInstance,
+} from 'vitest';
 import { App } from './App';
 import { allProfiles, hex, type ColorProfile } from './settings/themes';
+import { loadImageModule } from './terminal/image-module';
 
 const { sockets } = vi.hoisted(() => ({
   sockets: [] as Array<{ url: string; handler: ((msg: Record<string, unknown>) => void) | null }>,
@@ -30,6 +40,7 @@ vi.mock('./lib/ws', () => ({
     onOpen() {}
     onClose() {}
     connect() {}
+    retire() {}
     destroy() {}
     stopReconnect() {}
     sendSettings() {
@@ -45,6 +56,12 @@ vi.mock('./lib/ws', () => ({
       return true;
     }
     sendResize() {}
+    sendViewing() {
+      return true;
+    }
+    sendInteract() {
+      return true;
+    }
   },
 }));
 // Monaco is not what this tests, and a terminal tab never mounts a pane.
@@ -77,6 +94,7 @@ let dark = true;
 const listeners = new Set<() => void>();
 let spy: MockInstance<typeof window.matchMedia>;
 
+beforeAll(loadImageModule);
 beforeEach(() => {
   sockets.length = 0;
   dark = true;
@@ -166,7 +184,9 @@ describe('the real terminal names its detached window on the data socket', () =>
   it('claims the window in a detached window', () => {
     bootAt('/window/wq3k9x2m1ab?tab=0', { id: '0', kind: 'terminal', window: 'wq3k9x2m1ab' });
     expect(dataUrls()).toHaveLength(1);
-    expect(dataUrls()[0]).toMatch(/\/ws\?session=0&kind=terminal&client=[^&]+&window=wq3k9x2m1ab$/);
+    expect(dataUrls()[0]).toMatch(
+      /\/ws\?session=0&kind=terminal&client=[^&]+&window=wq3k9x2m1ab&nonce=$/,
+    );
   });
 
   it('claims nothing in the main window', () => {

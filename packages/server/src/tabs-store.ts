@@ -6,7 +6,7 @@
 // The registry saves on every mutation (debounced); a corrupt or missing file
 // restores nothing, matching the forgiving posture of extra-keys.json.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isGroupId, isTabId, isTabKind, type TabKind } from '@palmux/shared';
 import { configDir } from './config';
@@ -25,6 +25,11 @@ export interface PersistedTab {
   gen?: string;
   /** A closed terminal whose shell has not ended: unlisted, its id still taken. */
   closing?: true;
+  /**
+   * Beside `closing` only: the tab that has the id once the shell has ended. It is in here and not
+   * a record of its own because an old server reads one record per id.
+   */
+  next?: PersistedTab;
 }
 
 /** Group metadata, persisted in a SIDECAR (groups.json) so tabs.json keeps its
@@ -36,6 +41,7 @@ export interface PersistedGroup {
 }
 
 interface ListStore<T> {
+  /** Empty without a file, and for one that is not JSON. Throws for one that cannot be read. */
   load(): T[];
   /** Debounced persist; the latest snapshot wins. */
   save(list: T[]): void;
@@ -64,38 +70,41 @@ const GEN_RE = /^[0-9a-f]{8}$/;
 
 export const isGen = (v: unknown): v is string => typeof v === 'string' && GEN_RE.test(v);
 
+function parsePersistedTab(item: unknown): PersistedTab | null {
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) return null;
+  const rec = item as Record<string, unknown>;
+  const id = rec['id'];
+  if (!isTabId(id) || !isTabKind(rec['kind'])) return null;
+  const gen = isGen(rec['gen']) ? rec['gen'] : undefined;
+  // Without a gen nothing can tell which shell is being waited for.
+  const closing = rec['closing'] === true && rec['kind'] === 'terminal' && gen !== undefined;
+  const next = closing ? parsePersistedTab(rec['next']) : null;
+  return {
+    id,
+    kind: rec['kind'],
+    ...(typeof rec['name'] === 'string' && rec['name'] ? { name: rec['name'] } : {}),
+    ...(typeof rec['color'] === 'string' && rec['color'] ? { color: rec['color'] } : {}),
+    ...(typeof rec['url'] === 'string' && rec['url'] ? { url: rec['url'] } : {}),
+    ...(isGroupId(rec['groupId']) ? { groupId: rec['groupId'] } : {}),
+    ...(rec['preview'] === true &&
+    (rec['kind'] === 'review' ||
+      (rec['kind'] === 'editor' && typeof rec['url'] === 'string' && rec['url'] !== ''))
+      ? { preview: true as const }
+      : {}),
+    ...(gen !== undefined ? { gen } : {}),
+    ...(closing ? { closing: true as const } : {}),
+    ...(next && next.id === id && !next.closing ? { next } : {}),
+  };
+}
+
 function parsePersistedTabs(raw: unknown): PersistedTab[] {
   if (!Array.isArray(raw)) return [];
-  const out: PersistedTab[] = [];
-  const seen = new Set<string>();
+  const out = new Map<string, PersistedTab>();
   for (const item of raw) {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    const id = rec['id'];
-    if (!isTabId(id) || seen.has(id)) continue;
-    if (!isTabKind(rec['kind'])) continue;
-    seen.add(id);
-    const gen = isGen(rec['gen']) ? rec['gen'] : undefined;
-    out.push({
-      id,
-      kind: rec['kind'],
-      ...(typeof rec['name'] === 'string' && rec['name'] ? { name: rec['name'] } : {}),
-      ...(typeof rec['color'] === 'string' && rec['color'] ? { color: rec['color'] } : {}),
-      ...(typeof rec['url'] === 'string' && rec['url'] ? { url: rec['url'] } : {}),
-      ...(isGroupId(rec['groupId']) ? { groupId: rec['groupId'] } : {}),
-      ...(rec['preview'] === true &&
-      (rec['kind'] === 'review' ||
-        (rec['kind'] === 'editor' && typeof rec['url'] === 'string' && rec['url'] !== ''))
-        ? { preview: true as const }
-        : {}),
-      ...(gen !== undefined ? { gen } : {}),
-      // Without a gen nothing can tell which shell is being waited for.
-      ...(rec['closing'] === true && rec['kind'] === 'terminal' && gen !== undefined
-        ? { closing: true as const }
-        : {}),
-    });
+    const tab = parsePersistedTab(item);
+    if (tab && !out.has(tab.id)) out.set(tab.id, tab);
   }
-  return out;
+  return [...out.values()];
 }
 
 function parsePersistedGroups(raw: unknown): PersistedGroup[] {
@@ -151,9 +160,15 @@ function fileStore<T>(path: string, parse: (raw: unknown) => T[]): ListStore<T> 
 
   return {
     load(): T[] {
+      let text: string;
       try {
-        if (!existsSync(path)) return [];
-        return parse(JSON.parse(readFileSync(path, 'utf8')));
+        text = readFileSync(path, 'utf8');
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
+        throw error;
+      }
+      try {
+        return parse(JSON.parse(text));
       } catch {
         return [];
       }

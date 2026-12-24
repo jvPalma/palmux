@@ -27,6 +27,7 @@ import {
   resizeSash,
   singleLeaf,
   splitPane,
+  swapTab,
   type Orientation,
   type PaneLayout,
   type PaneLeaf,
@@ -613,6 +614,23 @@ describe('moveTab', () => {
     const l = two();
     expect(moveTab(l, '9', 'p1', ORDER)).toBe(l);
     expect(moveTab(l, '4', 'p9', ORDER)).toBe(l);
+  });
+});
+
+describe('swapTab', () => {
+  const l = layoutOf(row(1, leaf('p0', ['1', '2'], 0.5, '1'), leaf('p1', ['3'], 0.5)), 'p0', 2);
+
+  it('puts the new tab in the place of the old one, shown if that was, and focuses nothing', () => {
+    const shown = swapTab(l, '3', ref('7', 'review'));
+    expect(leafById(shown, 'p1')).toMatchObject({ tabs: [ref('7', 'review')], active: '7' });
+    expect(shown.focused).toBe('p0');
+    const hidden = leafById(swapTab(l, '2', ref('7')), 'p0');
+    expect([tabIds(hidden), hidden.active]).toEqual([['1', '7'], '1']);
+  });
+
+  it('is the same layout for a tab no pane holds, or a new one that a pane holds already', () => {
+    expect(swapTab(l, '9', ref('7'))).toBe(l);
+    expect(swapTab(l, '1', ref('3'))).toBe(l);
   });
 });
 

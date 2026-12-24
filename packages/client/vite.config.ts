@@ -3,6 +3,7 @@ import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import { precompress } from './vite-precompress';
 import { pdfjsAssets } from './vite-pdfjs-assets';
+import { vendorTs } from './vite-vendor-ts';
 
 // Dev: Vite serves the UI and proxies the backend endpoints to a running
 // palmux server (PALMUX_PORT, default 44040). Prod: the server hosts the
@@ -10,12 +11,20 @@ import { pdfjsAssets } from './vite-pdfjs-assets';
 const backendPort = process.env.PALMUX_PORT || '44040';
 const backend = `http://localhost:${backendPort}`;
 
+const xtermSource = fileURLToPath(new URL('../../node_modules/@xterm/xterm/src', import.meta.url));
+
 export default defineConfig({
-  plugins: [react(), pdfjsAssets(), precompress()],
+  plugins: [vendorTs(), react(), pdfjsAssets(), precompress()],
   resolve: {
-    alias: {
-      '@palmux/shared': fileURLToPath(new URL('../shared/src/index.ts', import.meta.url)),
-    },
+    alias: [
+      {
+        find: '@palmux/shared',
+        replacement: fileURLToPath(new URL('../shared/src/index.ts', import.meta.url)),
+      },
+      // xterm's own path aliases, for the vendored image addon (src/terminal/vendor/addon-image).
+      { find: /^common\//, replacement: `${xtermSource}/common/` },
+      { find: /^browser\//, replacement: `${xtermSource}/browser/` },
+    ],
   },
   server: {
     host: process.env.WEB_HOST ? true : '0.0.0.0',

@@ -1,4 +1,4 @@
-// ── Extra-keys bar → Monaco ───────────────────────────────────────────────────
+// ── Extra-keys bar → an editor ────────────────────────────────────────────────
 //
 // The bar exists because a phone keyboard has no ESC, no arrows, no HOME/END and
 // no TAB. Those are exactly the keys an editor needs, and until the bar became
@@ -10,6 +10,9 @@
 // `code` and `keyCode` moved nothing. Monaco 0.55 reads input through the
 // EditContext API, so it never sees events the browser did not deliver.
 // `editor.trigger()` is the supported route and the only one that works.
+//
+// The formatted markdown view answers to the same command ids (panes/rich-markdown-keys.ts), so a key
+// means one thing in both views of a file.
 
 import type { KeyMods } from './key-encoder';
 
@@ -17,6 +20,8 @@ import type { KeyMods } from './key-encoder';
 export type EditorKeyAction =
   | { kind: 'command'; id: string }
   | { kind: 'type'; text: string }
+  /** Only text with a format has these; the source of a file is left alone. */
+  | { kind: 'mark'; mark: 'bold' | 'italic' }
   | { kind: 'none' };
 
 const NONE: EditorKeyAction = { kind: 'none' };
@@ -47,6 +52,10 @@ const withCtrl = (upper: string): EditorKeyAction => {
       return cmd('redo');
     case 'F':
       return cmd('actions.find');
+    case 'B':
+      return { kind: 'mark', mark: 'bold' };
+    case 'I':
+      return { kind: 'mark', mark: 'italic' };
     case 'HOME':
       return cmd('cursorTop');
     case 'END':

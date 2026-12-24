@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { describe, it, expect, vi } from 'vitest';
 import { buildShellEnv, prepareRestoreRing, PtySession, spawnSession } from './pty';
@@ -43,6 +44,35 @@ function mockTransport({ reportsTitles = false } = {}) {
       for (const cb of titles) cb(title);
     },
   };
+}
+
+// Typed by hand: xterm's own types bring those of the DOM into the whole package.
+const { Terminal } = createRequire(import.meta.url)('@xterm/xterm') as {
+  Terminal: new (options: { allowProposedApi: boolean; cols: number; rows: number }) => {
+    rows: number;
+    buffer: {
+      active: { getLine(row: number): { translateToString(trim: boolean): string } | undefined };
+    };
+    modes: { mouseTrackingMode: string; bracketedPasteMode: boolean; showCursor: boolean };
+    onTitleChange(heard: (title: string) => void): void;
+    write(data: string | Buffer, done: () => void): void;
+    dispose(): void;
+  };
+};
+
+/** What the browser's own parser makes of these writes, in order. */
+async function parsed(...writes: (string | Buffer)[]) {
+  const term = new Terminal({ allowProposedApi: true, cols: 60, rows: 8 });
+  const titles: string[] = [];
+  term.onTitleChange((title) => titles.push(title));
+  for (const data of writes) await new Promise<void>((done) => term.write(data, done));
+  const buffer = term.buffer.active;
+  const lines = Array.from({ length: term.rows }, (_, row) =>
+    buffer.getLine(row)?.translateToString(true),
+  );
+  const { mouseTrackingMode, bracketedPasteMode, showCursor } = term.modes;
+  term.dispose();
+  return { lines, titles, mouseTrackingMode, bracketedPasteMode, showCursor };
 }
 
 /** The mode sequences a replay ends with, for a whole ring that holds no queries. */
@@ -123,16 +153,27 @@ describe('PtySession DA1', () => {
 
   it('does not answer a query carried in the seed ring', () => {
     const { transport, emit } = mockTransport();
-    const session = new PtySession({
-      transport,
-      cols: 80,
-      rows: 24,
-      answerDa1: true,
-      ring: Buffer.from(DA1 + '\x1b[0'),
-    });
+    const ring = Buffer.from(`before${DA1}`);
+    new PtySession({ transport, cols: 80, rows: 24, answerDa1: true, ring });
     emit('c');
+    emit('after');
     expect(transport.write).not.toHaveBeenCalled();
-    expect(session.ringBytes()).toEqual(Buffer.from(DA1 + DA1_ZERO));
+  });
+
+  // The host hands over the ring as it stands, which may be in the middle of a query.
+  it.each([
+    ['\x1b[0', 'c'],
+    ['\x1b', '[c'],
+    ['\u009b', '0c'],
+  ])('answers once a query that began as %j at the end of the seed ring', (begun, rest) => {
+    const { transport, emit } = mockTransport();
+    const ring = Buffer.from(DA1 + begun);
+    const session = new PtySession({ transport, cols: 80, rows: 24, answerDa1: true, ring });
+    expect(transport.write).not.toHaveBeenCalled();
+    emit(rest);
+    emit('after');
+    expect(transport.write.mock.calls).toEqual([[DA1_REPLY]]);
+    expect(session.ringBytes()).toEqual(Buffer.from(`${DA1}${begun}${rest}after`));
   });
 });
 
@@ -295,6 +336,49 @@ describe('PtySession sequences cut between chunks', () => {
     expect(session.title).toBe('current');
     expect(titled).not.toHaveBeenCalled();
     expect(syncedModes(session)).toBe('\x1b[?1000l');
+  });
+});
+
+describe('PtySession replay of a ring that ends inside a sequence', () => {
+  it.each([
+    ['a mode reset', '\x1b[?1000l'],
+    ['a mode set', '\x1b[?1000;2004h'],
+    ['a colour', '\x1b[38;5;196m'],
+    ['an 8-bit introducer', '\u009b1;31m'],
+    ['a sequence with a control character in it', '\x1b[3\r1m'],
+    ['a character set', '\x1b(B'],
+    ['a title', '\x1b]0;caf\u00e9\x07'],
+    ['a title ended by ST', '\x1b]2;title\x1b\\'],
+    ['an 8-bit title', '\u009d2;title\u009c'],
+    ['a device control string', '\x1bPzunknown\x1b\\'],
+    ['an application command', '\x1b_unknown\x1b\\'],
+    ['a sequence that another one cut short', '\x1b]0;lost\x1b[?1000l'],
+  ])('draws and sets what the whole output would, for %s cut anywhere', async (_name, sequence) => {
+    const before = '\x1b[?1000h\x1b[?25lready ';
+    const whole = await parsed(`${before}${sequence}after`);
+    for (let cut = 1; cut <= sequence.length; cut++) {
+      const { transport, emit } = mockTransport();
+      const session = new PtySession({ transport, cols: 60, rows: 8 });
+      emit(before + sequence.slice(0, cut));
+      const live = `${sequence.slice(cut)}after`;
+      expect({ cut, ...(await parsed(session.snapshot(), live)) }).toEqual({ cut, ...whole });
+    }
+  });
+
+  it('replays a string of many megabytes the ring ends inside', () => {
+    const { transport, emit } = mockTransport();
+    const scrollbackBytes = 32 * 1024 * 1024;
+    const session = new PtySession({ transport, cols: 80, rows: 24, scrollbackBytes });
+    const image = `\x1bPq${'~'.repeat(16 * 1024 * 1024)}`;
+    emit(`\x1b[?1000h${image}`);
+    expect(session.snapshot().equals(Buffer.from(`\x1b[?1000h\x1b[?1000h${image}`))).toBe(true);
+  });
+
+  it('restates the modes at the very end of a ring that ends in none', () => {
+    const { transport, emit } = mockTransport();
+    const session = new PtySession({ transport, cols: 80, rows: 24 });
+    emit('\x1b[?1000h\x1b]0;done\x07text');
+    expect(session.snapshot().toString()).toBe('\x1b[?1000h\x1b]0;done\x07text\x1b[?1000h');
   });
 });
 

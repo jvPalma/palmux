@@ -56,8 +56,8 @@ const setup = (
     panes?.find((p) => p.includes(id)) ?? tabsRef.current.map((x) => x.id);
   const switchTo = vi.fn();
   const showToast = vi.fn();
-  const sendKill = (id: string) => {
-    calls.push(['kill', id]);
+  const sendKill = (id: string, nonce?: string) => {
+    calls.push(['kill', nonce === undefined ? id : { id, nonce }]);
   };
   const view = renderHook(
     (props: Props) =>
@@ -161,6 +161,20 @@ describe('useTabGroups', () => {
       act(() => view.result.current.removeFromGroup('2'));
       expect(calls).toContainEqual(['update', { id: 'gA', removeIds: ['2'] }]);
     });
+  });
+
+  // The id can be another terminal's by the time the question is answered.
+  it('Close all names the terminals the group held when it asked', () => {
+    const { view, calls, tabsRef } = setup([{ ...t('0', 'gA'), nonce: 'aaaa' }, t('1', 'gA')], []);
+    vi.spyOn(window, 'confirm').mockImplementation(() => {
+      tabsRef.current = [{ ...t('0', 'gA'), nonce: 'bbbb' }, t('1', 'gA')];
+      return true;
+    });
+    act(() => view.result.current.groupCloseAll('gA'));
+    expect(calls).toEqual([
+      ['kill', { id: '0', nonce: 'aaaa' }],
+      ['kill', '1'],
+    ]);
   });
 
   it('without fullTabsRef the visible list is the full one, as before', () => {

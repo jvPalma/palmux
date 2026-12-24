@@ -12,9 +12,10 @@ export interface OutputSignal {
 type State = 'ground' | 'esc' | 'osc' | 'string';
 
 // The next character that matters in each state; a CSI holds none, so it needs no state.
-// `\x9c` is ST as one 8-bit control, which ends a string in xterm as well.
+// `\x9c` is ST as one 8-bit control, which ends a string in xterm as well. What opens a string has
+// such a form too: DCS, SOS, OSC, PM and APC, in that order.
 const STOPS = {
-  ground: /[\x07\x1b]/g,
+  ground: /[\x07\x1b\x90\x98\x9d-\x9f]/g,
   osc: /[\x07\x18\x1a\x1b\x9c]/g,
   string: /[\x18\x1a\x1b\x9c]/g,
 };
@@ -35,15 +36,22 @@ function notification(osc: string): OutputSignal | null {
   return message ? { state: 'done', message } : { state: 'done' };
 }
 
-/** One per terminal: feed it every chunk the shell prints, in order. */
-export function createOutputSignals(emit: (signal: OutputSignal) => void): (data: string) => void {
+/**
+ * One per terminal: feed it every chunk the shell prints, in order. What a terminal taken over had
+ * `printed` before is read for the sequence it ends inside, and signals nothing.
+ */
+export function createOutputSignals(
+  emit: (signal: OutputSignal) => void,
+  printed = '',
+): (data: string) => void {
   let state: State = 'ground';
   let osc = '';
+  let isPast = true;
 
   const finishOsc = (): void => {
     const signal = notification(osc);
     osc = '';
-    if (signal) emit(signal);
+    if (signal && !isPast) emit(signal);
   };
 
   /** The character after ESC. */
@@ -58,7 +66,7 @@ export function createOutputSignals(emit: (signal: OutputSignal) => void): (data
     return STRING_INTRODUCERS.includes(char) ? 'string' : 'ground';
   };
 
-  return (data) => {
+  const feed = (data: string): void => {
     let at = 0;
     while (at < data.length) {
       if (state === 'esc') {
@@ -75,8 +83,13 @@ export function createOutputSignals(emit: (signal: OutputSignal) => void): (data
       const char = hit[0];
       // ESC ends an OSC as xterm does: it is the first half of the ST terminator.
       if (state === 'osc' && char !== '\x18' && char !== '\x1a') finishOsc();
-      else if (char === '\x07') emit({ state: 'bell' });
-      state = char === '\x1b' ? 'esc' : 'ground';
+      else if (char === '\x07' && !isPast) emit({ state: 'bell' });
+      // An 8-bit control is ESC and the character 0x40 below it.
+      if (char > '\x7f') state = escaped(String.fromCharCode(char.charCodeAt(0) - 0x40));
+      else state = char === '\x1b' ? 'esc' : 'ground';
     }
   };
+  feed(printed);
+  isPast = false;
+  return feed;
 }

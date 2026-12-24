@@ -5,11 +5,13 @@
 // target — no yarn, no build step, no toolchain:
 //
 //   bin/palmux.mjs            single ESM server bundle (fastify/ws/fontkit/… inlined)
+//   bin/palmux-cli.mjs        the `palmux` command, with palmux-mcp.mjs (see build-cli.mjs)
+//   bin/palmux-cli-commands.txt  the first arguments that are the command's, one per line
 //   bin/build/Release/pty.node  the node-pty native addon (dynamically required at boot;
 //                               node-pty checks ./build/Release when bundled)
 //   bin/palmux-pty-host       native PTY host (when the Rust musl target is installed)
 //   bin/client/               the built web client (served via PALMUX_CLIENT_DIR)
-//   bin/palmux                launcher: sets PALMUX_CLIENT_DIR and runs the bundle
+//   bin/palmux                launcher: runs the command, or the server with PALMUX_CLIENT_DIR set
 //
 // Run it on a build machine of the SAME os/arch as the target (the .node is native).
 //
@@ -234,22 +236,51 @@ await build({
   logLevel: 'info',
 });
 
-// 3. Vendor the native addon where node-pty looks for it when bundled.
+// 3. The `palmux` command, and the words by which the launcher knows it from the server's
+//    options. CLI_USAGE is TypeScript, so it is built before it is read.
+log('bundling the palmux command…');
+execFileSync(
+  process.execPath,
+  [join(repo, 'scripts', 'build-cli.mjs'), '--out', join(bin, 'palmux-cli.mjs')],
+  { stdio: 'inherit' },
+);
+const { outputFiles } = await build({
+  entryPoints: [join(repo, 'packages', 'shared', 'src', 'cli-usage.ts')],
+  bundle: true,
+  format: 'esm',
+  write: false,
+});
+const { CLI_USAGE } = await import(
+  `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`
+);
+// It lists `-v` and `-h` by their short names only. `--version` stays the server's: the updater of
+// a 1.x install runs it through this launcher and takes the whole line as the version.
+const words = [...CLI_USAGE.map(({ name }) => name), 'version', '--help', 'help'];
+writeFileSync(join(bin, 'palmux-cli-commands.txt'), `${words.join('\n')}\n`);
+
+// 4. Vendor the native addon where node-pty looks for it when bundled.
 log('vendoring node-pty native addon…');
 mkdirSync(join(bin, 'build', 'Release'), { recursive: true });
 cpSync(nativeSrc, join(bin, 'build', 'Release', 'pty.node'));
 
-// 4. Bundle the external PTY host when its toolchain is installed.
+// 5. Bundle the external PTY host when its toolchain is installed.
 bundlePtyHost(bin);
 
-// 5. Launcher.
+// 6. Launcher. The hooks and an agent's MCP config start `palmux` from the PATH, so it can be
+//    a link.
 const launcher = `#!/usr/bin/env sh
 # palmux self-contained runtime. Only needs Node >= 22 on PATH.
+# A first argument that palmux-cli-commands.txt lists runs that command (\`palmux help\`), and
+# anything else starts the server.
 # Honors PALMUX_PORT / PALMUX_HOST / PALMUX_NO_AUTH / PALMUX_CONFIG_DIR (see README).
 set -eu
-DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+DIR="$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
+NODE="\${PALMUX_NODE:-node}"
+if [ $# -gt 0 ] && grep -qxF -e "$1" "$DIR/palmux-cli-commands.txt"; then
+  exec "$NODE" "$DIR/palmux-cli.mjs" "$@"
+fi
 export PALMUX_CLIENT_DIR="\${PALMUX_CLIENT_DIR:-$DIR/client}"
-exec "\${PALMUX_NODE:-node}" "$DIR/palmux.mjs" "$@"
+exec "$NODE" "$DIR/palmux.mjs" "$@"
 `;
 writeFileSync(join(bin, 'palmux'), launcher);
 chmodSync(join(bin, 'palmux'), 0o755);

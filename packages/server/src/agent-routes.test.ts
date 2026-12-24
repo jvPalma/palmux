@@ -3,6 +3,8 @@ import {
   appendFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readlinkSync,
   renameSync,
   rmSync,
   statSync,
@@ -29,10 +31,12 @@ const SOCKET = '/tmp/tmux-1000/work';
 const HOST = 'palmux.test:44040';
 const PAGE = 2 * 1024 * 1024;
 
-/** A pane of the one tmux session, $1, which the terminal on pts/7 shows. */
+/** A pane of tmux session $1, which the terminal on pts/7 shows. */
 interface Pane {
   shell: number;
   current?: boolean;
+  /** Its window is linked into session $0 as well, where it is the current one or not. */
+  linked?: { current: boolean };
   inMode?: boolean;
   inputOff?: boolean;
   synchronized?: boolean;
@@ -46,7 +50,7 @@ let panes: Map<string, Pane>;
 /** Every tmux command but the listings, as argv and stdin. */
 let calls: { args: string[]; input?: string }[];
 /** Runs before a tmux command is answered, where something else can change. */
-let onCommand: (args: string[]) => void;
+let onCommand: (args: string[]) => void | Promise<void>;
 let failing: Set<string>;
 let agentSessions: AgentSessions;
 let app: FastifyInstance;
@@ -73,25 +77,32 @@ const claudeIn = (shell: number, claude: number): void => {
   run(claude, { ppid: shell, foreground: claude });
 };
 
-const tmuxAnswers = (_bin: string, args: string[], input?: string): Promise<TmuxAnswer> => {
+const tmuxAnswers = async (_bin: string, args: string[], input?: string): Promise<TmuxAnswer> => {
   expect(args.slice(0, 2)).toEqual(['-S', SOCKET]);
   const command = args[2]!;
-  if (command === 'list-clients') return Promise.resolve({ stdout: '/dev/pts/7 $1\n' });
+  if (command === 'list-clients') return { stdout: '/dev/pts/8 $0\n/dev/pts/7 $1\n' };
   if (command === 'list-panes') {
-    const rows = [...panes].map(
-      ([id, p]) => `$1 my work @1 1 ${id} ${p.current ? 1 : 0} ${p.shell}\n`,
+    const flag = (on = false): number => (on ? 1 : 0);
+    // A linked window has one pane, which is active in it whichever window its session shows.
+    const linked = [...panes].flatMap(([id, { linked: at, shell }]) =>
+      at ? [`$0 other @${id.slice(1)} ${flag(at.current)} ${id} 1 ${shell}\n`] : [],
     );
-    return Promise.resolve({ stdout: rows.join('') });
+    const rows = [...panes].map(([id, { linked: at, current, shell }]) =>
+      at
+        ? `$1 my work @${id.slice(1)} ${flag(current)} ${id} 1 ${shell}\n`
+        : `$1 my work @1 1 ${id} ${flag(current)} ${shell}\n`,
+    );
+    return { stdout: [...linked, ...rows].join('') };
   }
-  onCommand(args.slice(2));
+  await onCommand(args.slice(2));
   calls.push({ args, ...(input === undefined ? {} : { input }) });
-  if (failing.has(command)) return Promise.resolve({ stdout: '', error: 'no' });
-  if (command !== 'display') return Promise.resolve({ stdout: '' });
+  if (failing.has(command)) return { stdout: '', error: 'no' };
+  if (command !== 'display') return { stdout: '' };
   const pane = panes.get(args[args.indexOf('-t') + 1]!);
   // What tmux 3.7b prints, with success, for a pane it does not have.
-  if (!pane) return Promise.resolve({ stdout: '    0\n' });
+  if (!pane) return { stdout: '    0\n' };
   const flags = [pane.inMode, pane.inputOff, pane.synchronized].map((on) => (on ? 1 : 0));
-  return Promise.resolve({ stdout: `${pane.shell} /dev/pts/40 ${flags.join(' ')}\n` });
+  return { stdout: `${pane.shell} /dev/pts/40 ${flags.join(' ')}\n` };
 };
 const commands = (): string[] => calls.map(({ args }) => args[2]!);
 
@@ -262,6 +273,26 @@ describe('GET /agent/sessions', () => {
     ]);
   });
 
+  it('takes for active what the terminal itself shows of windows two sessions share', async () => {
+    panes = new Map([
+      ['%2', { shell: 50, linked: { current: true } }],
+      ['%4', { shell: 60, current: true, linked: { current: false } }],
+    ]);
+    // Terminal 4 is a client of the other session.
+    exit(102);
+    await hook(inPane('%2'), 100, 'A');
+    await hook(inPane('%4'), 101, 'B');
+    const active = async (tab: string) => (await list(tab)).map((s) => [s.id, s.active]);
+    expect(await active('3')).toEqual([
+      ['A', false],
+      ['B', true],
+    ]);
+    expect(await active('4')).toEqual([
+      ['A', true],
+      ['B', false],
+    ]);
+  });
+
   it('lists nothing for a terminal without a Claude, or that is gone', async () => {
     exit(100);
     exit(101);
@@ -307,17 +338,20 @@ const line = (type: 'user' | 'assistant', text: string, bytes = 0): string => {
 const read = async ({
   tab = '3',
   reg,
+  session,
   cursor,
   file,
 }: {
   tab?: string;
   reg: string;
+  session?: string;
   cursor?: string;
   file?: string;
 }): Promise<{ status: number; page?: TranscriptPage; error?: string }> => {
   const query = new URLSearchParams({
     tab,
     reg,
+    ...(session === undefined ? {} : { session }),
     ...(cursor === undefined ? {} : { cursor }),
     ...(file === undefined ? {} : { file }),
   });
@@ -386,6 +420,19 @@ describe('GET /agent/transcript', () => {
     const later = await next(page);
     expect(texts(later.records)).toEqual(['c']);
     expect(later.reset).toBe(false);
+  });
+
+  it('leaves the file closed', async () => {
+    writeFileSync(path, line('user', 'a'));
+    await next(await next());
+    const open = readdirSync('/proc/self/fd').map((fd) => {
+      try {
+        return readlinkSync(join('/proc/self/fd', fd));
+      } catch {
+        return '';
+      }
+    });
+    expect(open).not.toContain(path);
   });
 
   it('ends a page before a line still being written, and reads it again', async () => {
@@ -495,6 +542,32 @@ describe('GET /agent/transcript', () => {
     const cleared = await next(page);
     expect(cleared.reset).toBe(true);
     expect(texts(cleared.records)).toEqual(['b']);
+  });
+
+  it('reads nothing of another conversation than the one the owner looks at', async () => {
+    writeFileSync(path, line('user', 'a'));
+    writeFileSync(join(projects, 'repo', 'B.jsonl'), line('user', 'b'));
+    const { page } = await read({ reg, session: 'A' });
+    expect(texts(page!.records)).toEqual(['a']);
+    const { cursor, fileId: file } = page!;
+    await hook(inPane('%2'), 100, 'B', 'SessionStart');
+    const changed = { status: 409, error: 'conversation changed' };
+    bytesRead = 0;
+    expect(await read({ reg, session: 'A' })).toEqual(changed);
+    expect(await read({ reg, session: 'A', cursor, file })).toEqual(changed);
+    expect(bytesRead).toBe(0);
+    expect(texts((await read({ reg, session: 'B' })).page!.records)).toEqual(['b']);
+  });
+
+  it('knows a session no hook has reported by the id it lists', async () => {
+    mkdirSync(join(projects, '-w'));
+    writeFileSync(join(projects, '-w', 'C.jsonl'), line('user', 'c'));
+    run(102, { ppid: 40, cwd: '/w' });
+    const { reg: found, id } = (await list('4'))[0]!;
+    const { page } = await read({ tab: '4', reg: found, session: id });
+    expect(texts(page!.records)).toEqual(['c']);
+    const other = await read({ tab: '4', reg: found, session: 'A' });
+    expect(other).toEqual({ status: 409, error: 'conversation changed' });
   });
 
   it.each([
@@ -670,20 +743,12 @@ describe('POST /agent/send', () => {
     expect(await post('send', { ...target, id: 'B', text: 'x' })).toEqual(changed);
     expect(await post('keys', { ...target, id: 'B', key: '1' })).toEqual(changed);
     expect(calls).toEqual([]);
-    // /clear lands while the text is in the buffer, in the middle of the second check.
-    let checks = 0;
-    let cleared: Promise<void> | undefined;
-    onCommand = ([command]) => {
-      if (command === 'display') checks += 1;
-      if (checks === 2) cleared ??= hook(inPane('%2'), 100, 'B', 'SessionStart');
+    // /clear lands while tmux answers the second check, with the text in the buffer.
+    onCommand = async () => {
+      if (commands().at(-1) === 'load-buffer') await hook(inPane('%2'), 100, 'B', 'SessionStart');
     };
-    const sent = post('send', { ...target, text: 'x' });
-    await settle();
-    await cleared;
-    await vi.advanceTimersByTimeAsync(150);
-    const answer = await sent;
-    expect(answer).toEqual(changed);
-    expect(commands()).not.toContain('send-keys');
+    expect(await send({ ...target, text: 'x' })).toEqual(changed);
+    expect(commands()).toEqual(['display', 'load-buffer', 'display', 'delete-buffer']);
   });
 
   it('knows no reg that was never given, or whose Claude was replaced', async () => {

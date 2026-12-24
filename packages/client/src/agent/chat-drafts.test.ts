@@ -37,7 +37,8 @@ describe('a draft', () => {
 
   it('is the same in whichever terminal shows the conversation', () => {
     setDraftText(one, 'for c1');
-    expect(readDraft({ ...one, tab: '9' }).text).toBe('for c1');
+    const elsewhere = { ...one, tab: '9' };
+    expect(readDraft(elsewhere).text).toBe('for c1');
   });
 });
 
@@ -56,19 +57,58 @@ describe('sending', () => {
     setDraftText(one, 'say hi');
     answer.mockResolvedValue(refused('session gone'));
     await sendDraft(one);
-    expect(readDraft(one)).toEqual({ text: 'say hi', sending: false, error: 'session gone' });
+    const was = { text: 'say hi', sending: false, error: 'session gone' };
+    expect(readDraft(one)).toEqual(was);
+    // The reason is of the old text.
     setDraftText(one, 'say hi!');
-    expect(readDraft(one).error).toBeNull();
+    expect(readDraft(one)).toEqual({ ...was, text: 'say hi!', error: null });
   });
 
-  it('keeps what was typed while the message was on its way', async () => {
+  it('keeps what was typed after the message while it was on its way', async () => {
     setDraftText(one, 'say hi');
     const release = held();
     const done = sendDraft(one);
-    setDraftText(one, 'say hi and then');
+    setDraftText(one, 'say hi and', 6);
+    setDraftText(one, 'say hi and then', 10);
     release(sent());
     await done;
     expect(readDraft(one).text).toBe(' and then');
+  });
+
+  // The next message can begin with the words of the last, or be the same: only an edit that is known
+  // to have left those words alone says that they are the ones that went.
+  it.each<[string, [text: string, from?: number][]]>([
+    ['was cleared and written anew', [[''], ['y', 0], ['yes', 1], ['yes please', 3]]],
+    ['was cleared and is the same again', [[''], ['y', 0], ['yes', 1]]],
+    ['was replaced in one go', [['yes please', 0]]],
+    ['was changed nobody knows where', [['yes please']]],
+    [
+      'was replaced in one go and then added to',
+      [
+        ['yes ple', 0],
+        ['yes please', 7],
+      ],
+    ],
+  ])('keeps the whole of a text that %s meanwhile', async (_, edits) => {
+    setDraftText(one, 'yes');
+    const release = held();
+    const done = sendDraft(one);
+    for (const edit of edits) setDraftText(one, ...edit);
+    release(sent());
+    await done;
+    expect(readDraft(one)).toEqual({ text: edits.at(-1)![0], sending: false, error: null });
+  });
+
+  it('judges each send by its own edits', async () => {
+    setDraftText(one, 'yes');
+    const refuse = held();
+    const first = sendDraft(one);
+    setDraftText(one, 'yes please', 0);
+    refuse(refused('pane is in copy mode'));
+    await first;
+    answer.mockResolvedValue(sent());
+    await sendDraft(one);
+    expect(readDraft(one).text).toBe('');
   });
 
   it('keeps a text that was rewritten while the message was on its way', async () => {
@@ -100,13 +140,10 @@ describe('a key', () => {
     setDraftText(one, 'half a thought');
     answer.mockResolvedValue(sent());
     expect(await sendKey(one, '1')).toBe(true);
-    expect(readDraft(one)).toEqual({ text: 'half a thought', sending: false, error: null });
+    const draft = { text: 'half a thought', sending: false, error: null };
+    expect(readDraft(one)).toEqual(draft);
     answer.mockResolvedValue(refused('pane is in copy mode'));
     expect(await sendKey(one, 'Escape')).toBe(false);
-    expect(readDraft(one)).toEqual({
-      text: 'half a thought',
-      sending: false,
-      error: 'pane is in copy mode',
-    });
+    expect(readDraft(one)).toEqual({ ...draft, error: 'pane is in copy mode' });
   });
 });

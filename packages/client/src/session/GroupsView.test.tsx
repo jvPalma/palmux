@@ -31,6 +31,17 @@ import {
 const mounts: string[] = [];
 const sessionIds: string[] = [];
 const seen = new Map<string, { focused: boolean; inSplit: boolean; resizePaused: boolean }>();
+/** What each terminal was last told of the chat over it and of its nonce, and whom it tells what. */
+const wired = new Map<
+  string,
+  {
+    chatOn?: boolean;
+    nonce?: string;
+    onEndCard?: unknown;
+    onIdTaken?: unknown;
+    onAttached?: unknown;
+  }
+>();
 
 vi.mock('../terminal/TerminalPane', () => ({
   TerminalPane: ({
@@ -40,6 +51,7 @@ vi.mock('../terminal/TerminalPane', () => ({
     inSplit,
     resizePaused,
     style,
+    ...rest
   }: {
     slot: string;
     sessionId: string;
@@ -47,7 +59,13 @@ vi.mock('../terminal/TerminalPane', () => ({
     inSplit: boolean;
     resizePaused?: boolean;
     style?: { top?: string; height?: string };
+    chatOn?: boolean;
+    nonce?: string;
+    onEndCard?: unknown;
+    onIdTaken?: unknown;
+    onAttached?: unknown;
   }) => {
+    wired.set(slot, rest);
     sessionIds.push(sessionId);
     seen.set(slot, { focused, inSplit, resizePaused: !!resizePaused });
     // The useState INITIALISER runs once, at mount, so `mountedAs` is a stable snapshot of what this
@@ -64,6 +82,29 @@ vi.mock('../terminal/TerminalPane', () => ({
         data-session={sessionId}
         data-top={style?.top}
         data-height={style?.height}
+      />
+    );
+  },
+}));
+
+// The chat stand-in: the real one asks the server for the terminal's sessions every second.
+const chatThrows = { now: false };
+vi.mock('../agent/ChatView', () => ({
+  ChatView: ({
+    tabId,
+    visible,
+    onOpenTerminal,
+  }: {
+    tabId: string;
+    visible: boolean;
+    onOpenTerminal: () => void;
+  }) => {
+    if (chatThrows.now) throw new Error('no chat');
+    return (
+      <button
+        data-testid={`chat-${tabId}`}
+        data-visible={String(visible)}
+        onClick={onOpenTerminal}
       />
     );
   },
@@ -327,6 +368,116 @@ describe('GroupsView terminal identity', () => {
     rerender(<GroupsView {...props(layout, terminals)} />);
     expect(mountsOf('p0')).toHaveLength(1);
     expect(screen.getByTestId('pane-p0')).toBe(node);
+  });
+});
+
+describe('GroupsView chat over a terminal', () => {
+  const chatOn = new Set(['1']);
+  // 0 | 1, the second pane focused.
+  const beside = () =>
+    splitPane(singleLeaf([ref('0'), ref('1')], '0'), 'p0', 'right', ref('1'), ['0', '1']);
+  const boxOf = (id: string) => screen.getByTestId(`chat-${id}`).parentElement!;
+
+  it('covers the body of the pane showing the tab, and leaves the terminal under it mounted', () => {
+    const layout = beside();
+    const { rerender } = render(<GroupsView {...props(layout, terminals)} />);
+    const before = [...mounts];
+    const terminal = screen.getByTestId('pane-p1');
+    rerender(<GroupsView {...props(layout, terminals, { chatOn })} />);
+    // Its top and height carry the strip's token, which happy-dom drops from a style.
+    expect(boxOf('1').style.left).toBe('50%');
+    expect(boxOf('1').style.width).toBe('50%');
+    expect(screen.getByTestId('chat-1').dataset['visible']).toBe('true');
+    // Flat, like every other part of a pane.
+    expect(boxOf('1').parentElement).toBe(screen.getByTestId('groups-view'));
+    expect(screen.getByTestId('pane-p1')).toBe(terminal);
+    expect(mounts).toEqual(before);
+    expect(wired.get('p1')?.chatOn).toBe(true);
+    expect(wired.get('p0')?.chatOn).toBe(false);
+    expect(screen.queryByTestId('chat-0')).toBeNull();
+  });
+
+  it('is not drawn for a tab no pane shows, nor for one that is no terminal', () => {
+    const both = new Set(['1', '2']);
+    const layout = singleLeaf([ref('0'), ref('1'), ref('2', 'web')], '0');
+    const tabs = [meta('0'), meta('1'), meta('2', 'web')];
+    const { rerender } = render(<GroupsView {...props(layout, tabs, { chatOn: both })} />);
+    expect(screen.queryByTestId(/^chat-/)).toBeNull();
+    rerender(<GroupsView {...props(activate(layout, 'p0', '2'), tabs, { chatOn: both })} />);
+    expect(screen.queryByTestId(/^chat-/)).toBeNull();
+  });
+
+  it('focuses its pane on a press, as the terminal under it does, and gives the terminal back', () => {
+    const onFocusLeaf = vi.fn();
+    const onToggleChat = vi.fn();
+    render(<GroupsView {...props(beside(), terminals, { chatOn, onFocusLeaf, onToggleChat })} />);
+    fireEvent.pointerDown(screen.getByTestId('chat-1'), { button: 2 });
+    expect(onFocusLeaf).not.toHaveBeenCalled();
+    fireEvent.pointerDown(screen.getByTestId('chat-1'), { button: 0 });
+    expect(onFocusLeaf.mock.calls).toEqual([['p1']]);
+    fireEvent.click(screen.getByTestId('chat-1'));
+    expect(onToggleChat.mock.calls).toEqual([['1']]);
+  });
+
+  // The terminal under it takes a dropped file, and a browser opens one nobody takes, in place of the app.
+  it('hands a file dropped on it to its terminal, which uploads it, and leaves other drags alone', () => {
+    const pasteImage = vi.fn();
+    const apiFor = vi.fn(() => ({ pasteImage }));
+    const over = { chatOn, registry: { ...registry, apiFor } as never };
+    render(<GroupsView {...props(beside(), terminals, over)} />);
+    const file = new File(['x'], 'notes.txt');
+    const files = { types: ['Files'], files: [file] };
+    // `fireEvent` answers false for an event a handler cancelled.
+    expect(fireEvent.dragOver(screen.getByTestId('chat-1'), { dataTransfer: files })).toBe(false);
+    expect(fireEvent.drop(screen.getByTestId('chat-1'), { dataTransfer: files })).toBe(false);
+    expect(apiFor.mock.calls).toEqual([['p1']]);
+    expect(pasteImage.mock.calls).toEqual([[file]]);
+
+    const text = { types: ['text/plain'], files: [] };
+    expect(fireEvent.dragOver(screen.getByTestId('chat-1'), { dataTransfer: text })).toBe(true);
+    expect(fireEvent.drop(screen.getByTestId('chat-1'), { dataTransfer: text })).toBe(true);
+    expect(pasteImage).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps every terminal when the chat cannot be drawn', () => {
+    const quiet = vi.spyOn(console, 'error').mockImplementation(noop);
+    chatThrows.now = true;
+    try {
+      render(<GroupsView {...props(beside(), terminals, { chatOn })} />);
+    } finally {
+      chatThrows.now = false;
+      quiet.mockRestore();
+    }
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(screen.getByTestId('pane-p0')).toBeInTheDocument();
+    expect(screen.getByTestId('pane-p1')).toBeInTheDocument();
+  });
+});
+
+describe('GroupsView what a terminal is told', () => {
+  it('is the nonce of the tab it shows, and whom to tell which one it is on, that it ended, or that its id is taken', () => {
+    const onTerminalEndCard = () => {};
+    const onIdTaken = () => {};
+    const onTerminalAttached = () => {};
+    const tabs = [{ ...meta('0'), nonce: 'aaaa0000' }, meta('1')];
+    const layout = singleLeaf([ref('0'), ref('1')], '0');
+    const told = { onTerminalEndCard, onIdTaken, onTerminalAttached };
+    const { rerender } = render(<GroupsView {...props(layout, tabs, told)} />);
+    expect(wired.get('p0')).toMatchObject({
+      nonce: 'aaaa0000',
+      onEndCard: onTerminalEndCard,
+      onAttached: onTerminalAttached,
+      onIdTaken,
+    });
+    rerender(<GroupsView {...props(activate(layout, 'p0', '1'), tabs, told)} />);
+    expect(wired.get('p0')?.nonce).toBeUndefined();
+  });
+
+  it('is no nonce for a terminal it has yet to create, whatever the list has under the id', () => {
+    const tabs = [{ ...meta('0'), nonce: 'aaaa0000' }];
+    const layout = singleLeaf([ref('0')], '0');
+    render(<GroupsView {...props(layout, tabs, { creates: (id) => id === '0' })} />);
+    expect(wired.get('p0')?.nonce).toBeUndefined();
   });
 });
 

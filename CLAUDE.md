@@ -1,14 +1,19 @@
 # palmux
 
 A generic, self-hostable GPU-accelerated **web terminal**, built to make driving **tmux on mobile**
-feel like Termux. Full TypeScript stack — no Go, no Cloud Workstations coupling.
+feel like Termux. TypeScript plus ONE Rust binary, the PTY host (`native/pty-host`), which owns the shells
+so that a server restart does not end them. It is Rust because it has to stay resident beside every shell:
+measured before it was built, a host held 2.3 MB of memory where the same thing in Node held 68–75 MB.
+No Cloud Workstations coupling.
 
 - **Client**: React over `@xterm/xterm` 6, hosted directly by `terminal/useTerminal.ts` (no wrapper
   library), with the WebGL renderer (GPU). Vite build.
-- **Server**: TypeScript (Node 24) — Fastify static host + `ws` + `node-pty`. **Workspace sessions**:
+- **Server**: TypeScript (Node 24) — Fastify static host + `ws` + the PTY host (`node-pty` in-process where
+  the host's binary is missing). **Workspace sessions**:
   a session is a numeric id (`0`, `1`, …); one persistent PTY per id in a registry
   (`server.ts`), attached via `/ws?session=<id>`. Sessions outlive client disconnects (512 KB replay
-  ring in `pty.ts`), die on shell exit or a client `kill` message, and end with the server process.
+  ring in `pty.ts`) and, with the host, server restarts (see "Surviving a restart"); they die on shell
+  exit or a client `kill` message.
   Run via `tsx` (no compile step). Generic token-cookie auth. **The app lives at `/`** — the URL is
   no longer the session (see below); `GET /new` 302s to `/?new=1`.
 - **No multiplexer of our own** — users run real `tmux` inside the shell; the mobile layer makes it
@@ -18,22 +23,36 @@ feel like Termux. Full TypeScript stack — no Go, no Cloud Workstations couplin
 
 - `packages/shared/` — the wire protocol as plain TS discriminated unions (`src/protocol.ts`).
   Source-only package (consumed as TS by Vite + tsx); no build artifact.
-- `packages/server/` — `src/index.ts` (CLI/entry), `server.ts` (Fastify + ws↔pty bridge),
-  `pty.ts` (node-pty), `auth.ts` (token cookie), `config.ts` (secret + opaque settings/extra-keys).
+- `packages/server/` — `src/index.ts` (CLI/entry), `boot.ts` (port, PTY host link, shutdown), `server.ts`
+  (Fastify + ws↔pty bridge), `pty.ts` (one session's ring, mirror and attachment), `pty-host-client.ts` /
+  `pty-host-local.ts` (the shells' owner: the Rust host, or node-pty in this process), `auth.ts` (token
+  cookie), `config.ts` (secret + opaque settings/extra-keys), `attention.ts` / `notify-ntfy.ts` /
+  `agent-*.ts` / `tmux-clients.ts` (what an agent does and who is told), `palmux-cli.ts` / `palmux-mcp.ts`
+  (the `palmux` command).
+- `native/` — a Cargo workspace with one crate, `pty-host` (toolchain pinned in `rust-toolchain.toml`).
+  `yarn build:native` builds it for `x86_64-unknown-linux-musl`, `yarn test:native` tests it.
 - `packages/client/` — `App.tsx` (integration), `terminal/` (`useTerminal` xterm host + addons,
   `touch.ts` mouse/selection coordinate helpers), `mobile/` (`ExtraKeysBar`, `useMobileGestures`,
   `useSoftKeyboard`, `key-encoder`, `extra-keys`, `clipboard`, `ReviewBar`), `settings/`, `tips/`,
-  `lib/ws.ts`, `scm/` (Source Control view, status store, API wrappers) and `review/` (the review pane,
-  its model, file queue, colouring, anchoring and comments).
+  `lib/ws.ts`, `scm/` (Source Control view, status store, API wrappers), `review/` (the review pane,
+  its model, file queue, colouring, anchoring and comments) and `agent/` (a terminal shown as its Claude
+  Code chat).
 
 ## Wire protocol
 
 `packages/shared/src/protocol.ts` is authoritative. Text frames are a JSON discriminated union
 (`{ type, ... }`); binary frames are raw PTY bytes (both directions).
-Server→client: `ready` (carries `maxUploadBytes` + `webApps`), `settings`, `extraKeys`, `sessions`
-(carries `ids`/`titles` **and** `tabs: TabMeta[]`), `snapshot`, `fonts`, `exit`, `scmComments`
-(`{ repo, rev }`, see "Source Control"). Client→server:
-`resize`, `settings`, `extraKeys`, `kill`, `createTab`, `updateTab`, `replaceTab` (see "Preview tabs"). File upload is out-of-band
+Server→client: `ready` (carries `maxUploadBytes` + `webApps` + one optional flag per capability, so a client
+built ahead of the server hides what it cannot do), `settings`, `extraKeys`, `sessions`
+(carries `ids`/`titles` **and** `tabs: TabMeta[]` + `groups`), `tabCreated`, `snapshot`, `fonts`, `themes`,
+`themeImported`, `exit`, `detached`, `spawnFailed { error }` (the shell could not start; the error is cut at
+500 characters), `idTaken` (see "The nonce says WHICH terminal"), `updating`, `download` / `cliOpen` / `cliWeb` /
+`cliGit` (the `palmux` CLI), `pong`, `scmComments` (`{ repo, rev }`, see "Source Control"). Client→server:
+`resize`, `settings`, `extraKeys`, `kill`, `createTab`, `updateTab`, `replaceTab` (see "Preview tabs"),
+`reorderTabs`, `groupCreate`, `groupUpdate`, `moveToWindow`, `windowClosing`, `importTheme { source, content? }`,
+`viewing { tabs: { id, nonce? }[], visible }` and `interact { id, nonce? }` (see "Agent attention"),
+`cliResult`, `ping`. `TabMeta.nonce` names the terminal behind an id (`tabs.json` keeps it as
+`gen`) and `TabMeta.attention` what it wants (memory only). File upload is out-of-band
 over `POST /upload?session=<id>&filename=<name>` (not a WS frame), returning `{ path }`.
 `settings`/`extraKeys` payloads are **opaque** to the server — it persists and rebroadcasts them; the
 client owns the schema. No protobuf.
@@ -108,7 +127,7 @@ in ", preview". The next preview open in that pane replaces it, so browsing ten 
   leaf: `sent*`, `latest*`, `pinLatest`) makes two opens before the first answer cost one tab: the answer is
   matched by CONTENT (`tabCreated` names an id, looked up in `tabsRef`), a second open only rewrites
   `latest*`, and a match sends at most one follow-up `replaceTab`. No answer in 5 s toasts "Could not open
-  <name>". **Known limit, deferred (1.4.0 inspection round 3, TAB-01):** the pending entries are per pane,
+  <name>". **Known limit, deferred:** the pending entries are per pane,
   so two panes of one window that pick the same unopened file within one round trip (or a breadcrumb pick
   right after a pinned open of that file, before its answer) each send a `createTab`, and the file gets two
   editors whose last save wins.
@@ -127,7 +146,7 @@ in ", preview". The next preview open in that pane replaces it, so browsing ten 
 - **Compatibility (D9):** `previewSupportedRef` is false until a `ready` carries `previewTabs: true`; until
   then every open is pinned and no `preview` field or `replaceTab` is sent. An old client drops `preview`
   and `replaces` and sees a kind-change swap as a close plus a create until it reloads. A rollback to 1.2.x
-  turns previews into pinned tabs. It needs the 1.3.0 server restart, which costs every live terminal.
+  turns previews into pinned tabs. It needs a server of 1.3.0 or later.
 
 **The URL is not the session. The app lives at `/`.** Which tab a window shows is BROWSER-LOCAL
 state (`session/window-selection.ts`, `sessionStorage['palmux-window-tab']`, plus a device-wide
@@ -203,8 +222,10 @@ the framed page is the one with no alternative — a pane cannot reach its own h
   cost (a recycled id inheriting a snapshot, a stored selection matching a stranger — hence the
   kind check). Moving to opaque ids would touch the registry, `tabs.json`, `groups.json`, every
   snapshot filename and both the restore and hint stores, and would buy nothing this change needs.
-  What would reopen it: ids leaking somewhere a user can BOOKMARK or share, or a second
-  recycled-id defect that a kind check cannot express.
+  The recycled-id defects a kind check cannot express (one terminal in place of another) are answered beside
+  the id and not by replacing it: `TabMeta.nonce` (see "The nonce says WHICH terminal").
+  What would reopen it: ids leaking somewhere a user can BOOKMARK or share. The one address that leaves
+  palmux, a notification's `/?focus=<id>&n=<nonce>`, carries the nonce for that reason.
 
 **Web panes: framing, history, and the loopback proxy.** A `web` tab is an iframe, and three
 distinct browser rules break it in ways that all look identical (a blank frame, no error).
@@ -271,6 +292,12 @@ capture phase), exactly as on the app's own window; an unbound or unwired key st
 A pane that stops being shown blurs its frame (`visible`, from `PaneHost`'s `shown`): a forwarded chord
 that switched tabs left focus in the hidden frame, and the next keys reached the hidden page (measured).
 
+**A web pane can be drawn at phone width**: the header's phone button (`web-phone`) holds the frame at 390px,
+centred, and the page lays itself out for it, because the frame's width is its viewport. It changes no user agent and
+no touch emulation. It is per device, `localStorage['palmux-web-phone']`, a list of `<id>|<url>`: the url is
+in the key
+because ids are recycled, and a new web tab must not come up narrow for an older one's sake.
+
 **A chosen tab takes the keyboard** (owner, 2026-12-02: "no extra click"). A pill click (`chooseTab`), a
 chooser create and Ctrl+Alt+N / Ctrl+Alt+Shift+N (`createChosenTab`, `createTab(spec, true)`) park a
 request in `session/tab-focus.ts`, and the pane showing that tab takes it once it can: `TerminalPane`
@@ -289,8 +316,8 @@ overlay (its button keeps focus) and the mobile layer, where `#mobile-kbd` is th
 
 **Terminal panes (desktop split) + de-singletonized terminal.** The terminal is NOT a singleton:
 each on-screen terminal is a `terminal/TerminalPane.tsx` owning its own xterm + data
-`/ws?session=<id>` socket + replay-suppression + DA/DSR report gate (per-document `hasFocus()`,
-unchanged — two split terminals are different PTYs, so pane focus plays no part) + fit + exit
+`/ws?session=<id>` socket + the replay gate (what xterm answers to replayed queries is dropped, keys typed before it is parsed
+are not; see "A replay never copies") + fit + exit
 overlay (per-pane reconnect) + `useFileUpload` + gestures. `App.tsx` owns a persistent **control
 socket** (`/ws?control=1`, a tab-unbound metadata attach) carrying ALL app state
 (`sessions`/`settings`/`fonts`/`tabCreated`) and all control sends; pane data sockets ignore those
@@ -317,7 +344,25 @@ ignores a non-active client (an evicted socket can have a resize in flight), so 
 drives the grid; smallest-client-wins is GONE, as is `dropClient` (detach does it). `emptySince()`
 now tracks attach/detach rather than first-resize. **Open in new window** MOVES the tab into a
 detached window instead of mirroring it, so a terminal is never attached from two windows and this
-takeover is not the path it takes (see "Detached windows"). **Terminal input hygiene**: `terminal/mouse-frames.ts` gates SGR mouse reports in
+takeover is not the path it takes (see "Detached windows").
+**The nonce says WHICH terminal, because an id does not.** Ids are recycled lowest-free, so a socket that
+reconnects to `2` can meet a terminal created after its own had closed. Every terminal has a `gen` (8 hex,
+minted by the server, kept in `tabs.json` and in the snapshot, and with the id the PTY host's name for the
+shell), published as `TabMeta.nonce`. A pane's data socket carries `&nonce=` in three forms. A VALUE must be
+the live record's, so a reconnect never starts a shell under an id whose terminal is gone. EMPTY means "this
+attach creates the terminal": where the id already names one the server sends `idTaken` on that socket and
+closes it, and evicts nobody; the pane stops reconnecting and calls `onIdTaken(id)`, and App gives the
+terminal this window wanted a free id, with the same pane, tmux target or command, and focus, and leaves
+the other window's tab alone. MISSING is a window from before 2.0, which cannot say that the id is still its
+terminal: it may attach only to a listed terminal that no other pane shows. Where the id names none it gets
+`exit`, and no shell starts; where another pane shows it, it gets `detached` and evicts nobody. A pane learns
+the nonce from the tab list in its own greeting, the only one sent after its attach was taken, and puts it in
+the url its later reconnects use (`WsClient.setNonce`). A list that then names another terminal under the id
+ends the pane with a card, "This tab is another terminal now." and **Open it**, instead of a reconnect that
+would take somebody else's shell. There are four end cards and one shows at a time, a failed start first:
+"Could not start the shell: <error>" (`spawnFailed`; the tab and what it was running stay, and Reconnect
+tries again), "This tab is another terminal now.", "Opened somewhere else." and "Session ended.".
+**Terminal input hygiene**: `terminal/mouse-frames.ts` gates SGR mouse reports in
 `TerminalPane.onData` — pure-motion frames (btn 32–63) are dropped while the document is unfocused
 and throttled latest-wins (33ms) while focused; clicks/wheel always pass (pending motion flushed
 first). Mobile swipe→wheel forwarding (`touch.ts` `drainScrollUnits`, `useMobileGestures`) emits
@@ -537,7 +582,7 @@ on "Opened somewhere else." (owner, 2026-10-27). The design is `openspec/changes
   tab, absent for the main one; `parseTabMeta` keeps it only when `isWindowId`. `TabRecord.window` is
   emitted by `tabs()` and is NOT written to `tabs.json` (`persist` whitelists fields, so it cannot leak):
   a restart releases every tab and the reclaim below takes them back, which is cheaper than a second
-  restore path for an event that already costs every terminal. It dies with the record. The owner chose
+  restore path. It dies with the record. The owner chose
   "every device" over a per-device rule: every main window on every device shows only tabs with no
   `window`, so a phone's drawer stops listing a tab a desktop window holds.
 - **Two messages and two optional fields (D3).** `moveToWindow { ids, window: string | null }` sets or
@@ -694,8 +739,8 @@ on "Opened somewhere else." (owner, 2026-10-27). The design is `openspec/changes
   into the window (`dirtyToastRef`, cleared by the same timer). The menu route does ask.
 - **Compatibility (D12): this needs a server restart.** The client hides "Open in new window" until a
   `ready` carries `detachedWindows`, so a client built ahead of the server opens no window that would
-  show nothing. The restart costs every live terminal (a cold start plus snapshot restore) and needs the
-  owner's OK at the time. A detached window that reconnects to an older server (a rollback) gets no flag:
+  show nothing. A server restart keeps the shells only under the PTY host (see "Surviving a restart"). A
+  detached window that reconnects to an older server (a rollback) gets no flag:
   it toasts "This server does not support detached windows", shows the New-tab page, claims nothing and
   never self-closes. An older client on a new server drops `window` in `parseTabMeta`, shows every tab as
   before, and its pop-out still works as the old takeover. `tabs.json` is unchanged, so a rollback
@@ -724,10 +769,9 @@ on "Opened somewhere else." (owner, 2026-10-27). The design is `openspec/changes
   duplicated detached window shares its wid: a popup has no tab strip, so the browser's Duplicate is not
   offered, but opening `/window/<wid>` by hand in a second window shows the same tabs twice (two
   attachments, last attach wins); not guarded. Two windows that pick the same lowest-free terminal id
-  before either hears the other's broadcast collide: the loser's spawning attach evicts the owner as a
-  plain rival (not `moved`), the loser's pane leaves on the broadcast, and the owner is left offering
-  Take back for a tab nobody else holds; not guarded (pre-existing, needs both picks inside one round
-  trip). Non-goals: dragging past the browser window's edge to
+  before either hears the other's broadcast no longer collide: the second attach is refused with `idTaken`,
+  evicts nobody, and its window takes another free id (see "The nonce says WHICH terminal"). Non-goals:
+  dragging past the browser window's edge to
   spawn a window (never built), detached windows on a phone, a dock in a detached window, remembering
   detached windows across a browser restart, and a Close other tabs that reaches other windows.
 
@@ -799,7 +843,7 @@ feedback, 240ms `cubic-bezier(.2,.9,.3,1)` for surfaces, 380ms + 40ms stagger fo
 and NOTHING inside the terminal grid animates, because compositing over the WebGL canvas costs frames
 that read as input latency.
 **Sizes are ONE scale, and a test holds it at zero** (`index.css` `:root`: `--fs-1…4` 11/12/13/15,
-`--sp-1…6` 4/8/12/16/20/24, `--r-1…3` 4/6/10 plus `--r-pill`, `--ctl-h` 28px and 36px under the
+`--sp-1…6` 4/8/12/16/20/24, `--r-1…3` 4/6/10 plus `--r-pill`, `--ctl-h` 24px and 36px under the
 mobile class). `ui/scale.test.ts` reads every client stylesheet as TEXT (parsed with PostCSS) and
 fails on a px literal off the scale in `font-size`/`font`, `padding`, `margin`, `gap`,
 `border-radius` and `height`/`min-height`/`max-height`; `var()`, `calc()`, `%` and `em`/`rem` carry
@@ -955,7 +999,8 @@ nothing) rather than panel rows: both are one-click and a panel would make them 
 also where the mobile drawer's footer already has them. Tips became a Settings row — of the three it
 is the one nobody reaches for mid-session — and is also an app-menu item (below). The ⬍ toggle is
 deleted with the orientation it flipped: a pane is placed by where a tab is dropped, not rotated.
-**The rail is ordered by frequency of use**: New tab, Explorer, Source Control, Dictation, the
+**The rail is ordered by frequency of use**: the app menu, the sidebar toggle, New tab, Explorer, Source
+Control, Dictation, the
 separator, Upload, Download, and Settings PINNED to the bottom edge — what you open mid-session sits
 at the top, and preferences are the thing you reach for least. Source Control sits directly under
 Explorer and over Dictation (`git-branch` icon, `dock-rail-scm`; the `sidebar-dock` spec pins both
@@ -968,9 +1013,10 @@ Settings leaves the flow through `.dock-rail-pinned { margin-top: auto }` on its
 apart whenever the rail has spare height. The testids (`dock-rail-<id>`) did not move.
 **The app menu is the FIRST control of the dock rail, and there is no topbar.** Each pane draws
 its own tab strip (see "Editor groups") and `+` lives in each strip, so the bar that held the
-strip, `[+]` and the menu is gone. A 28px `IconButton` (`aria-label="palmux menu"`,
-`data-testid="app-menu-button"`) is the first child of `nav.dock-rail`, above `dock-rail-newtab`,
-in every display mode. The rail is already a column of 28px buttons at the window's right edge, so
+strip, `[+]` and the menu is gone. A `--ctl-h` `IconButton` (`aria-label="palmux menu"`,
+`data-testid="app-menu-button"`) is the first child of `nav.dock-rail`, above `dock-rail-sidebar` and
+`dock-rail-newtab`,
+in every display mode. The rail is already a column of `--ctl-h` buttons at the window's right edge, so
 the menu needs no alignment literal: `--rail-w` and `.topbar-menu` went with the bar, and so did
 the `App.test.tsx` case that held them in step (`DockPanel.test.tsx` holds the menu as the rail's
 first control instead). `DockPanel` takes it as `menu?: { items }` and App passes its
@@ -1006,6 +1052,23 @@ Tips and Reload app are reachable here as well as from their own Settings rows. 
 `openSettings` shared with the `settings` keybinding — the dock view on desktop, the drawer view on
 mobile — so the two routes cannot open different things. A detached window draws no rail and so has no app
 menu: its commands are the tab menu's.
+**The workspace sidebar is the desktop's vertical tab list, on the LEFT edge** (`session/WorkspaceSidebar.tsx`
++ `workspace-sidebar.css`). It lists every tab this window shows, in strip order, each group a framed block that
+folds, whatever pane a tab is in; the header counts the terminals that wait or have finished ("2 waiting",
+"1 done") and each count is a button that goes to the first of them. It exists because each pane's strip shows
+only its own tabs, and an agent that waits in a pane's fifth tab has to be visible from anywhere.
+It is LAYOUT like the dock: the first child of `.content-row`, 240px, not animated, and a toggle costs each shell
+one SIGWINCH through the dock's own `resizeBusy` hold. Open is the default, kept per device in
+`localStorage['palmux-sidebar']` (`open` | `closed`). The toggles are `dock-rail-sidebar` on the rail and
+Ctrl+Alt+B (`toggleSidebar`); VS Code's Ctrl+B is tmux's prefix. It is not a dock view, so `DOCK_VIEWS` does not
+know it, and the phone (the drawer is that list) and a detached window have neither the bar nor the chord.
+**It is the drawer's tree with a mouse for its input**: the nodes, `accepts` and `dropAt` are
+`drawer-tree.ts`'s and the commits are App's `moveTabInTree` / `moveGroupInTree`, so there is one set of drop
+rules. The drag is HTML5's, under a type of its own (`application/x-palmux-sidebar`): a pill's type mounts the
+panes' drop overlays, and a row dragged here moves in the list and never into a pane. The menu on a row is the
+strip's (`TabMenu`, exported from `SessionTabs.tsx`, kept inside the window's bottom edge), and its Rename asks
+with `window.prompt`, because a row has no field to type in. A row restates the `--pill-*` values, since they are
+declared on the strip and the drawer and it is inside neither; `WorkspaceSidebar.test.tsx` holds them equal.
 **Bulk close is Chrome's two items** — "Close other tabs" / "Close tabs to the
 right" — computed from the FULL order of the tabs THIS window shows (another window's are never touched),
 never the visible entries: whether a
@@ -1018,7 +1081,8 @@ through `closeTab` would ask per tab and navigate to neighbours that are themsel
 about to close. An item that would close nothing is not rendered.
 
 **The tab context menu is three groups with a hairline between them** (`SessionTabs.tsx`,
-`.tab-menu`): EDIT (Rename), LAYOUT (Split right, Split down, New group from this tab / Add to
+`.tab-menu`, exported as `TabMenu` for the sidebar's rows): EDIT (Keep open on a preview, Rename), LAYOUT (Show as
+chat / Show terminal on a terminal, Split right, Split down, New group from this tab / Add to
 <group>, Remove from group, the colour swatches, Move to main window (a detached window only), Open in new
 window) and CLOSE (Close, Close other
 tabs, Close tabs to the right), and CLOSE is always last so the one destructive item is never in
@@ -1027,8 +1091,8 @@ the middle of the others. Every group is non-empty — Rename, the swatches and 
 every optional item absent. Every action leads with a 16px kit icon: `pencil`, `split`, the same
 `split` turned a quarter for Split down (a vertical rule between two panes becomes a horizontal
 one between two stacked panes; a transform on a static glyph, not motion), `plus`, `eject` for
-Remove from group, `external` for both window items, and `close` for all three close items. An item is `--ctl-h` (28px;
-the task named 30px, which is off the 4px grid), `--fs-3`, `--r-2`, and items are flush — groups
+Remove from group, `external` for both window items, and `close` for all three close items. An item is
+`--ctl-h` (24px), `--fs-3`, `--r-2`, and items are flush — groups
 are told apart by the hairline, not by air — with the inner radius concentric inside the outer
 `--r-3` less the padding. The item rules are scoped under `.tab-menu` because the mobile
 long-press sheet (`TabSheet`) reuses `.tab-menu-item` for its group rows with its own sizing,
@@ -1195,7 +1259,7 @@ The folders of a collapsed root, a dormant root or a collapsed ancestor stay sto
 until they can be seen. **Listings never prune**, because no listing is proof of
 absence: `server/files.ts` answers a transient failure as 404, silently omits an entry whose `lstat`
 failed, and reports a directory symlink whose target `stat` failed as `dir:false`, and fixing that on the
-server would need a restart, which costs every live terminal. The one reliable signal is the Explorer's
+server was judged not worth it while a restart still ended every shell. The one reliable signal is the Explorer's
 own delete: when `POST /files/delete` reports a path deleted, that path and every stored folder under it
 (by path segment, never by string prefix) are dropped from `expanded` and from storage. The list is
 capped at 200, oldest dropped first on a write, and that cap is what bounds the stale records a folder
@@ -1325,7 +1389,8 @@ switch.
 
 **A bar with the drawer swipe is ALWAYS present on mobile, and that is a trap fix rather than
 a preference.** Which bar depends on the ACTIVE TAB's kind and never on a pane registry: the
-extra-keys bar for every kind except `review`, and the review bar (`mobile/ReviewBar.tsx`, see
+extra-keys bar for every kind except `review`, the composer bar while a terminal is shown as chat (see
+"Agent chat view"), and the review bar (`mobile/ReviewBar.tsx`, see
 "Source Control") for a review, and never both. The invariant is the ROUTE, not the bar:
 right→left across whichever bar is showing opens the drawer. The extra-keys bar used to hide
 unless the active tab was a terminal, which looked tidy and left no way out of an editor: mobile has
@@ -1350,7 +1415,9 @@ is the only route, and needing the instance is why the registry exists.
 Two guards had to move with it. The routing decision reads the ACTIVE TAB's kind, not
 the pane registry: panes stay mounted, so a terminal from another tab is still
 registered and still "focused", and checking that sent every key to an invisible
-shell. And the bar got its own `barBlocked` — `kbdBlocked` refuses anything outside a
+shell. `editor-registry.ts` is keyed by TAB id and holds the editor on screen there (a `.md` file has two over one
+text), and a key over a tab with no editor on screen (still loading, a viewer) is consumed and does nothing: it was
+never meant for a shell. And the bar got its own `barBlocked` — `kbdBlocked` refuses anything outside a
 terminal, which was right when the bar had one destination and now swallows every
 editor-bound key. CTRL takes its EDITOR meaning (Ctrl+A selects all, not
 start-of-line); ALT and unmapped control codes do nothing rather than type garbage
@@ -1411,6 +1478,34 @@ WCAG maths, and the eight themes where the mix already passed keep it), a blockq
 secondary text, a table header on `--t-mantle`, `accent-color` on a task checkbox. **Tailwind's preflight
 (`@tailwind base`) takes the markers off every list**, so `.md-body ul` and `ol` ask for `disc`, `circle`
 and `decimal` themselves; no sheet up to 1.3.0 had a rule that restored them, so a bullet or a number was never drawn (computed `list-style` was `none`; found in a 1.4.0 screenshot).
+
+**A `.md` file's Read view is a formatted EDITOR over the same buffer as Edit** (`panes/RichMarkdownEditor.tsx`,
+tiptap over ProseMirror, a lazy chunk; D9 in the 2.0 design). There is one buffer, the Monaco model `EditorPane`
+owns: text goes into the formatted view when the model changes under it, and back into the model 300 ms after a
+keystroke and whenever the source editor asks (`setFlush`), so a save, an autosave, a conflict and a change on disk
+are the source editor's and mean the same in both views. `EditorPane` therefore watches the disk in both modes.
+- **An untouched block is written as the very text it was read from** (`markdown-reconcile.ts`). A document tree has
+  forgotten how it was written (`*` or `-`, `__bold__`, blank lines, a table's widths), so writing the whole tree back
+  would reformat a file on the first key. Every top-level block carries the index of the block it came from
+  (`srcIndex`: an index and never the text, because `__same__` and `**same**` read alike), and only an edited block is
+  rewritten, whole, in one canonical style. Checked on 53 real documents: an untouched one saves byte-identical.
+- **A document a formatted edit could damage is not editable there.** Over 600 KB or 5,000 blocks, front matter,
+  HTML the schema has no place for, link definitions, mixed line endings, or any block that does not read back as
+  itself: the file opens in Edit, once, with the note "Formatted editing would change this file; edit it as source",
+  and Read is the read-only viewer over the buffer. 31 of the same 53 documents pass; the rest open as source.
+- **Every write is read back first.** Blocks that are right alone can mean something else side by side. An edit
+  that has no text which reads back as the document is NOT written: the header says "markdown cannot hold this edit;
+  undo it or edit the file as source" and the buffer keeps its last good text. There is no fallback that writes the
+  whole document in canonical markdown.
+- The serialiser reaches into a private method of `@tiptap/markdown`, so the `@tiptap/*` packages are pinned
+  exact and move together. On a phone the extra-keys bar drives the formatted view through commands of its own,
+  as it drives Monaco through Monaco's.
+**A `mermaid` fence is drawn as a diagram** (`panes/mermaid.ts`, a lazy chunk, in the viewer, in a markdown tab and
+in the formatted view, where a click, Enter or Space on the drawing shows its source). Its colours are the app's
+tokens and follow a theme change. The document is not trusted: `securityLevel: 'strict'`, the SVG goes through
+DOMPurify, and a diagram that names a picture, an icon or a style to load is not drawn at all, because the library
+draws in the page to measure and would have requested it before its output could be cleaned.
+**A `.html` file has a Read view too**: see "An HTML file's Read view runs the page with no network".
 
 **The desktop settings-as-JSON modal is gone** (`SettingsEditor` deleted, with its
 `openSettingsJson` keybinding). It edited the CLIENT settings blob while the dock's
@@ -1575,9 +1670,9 @@ message, a note is always markdown while a file's language comes from its name (
 ONE grammar by choice, so everything else is `plaintext`), and a failed save on a file has a reason
 the host must be able to show. A refused save is the one failure the user cannot infer — the text is
 still on screen and the buffer still dirty, which alone is indistinguishable from "not saved yet" —
-so `onSaveError` carries the server's own message up to `FilePane`'s header. `Read` is offered only
-for a form that renders (`.md`), DISABLED rather than hidden for anything else, and both views stay
-mounted so a toggle cannot discard unsaved text.
+so `onSaveError` carries the server's own message up to `FilePane`'s header. `Read` is offered
+for a form that renders (`.md`, `.markdown`, `.html`, `.htm`), DISABLED rather than hidden for anything else, and both
+views stay mounted so a toggle cannot discard unsaved text.
 
 **A file a browser can show opens in a viewer, not in Monaco** (1.4.0, `shared/image-file.ts`
 `viewableKind`, `panes/FilePane.tsx`, `PdfView.tsx`, `server/file-raw.ts`). The kind comes from the
@@ -1648,6 +1743,17 @@ opens the document again (see "Live reload"), or its ⟳ does. No text layer,
 annotations, forms or search. The Vite dev proxy lists `/file-image`, `/file-raw` and `/file-download`
 anchored, like `/file`.
 
+**An HTML file's Read view runs the page with no network** (`panes/html-preview.ts`, `HtmlRead` in `FilePane.tsx`).
+`.html` and `.htm` offer Read beside Edit, for the reports an agent writes. The file is shown TWO frames deep: the
+pane's frame holds a wrapper whose `Content-Security-Policy` is parsed before any byte of the file, and the file is
+the wrapper's `srcdoc` child, which inherits that policy. A policy put into the file itself would not hold, because
+a file can put content before its `<head>` or break it. Both frames are `sandbox="allow-scripts"` with no
+`allow-same-origin`, so the origin is opaque and nothing in the file reaches palmux. Inline scripts and styles run,
+and `data:` images, fonts and media show (and `blob:` images and media); every address is refused, a script, a font or an image from a
+CDN included, so a report that needs one shows without it. A page that navigates ITSELF is replaced by the
+browser's blocked page and nothing is requested: accepted, and switching to Edit and back draws the file again. The
+text is read through `/file`, so the editor's size and UTF-8 limits hold, and it follows the disk like any open file.
+
 **Live reload: an open file follows the disk** (`panes/file-watch.ts`, the ETag in `server/file-raw.ts`).
 A file tab shows what an agent or a shell wrote to it within about two seconds, with the cursor, selection
 and scroll where they were. **The version is an ETag, and the server makes one, from the descriptor it already
@@ -1717,15 +1823,16 @@ the check already out, and asks once more after it only if it was sent before th
 save wrote is the pane's own, and its version is taken quietly, whatever was typed since; any other answer
 (another program's text, a 404, a 200 with no version) keeps the old version, and the save that waited is held
 to it, so the server decides, a 412 at worst. A check that could not be sent keeps the save waiting, and the next
-save of new text (autosave, Ctrl+S, the hide flush) asks again, because a hidden pane or one in Read runs no check on a timer. A clean buffer takes the new text through `model.setValue`, behind an `applying`
+save of new text (autosave, Ctrl+S, the hide flush) asks again, because a hidden pane runs no check on a
+timer. A clean buffer takes the new text through `model.setValue`, behind an `applying`
 flag that keeps `onDidChangeContent` from treating it as an edit (no dirty mark, no autosave, no `onSaved`, no
 preview pin, no PUT), with the view state saved and restored around it, and it resets the saved version so the
 buffer is clean afterwards. The undo stack goes with `setValue`. A check answer is dropped when an edit began or
 a save started after it was sent (`generation`), and while a save is in flight. A DIRTY buffer is never replaced:
 a newer version, or a 412 on save, is a **conflict**. `FilePane`'s header then reads "Changed on disk" with
 **Reload** (drop my edits, load the disk) and **Overwrite** (save mine, sending `If-Match` with the newest version
-the pane has heard of), in Read as well as in Edit: Read shows the disk while the unsaved buffer waits behind it,
-and a 412 can land after the switch. **One action at a time:** `EditorConflict.pending` disables both buttons
+the pane has heard of), in Read as well as in Edit: both
+edit the one buffer. **One action at a time:** `EditorConflict.pending` disables both buttons
 while one is out, and the pane refuses the other inside its own closure too (a double click, a conflict object the
 header still held). Reload applies its answer, and reports its failure, only while the conflict it was chosen in
 (`conflictId`) stands, and applies it only if
@@ -1736,10 +1843,10 @@ saved after it lands, held to the version it made; an Overwrite refused or lost 
 and Ctrl+S do not retry while it stands, and it ends when either button lands or the buffer is back to what was
 saved, whichever way it ends (a check included), taking the header's error with it. **Known limit, accepted:** an
 Undo back to the saved text while an Overwrite is out reads as clean, so closing the tab then skips the discard
-prompt. **Known limit, accepted:** a save answered with no version, followed by a switch to Read, can run one extra
-check while hidden. **An answer belongs to its file:** a PUT, 412 or Reload answered after the pane moved to another file or
+prompt. **An answer belongs to its file:** a PUT, 412 or Reload answered after the pane moved to another file or
 unmounted publishes no conflict, sets no header text, calls no `onSaved` and starts no queued save, and the
-pane's `saveRef` is reset with its other handles. A `.md` file's Read view and a markdown tab poll `/md-file`
+pane's `saveRef` is reset with its other handles. A markdown tab, and a `.md` file's Read view until its
+buffer is loaded, poll `/md-file`
 with `If-None-Match`, only for the document the tab shows now, and call `setHtml` only when the TEXT differs, so the reader's scroll stays and nothing says
 "Loading…". **A viewer draws the version it checked** (`useFileVersion`): with `fileEtags` on, an image, a PDF
 and an audio or video element load nothing until the first HEAD after the pane is shown has answered, and then
@@ -1768,9 +1875,12 @@ pinned on top. Picking one spawns the terminal straight inside it. Three things 
    never empty-as-absent). `registry.get(id, {command})` types it only when this call is what
    spawns; an already-live PTY ignores it, so a reconnect cannot re-run the attach into a shell in
    use. An explicit target also BEATS (and discards) a restore snapshot: the user just said what
-   this terminal is for. App holds the pending target in a map read-and-cleared by the pane as it
-   opens the socket — the pane is keyed by PANE, so consuming at mount would bind it to the wrong
-   tab, and leaving it would let a recycled id inherit it.
+   this terminal is for. App holds the pending target in a map. The pane PEEKS at it as it opens
+   the socket and spends it when the shell first prints or exits (`spendTarget`): before that a spawn can
+   still fail, and Reconnect or a dropped socket's retry has to ask for the same session. After it the url
+   drops the target (`dropTmuxTarget`), so a later reconnect cannot run it over a newer restore snapshot.
+   Consuming at mount would bind it to the wrong tab, because the pane is keyed by PANE, and leaving it
+   would let a recycled id inherit it.
 2. **Picking an attached session STEALS it** — `tmux new-session -A -D -s <name>` (`-A` =
    attach-or-create, so a session that died since the listing still opens something; `-D` = detach
    the other client). Verified against tmux 3.7b: the client count stays 1 across the second attach.
@@ -1867,7 +1977,7 @@ colours. The strip and the list declare `--pill-text`, so `.drawer-top` declares
 loaded first and last.
 Settings are drawer items rather than a modal (`settings/SettingsFields.tsx` holds the field list,
 shared with the dock).
-**Drawer controls are sized off `--ctl-h`** (28px on desktop, 36px under the mobile class), the step
+**Drawer controls are sized off `--ctl-h`** (24px on desktop, 36px under the mobile class), the step
 the kit and Settings use, and NOT off `--mbtn-h`, and the KIT reads it itself. Button, IconButton,
 Input, the Collapsible trigger and a Segmented item used to read `var(--mbtn-h, 30px)` (the
 extra-keys key height with a 30px fallback, off the scale, and a function value the literal scale
@@ -1876,16 +1986,16 @@ every row the drawer draws itself. The drawer corrected that with rules of its o
 `.ui-input`, `.ui-select-trigger` and `.ui-icon-btn` overridden to `--ctl-h`) and a
 `.drawer { --mbtn-h: 30px }` pin so the controls it did not resize kept their size. Both are
 DELETED: the kit's Button, IconButton, Input, Select trigger and Collapsible trigger are `--ctl-h`
-and each small variant is `calc(var(--ctl-h) - var(--sp-1))` (24px on desktop), so one rule serves
+and each small variant is `calc(var(--ctl-h) - var(--sp-1))` (20px on desktop), so one rule serves
 the drawer, the dock, a pane header and a dialog, and a drawer override would only be a second place
 to keep in step. A Segmented is the same in result and different in shape: its wrapper adds 2px of
 padding and a 1px border a side, so the wrapper takes the `--ctl-h` floor (the OUTER box is the
 control height) and an item `calc(var(--ctl-h) - 6px)`. The visible cost is deliberate: kit controls
-on a phone OUTSIDE the drawer grow from 30px to the 36px touch target, and on desktop they shrink
-2px to 28px. `--mbtn-h` is now declared nowhere and nothing reads it (the extra-keys bar sizes its
+on a phone OUTSIDE the drawer grew from 30px to the 36px touch target, and on desktop they shrank
+to `--ctl-h`, 24px today. `--mbtn-h` is now declared nowhere and nothing reads it (the extra-keys bar sizes its
 own keys); `ui/scale.test.ts` fails a declaration or a read in any stylesheet outside the
 `.ek-`/`.extra-keys` exemption, and resolves the TOTAL box of every kit control from the sheets (kit
-alone, inside `.drawer`, in `FilePane`'s header; 28px and 36px; `ui.css` loaded first and last).
+alone, inside `.drawer`, in `FilePane`'s header; 24px and 36px; `ui.css` loaded first and last).
 `SessionDrawer.test.tsx` pins the drawer half: no drawer rule resizes a kit control, and `.drawer`
 pins no `--mbtn-h`.
 **Drawer lists are compact on a phone, and the lists are the only thing that is** (owner, 2026-10-26: the
@@ -2339,8 +2449,8 @@ to a wrong answer. An in-process queue per repository serialises palmux's own wr
 Reviewed taps queue instead of answering busy; a lock left by ANOTHER program, or by a palmux killed with
 SIGKILL, still answers 409 until a human removes it, as git does. **A live lock must not outlive the
 process:** the module keeps the set of lock paths it holds and `releaseAllLocks()` unlinks them
-synchronously, called from `index.ts`'s `exitNow` (every `shutdown` exit) and from `process.on('exit')`
-(the exits that bypass `shutdown`, the handoff included), so `systemctl restart` mid-write never strands
+synchronously, called by `createShutdown` (`boot.ts`) right before it exits and from `process.on('exit')`
+(the exits that bypass it), so `systemctl restart` mid-write never strands
 an `index.lock`. It runs ONLY as the process ends: an unlink while a write is in flight could let that
 write `rename` a stranger's freshly created lock over the index. **Undo is a compare-and-swap on a
 server-held receipt.** Each write records every affected path's before and after entries (rename paths
@@ -2476,10 +2586,10 @@ The client's own rule is stronger and comes first: it never sends `createTab` fo
 A review persists in `tabs.json` like an editor file tab; an older server drops the unknown kind through
 its `isTabKind` filter on restore, and an older client does the same on a `sessions` broadcast.
 `displayTitle` is `Changes · <basename>` / `Staged · <basename>` and falls back to `review` for a missing
-or unparseable url. **A trap left for the pane:** the `/ws` attach's `&kind=` whitelist
-(`['terminal', 'web', 'dashboard', 'editor']`) omits `review` (and already omitted `markdown`), so an
-attach by id to a review tab that was just killed is read as a terminal and SPAWNS A SHELL there. The
-review pane must use the control socket and never attach by id; widen the whitelist before it ever does.
+or unparseable url. The `/ws` attach's
+`&kind=` claim is read with the shared `isTabKind`, so an attach by id to a review tab that was just killed
+is metadata-only. It used to be a hand-kept list that omitted `review`, and such an attach SPAWNED A SHELL.
+The review pane still uses the control socket and never attaches by id.
 
 **The view LISTS, a review SHOWS.** `scm/SourceControlView.tsx` is ONE body for both hosts, the dock's
 `scm` view on a desktop and the drawer's fourth segment on a phone, and it only lists: a row hands
@@ -2561,8 +2671,8 @@ rows and a 12px indent a level; and, when 32px rows looked the same to him, "nee
 and `--scm-gap` (`--sp-2`), and `:root[data-mobile='true'] .scm-view` restates the three for a phone as
 `calc(var(--ctl-h) - var(--sp-3))` (24px), `--sp-2` (8px a level) and `--sp-1` (4px between a row's chevron,
 glyph and name). The rows, the folder rows and the virtual list's height cap all read them, so they cannot
-disagree. The desktop is compact too since `scm-row-actions` (D1): `calc(var(--ctl-h) - var(--sp-1))` (24px),
-`--sp-2` (8px a level) and `--sp-1` (4px), where it was 28px, 12px and 8px, so a file row, a folder row and a
+disagree. The desktop is compact too: a row is `--ctl-h` itself (24px), a level `--sp-2` (8px) and the gap
+`--sp-1` (4px), where it was once 28px, 12px and 8px, so a file row, a folder row and a
 group header are 24px on both (measured in Chromium at 1440 and at 390x844). **There is no gap between rows**: a row
 and a folder row declare no margin, the plain list is an unstyled box and the virtual one only caps its
 height, so the pitch is the row's height (a test holds that). The text was already the body size, `--fs-2`
@@ -2576,15 +2686,17 @@ stylesheet but `ui.css` that sizes a kit control, and `--ctl-h` may not be redec
 has the step: `Collapsible` takes `size="xs"` (`.ui-collapsible-trigger-xs`, `calc(var(--ctl-h) - var(--sp-3))`,
 one step below the small one Button and IconButton have), and `GroupSection` asks for it only in the mobile
 layer, through `useMobileLayer` (`review/review-density.ts`, the `data-mobile` flag the review's compact rows
-read). On a phone a header is 24px, the rows' own height; on a desktop `GroupSection` asks for `size="sm"`
-(`.ui-collapsible-trigger-sm`, `calc(var(--ctl-h) - var(--sp-1))`, 24px there), the desktop rows' height. The view has to KNOW, unlike the rows, because a kit control's height is a class the kit
+read). On a phone a header is 24px, the rows' own height; on a desktop `GroupSection` asks for
+the kit's default size (`md`, `--ctl-h`, 24px there), the desktop rows' height. The view has to KNOW, unlike
+the rows, because a kit control's height is a class the kit
 owns, never a property a consumer sets. **The guard learned the step**: `scale.test.ts`'s `boxOf` is the table
 of kit steps (`-sm` is `--ctl-h` less 4px, `.ui-seg-item` less 6px), and `-xs` is `--ctl-h` less 12px (24px on
-a phone, 16px on a desktop where nothing opts in). That one line is the only edit to the guard; without it a
+a phone, 12px on a desktop where nothing opts in). That one line is the only edit to the guard; without it a
 new kit step cannot exist, and the alternative was sizing a kit control from `scm.css`, which is what the guard
-is there to stop. The phone never uses `sm` (it would be 32px there); `boxOf` resolves the Collapsible's `-sm`
+is there to stop. No group header uses `sm` (32px on a phone, 20px on a desktop); `boxOf` resolves the
+Collapsible's `-sm`
 like Button's, `--ctl-h` less 4px. **The header's Open review button follows the same step** (`IconButton`
-`size="xs"`, `.ui-icon-btn-xs`, on a phone; `sm` on a desktop): the header is a flex row, so a 32px `sm` button
+`size="xs"`, `.ui-icon-btn-xs`, on a phone; `md` on a desktop): the header is a flex row, so a 32px `sm` button
 beside a 24px trigger made it 32px (measured at 390x844 after the change shipped; 24px since).
 
 **The review pane is a flat array of rows on one `VirtualList`** (`review/ReviewPane.tsx`; what it
@@ -2616,7 +2728,7 @@ for a row that wraps until the browser has measured it, then the measured height
 `--sp-*` scale (a custom property is a declaration `scale.test.ts` cannot see, and spelled from the scale
 it cannot be off it), and `review-css.test.ts` resolves each and holds it equal to its twin: a row drawn
 taller than it was sized overlaps the next, and no type error says so. They are not `--ctl-h`, which is
-28px on a desktop and 36px on a phone, because this geometry is a number JavaScript must know. Nothing
+24px on a desktop and 36px on a phone, because this geometry is a number JavaScript must know. Nothing
 in the pane animates: it is the busiest surface in the app, and a transition on a row is work per frame.
 
 **On a phone the structural rows are shorter, as a second exact table, and a hunk has ONE divider row**
@@ -2856,6 +2968,13 @@ removed project is never made active, and with several panes only the focused pa
 comments store holds the active project's comments only: a comment saved from a paused review would land
 in the other project.
 
+**Ctrl+Alt+P goes to a file of the active project** (`quickOpen`, the command palette's list with the project's
+files in it; Ctrl+P is the browser's print). `GET /scm/files?repo=` answers what git counts as the project, tracked
+files and untracked ones it does not ignore, relative to `root`, up to 50,000 names or 32 MiB of output, and
+`truncated` puts a line under the list that says files are missing. The list is fetched each time it opens and never
+cached. `command-palette/file-rank.ts` ranks on every keystroke: a run in the file's NAME, then its letters in order
+in the name, then a run anywhere in the path, then scattered letters, shorter paths first; 50 are shown. A choice
+opens in the focused pane's preview tab, as an Explorer click does.
 **`toggleWrap` is Alt+Z**, wired only while the active tab is an `editor` or a `review`, so on a terminal the
 chord reaches the shell (ESC z). An Alt+letter chord the OS turns into a symbol (Option+Z gives `Ω` on a Mac)
 matches by `e.code` when Ctrl and AltGraph are not held (`chordFromEvent`); AltGr characters are unchanged.
@@ -2990,6 +3109,93 @@ terminal when that tab has closed. From one review to another it is still that t
 twice never ping-pongs between two reviews. List rows in the drawer's Source Control view and in the
 review use `pressMove`, so a pan never activates a row (a test pans over a row and asserts it does not).
 
+## Agents
+
+palmux is where coding agents run, so it says what they are doing, shows one as a chat, and lets one drive
+palmux. The server half is `attention.ts`, `agent-sessions.ts`, `agent-routes.ts` (it reads the
+transcript too), `claude-hooks.ts` and `tmux-clients.ts`; the client half is `ui/AttentionMark.tsx` and
+`agent/`. The design is D3 to D6 and D10 in
+`openspec/changes/palmux-v2-0-0/design.md`.
+
+**Agent attention.** Each terminal tab can carry one mark: **waiting** (yellow), **done** (green) or **bell**
+(accent). `working` is known and drawn as nothing, because a mark that is always there says nothing. The state is
+`TabMeta.attention { state, message? }`, in memory only, and it shows on the pill, the sidebar row and the drawer
+row; colour never carries it alone, the label names the state and the message.
+- **Three sources, each with an entry of its own, so none overwrites another.** What the terminal PRINTS (a BEL,
+  OSC 9 that is not `9;4` progress, OSC 777 `notify`; read by the headless mirror's own parser, never on a replay);
+  `palmux notify <working|waiting|done|none>`; and Claude Code's HOOKS. A tab shows its most urgent entry: waiting,
+  done, bell, working. A bell never hides a done nobody has seen.
+- **An entry belongs to a PLACE, not to a tab**: a tmux pane (`tmux:<socket>:<pane>`), a palmux terminal or a tty. An
+  agent in a tmux session marks whichever tab shows that session NOW, and a session switched away takes its mark
+  along. tmux tells nobody about `switch-client`, so a tmux server is polled every 2 s, only while it has entries.
+- **`palmux hooks install`** adds one command, `palmux agent-hook` with a 5 s timeout, to SessionStart,
+  UserPromptSubmit, PermissionRequest, Notification, Stop and SessionEnd in `settings.json` under
+  `$CLAUDE_CONFIG_DIR` or `~/.claude`. Everything else in the file stays, a backup goes to
+  `settings.json.palmux-bak`, a second run changes nothing, and a file that is not valid JSON is refused.
+  `palmux hooks print` prints the block. The hook always exits 0 and gives up after 1.5 s: palmux being down must
+  never hold up an agent. The server installs nothing by itself.
+- **Seen means looked at.** Each window says which terminals it shows and whether it is visible AND focused
+  (`viewing`), and a key typed in one is `interact`. Either acknowledges the entries of that tab. Both carry the
+  nonce the pane's own data socket was greeted with (`onAttached`), never one read from a tab list, and the
+  server ignores an entry whose nonce is not the live terminal's: without it a window still drawing a closed
+  terminal acknowledged the one that got its id. A pane under an end card shows no terminal and is left out.
+- **ntfy is the one channel out**, and only for a waiting or done nobody is looking at: config `notify.ntfy { url,
+  topic, token? }`, `PALMUX_NTFY_URL` / `_TOPIC` / `_TOKEN`. The token belongs in the ignored `env` file and
+  `--print-config` masks it. One notification per source every 30 s, 5 s for the request. A new message in a
+  state nobody has seen yet replaces the one shown and sends no second notification. A failed request is not retried, and a failure is logged at
+  most once a minute without the token. With `publicUrl` set, a tap opens `<publicUrl>/?focus=<id>&n=<nonce>`: the
+  terminal is selected when the nonce still matches, else a toast says it has closed or is in another window.
+- **`PALMUX_TAB_ID` and `PALMUX_TAB_GEN`** are exported to every shell. They are the LAST way to find the
+caller, after
+  tmux's client tty and the command's own fds: a hook has no tty, but inside tmux the variables are the tmux
+  server's, set by whichever terminal started it. An id whose gen is not the live one is a 409.
+
+**Agent chat view.** Ctrl+Alt+A (`toggleChat`), **Show as chat** in the tab menu, or the phone's tab sheet draws a
+terminal as its Claude Code conversation. It is the same session: the terminal goes on underneath, and either can
+answer. Which tabs are chats is per device (`localStorage['palmux-chat-tabs']`).
+- **It reads the TRANSCRIPT and never the screen.** Claude Code redraws its screen, folds output and wraps to the
+  width, so a scrape is a guess that breaks with each release; the JSONL file has every message and tool call.
+  `GET /agent/transcript?tab=&reg=&session=&cursor=&file=` reads it by byte offset, 2 MB a page, once a second while
+  the chat is visible. `session` is the conversation the client shows: when the same Claude has moved to another
+  (`/clear`, `/resume`) the answer is 409 `conversation changed`, nothing is read, and the client keeps its rows
+  until it has the new one. Rows are drawn by `uuid`; prose goes through the markdown renderer with nothing
+  fetched, so
+  a remote image is a link.
+- **It sends by TYPING.** No model API and no second Claude: `POST /agent/send` pastes the message into the pane
+  bracketed and presses Enter 150 ms later, as you would. Before the paste and again before the Enter the
+  server checks that
+  this very Claude (pid and start time) is the foreground of that pane, because a shell in its place would RUN the
+  text. In tmux it is `load-buffer` + `paste-buffer -p` to the pane id, never to a client, so it needs no attached
+  tab. A pane in copy mode, with its input off or synchronised is refused, and the text stays in the field ("Not
+  sent: <reason>"). While Claude waits, 1, 2, 3 and Esc are buttons (`/agent/keys`). Both writes need a JSON body and
+  an allowed `Origin`: a sibling site's page carries the cookie too.
+- **A session is keyed by the pane it runs in, and an entry is one Claude process**, so two agents in one tmux
+  session are two chats and a new Claude in the same pane is another `reg`. The hooks are what name the pane, the
+  process and the transcript. A Claude that runs without them is found through `/proc` and is READ-ONLY, and where
+  two share a folder neither is offered, because nothing says which transcript is whose. Entries are in memory only,
+  so after a server restart a Claude that is alone in its folder is readable at once, read-only, and any other is back
+  with its next hook event, which is also what allows sending again.
+- **A draft belongs to one conversation (`reg` + id) and never moves to the next one** (`agent/shown-session.ts`). Any
+  unsent text keeps its conversation on screen after `/clear` or a restart of Claude, with "This session is no longer
+  in this terminal", and in the picker until the text is gone. Until the first session list after the chat opens there
+  is no conversation to write to, so the field, Send and Stop wait for it. A paste goes into the message on screen.
+  Uploads and dictation go to the message of the chat they were started in, settled as the upload or the recording
+  begins, whatever is on screen when they arrive. On a phone
+  `agent/ComposerBar.tsx` takes the extra-keys bar's slot with both of its swipes, and the terminal under the chat
+  keeps its height, so nothing refits. **Known limits:** the terminal search chord opens the hidden terminal's bar,
+  and a collapsed group's chip shows no mark for its members.
+
+**Agent integration.** `/palmux-skill-and-mcp.txt` (and `/llms.txt`, the same text) says how to use palmux from a
+shell and over MCP. It is answered WITHOUT a login, because an agent that is given only the address has no cookie;
+it holds no fact about the machine, IP rules still apply, and the login page links to it. `palmux skill` prints it.
+`claude mcp add palmux -- palmux mcp` registers a stdio MCP server whose tools are the CLI's commands over the same
+`POST /cli`: `open_file`, `open_web`, `download`, `add_git_project`, `review_comments`, `status`, `notify`.
+It is stdio
+and not an HTTP endpoint because the terminal it acts on is found from where the process runs. The texts, the
+command list and the tool schemas live in `@palmux/shared` (`agent-skill`, `cli-usage`, `cli-commands`,
+`mcp-tools`), so
+the page, the help and the server cannot disagree.
+
 ## Build / run
 
 ```bash
@@ -3019,19 +3225,28 @@ the failure, not before it:
   `palmux.service` is ONE machine-wide name, so a bare `is-enabled` check made every
   clone on the box claim it — a throwaway `cp -a` of this repo under /tmp stopped the
   real service, and a dev clone's `restart.sh` would restart production.
-- **`stop.sh` confirms the pid file's pid is still OURS** via `/proc/<pid>/cmdline`
-  before signalling. A pid file outlives a crash and Linux recycles pids from a low
-  number after a reboot; without the check a stale file pointed at an unrelated
-  `sleep` and stop.sh killed it, reporting "palmux: stopped". The `pkill` fallback
-  below it was already repo-scoped — this closed the asymmetry.
+- **`stop.sh` signals only a process it can prove is OURS**: this checkout and this config dir, by pid, start
+  time, argv and environment, supervisors before workers, and it refuses when it cannot tell. A pid
+  file outlives a crash and Linux recycles pids from a low number after a reboot; without the check a
+  stale file pointed at an unrelated `sleep` and stop.sh killed it, reporting "palmux: stopped". The PTY host
+  is left running unless `--all` is given.
 
 All four resolve `$REPO` through symlinks, so linking one into `~/.local/bin` works.
 
 Self-contained runtime (for machines without a toolchain): `yarn bundle` (`scripts/bundle.mjs`)
-esbuild-bundles the server + client + node-pty native into `bin/` (committed to master, force-add
-once); runs with only Node via `./bin/palmux` or the systemd-less supervisor `scripts/run.sh` (prefers
-the bundle, falls back to tsx). The `.node` is arch-specific — bundle per target OS/arch. node-pty's
+esbuild-bundles the server, the `palmux` command (`palmux-cli.mjs`, `palmux-mcp.mjs`), the client, node-pty's
+native and the PTY host into `bin/`; runs with only Node via `./bin/palmux` or the systemd-less supervisor
+`scripts/run.sh` (prefers the bundle, falls back to tsx). Natives are arch-specific — bundle per target OS/arch.
+Without `cargo` and the musl target the bundle is made without `palmux-pty-host`, says so, and runs PTYs
+in-process. node-pty's
 native is inlined via a `require`/`__dirname`/`__filename` banner (ESM) + `./build/Release/pty.node`.
+**`bin/palmux` is two programs behind one name**: a first argument listed in `palmux-cli-commands.txt` (the CLI's
+words, `version`, `-v`, `--help`) runs the command, anything else starts the server. `bin/palmux --version` therefore
+stays the SERVER's bare number, which a 1.4 updater reads to check a new bundle; `palmux version` and `-v`
+are the CLI's.
+A checkout's `scripts/palmux` is the command alone: it runs `packages/server/dist/palmux-cli.mjs` (`yarn build:cli`)
+while that is newer than every source, else the sources through tsx. `agent-hook` took 0.12 s through tsx and
+0.05 s built, which matters because Claude Code runs it at every prompt.
 
 **Size limits take a human form.** `maxUploadBytes` and `maxDownloadBytes` accept a
 number of bytes OR `"<n><KB|MB|GB>"` (`shared/byte-size.ts`, binary units, also via
@@ -3058,16 +3273,18 @@ like from the outside was tmux-resurrect rebuilding all of them at once from its
 last SAVE (not the live state) while palmux's own session-restore typed `tmux
 attach` into three terminals against a server still being reassembled. Verified by
 reading the server's own cgroup: `tmux new-session -d -s _restore` in
-`app.slice/palmux.service`. Nothing leaks by leaving the cgroup alone — palmux's
-shells hold pty masters this process owns and die with it, crash included, while
-the tmux server holds none of our fds. `service:update` now REWRITES the unit when
+`app.slice/palmux.service`. The same setting is what leaves
+the PTY host, and so every shell, alive across `systemctl restart`. Nothing leaks by leaving the cgroup alone: the
+host exits 60 s after its last shell when no server is connected, and shells run in-process hold pty masters this
+process owns and die with it, crash included. `service:update` now REWRITES the unit when
 it has drifted from the template, because it previously only restarted and a
 unit-level fix reached nobody.
 
 Config: `~/.config/palmux/config.json` is the single source of truth (host, port 44040, auth,
 `webApps` for the new-tab page,
 shell, cwd, fontDirs, allowedIps w/ CIDR, allowedOrigins w/ `*.` wildcards, scrollbackBytes,
-cookieDays) — see `server/src/app-config.ts` + `net-rules.ts`. Precedence: CLI > `PALMUX_*` env >
+cookieDays, `notify.ntfy`, `publicUrl`) — see `server/src/app-config.ts` + `net-rules.ts`. Precedence: CLI >
+`PALMUX_*` env >
 file > defaults; `--print-config` shows the result. Boot service: `yarn service:install|update|
 uninstall|status` (`scripts/service.mjs`, systemd user unit + linger).
 
@@ -3100,7 +3317,14 @@ keep committing its theme forever, which is the whole complaint.
 ```bash
 yarn test                  # vitest across packages
 yarn typecheck             # tsc --noEmit across packages
+yarn test:native           # cargo test for the PTY host
 ```
+
+The server's vitest run sets HOME and the config dir to a temporary one, and builds the PTY host when its sources are
+newer than its binary. With no `cargo` or no musl target the tests that need the binary are skipped with a warning; a
+build that was tried and FAILED fails them. The shell scripts have tests of their own, run by hand:
+`scripts/test-stop-host.sh`, `test-run-recovery.sh`, `test-bundle-output.sh`, `test-bundle-cli.sh` and
+`test-cli-launcher.sh`.
 
 ## Auth
 
@@ -3284,19 +3508,26 @@ user-facing interaction.
   SUB, a bare ESC and C1 ST end or abort one, and a frame can stop mid-sequence). **Session boundary:**
   `reset()` keeps the parser's state too, so an OSC left open at the end of session A's replay would be
   finished by session B's first BEL and copy A's text. Every session swap queues `write('\x18')` (CAN: aborts
-  any control string, does nothing in the ground state) and runs `reset()`, `clearLinks()` and `clearOutputZone()` in ITS callback,
-  guarded by the socket generation: once session A's queued bytes are parsed and before B's first write. A reset
-  made at once was followed by A's queued bytes, so A's text was drawn on B's screen and A's OSC 8 links stayed
-  live under B's cells (the fast-switch test holds both). Within one session nothing is cancelled. Live output
-  is untouched. Pinned against xterm 6.0.0 and addon-clipboard 0.2.0 with the real
+  any control string, does nothing in the ground state), then an empty write whose callback runs `reset()`,
+  `clearLinks()`, `clearOutputZone()` and `clearImages()`, guarded by the socket generation: once session
+  A's queued bytes are parsed and before B's first write. It is a write of its own because xterm parses the
+  first write after a key press at once: in the CAN's callback the reset ran then, and the blank screen could be
+  painted before the replay behind it was parsed. A reset made at once was followed by A's queued bytes, so A's
+  text was drawn on B's screen and A's OSC 8 links stayed live under B's cells (the fast-switch test holds
+  both). **The SAME tab reconnecting keeps its screen** until the new connection has something to draw: the
+  reset is queued when the replay arrives (an empty snapshot says the shell is new, and blanks the screen), so
+  an attach that is slow or fails never leaves an empty pane. **The report gate is the same counter**: what
+  xterm sends while the depth is above 0 is dropped, and a key pressed while the replay still waits in the queue
+  goes through. Live output
+  is untouched. Pinned against the `@xterm/xterm` 6.1 beta and addon-clipboard 0.3 beta with the real
   parser and addon (a bump re-runs them). **Known limit, unfixed:** `PtySession.snapshot()` appends mode-restore
   CSIs after the ring, so a client that attaches while a program is in the middle of printing an OSC 52 gets
   that one sequence ended by the CSI's ESC: that copy is lost and its tail can show once as text. It needs an
   attach inside the few ms of one PTY chunk, it is not the repeated copy, and fixing it is a server change.
-  **Also unfixed:** `suppressInputRef` (the DA/DSR report gate) has the same queue race. **And unfixed (pre-1.4.0):** a live
+  **Also unfixed (pre-1.4.0):** a live
   OSC 52 clipboard READ that the browser answers after a session swap (a permission prompt is still open) is typed
   into the new session through its socket; the CAN cannot cancel a read already handed to the clipboard API.
-  **And accepted (1.4.0 inspection, TERM-01):** an open clipboard permission prompt pauses xterm's write queue,
+  **And accepted:** an open clipboard permission prompt pauses xterm's write queue,
   and the swap's reset waits in that queue, so until the prompt settles the pane still shows the old session's
   screen and OSC 8 links while typing already goes to the new session's socket. It needs a prompt pending exactly
   across a tab switch; fixing it means an xterm per session or a gated input, not worth it for that window.
@@ -3364,7 +3595,7 @@ user-facing interaction.
   The one rewrite is a leading `~` or `~/`, which becomes the server's `os.homedir()` ($HOME), as a
   shell reads it, because paths are copied out of the terminal; `~user` is NOT expanded (still a 400).
 - **`palmux download <path>...`** (`server/palmux-cli.ts`, entry `palmux-cli-main.ts`, launcher
-  `scripts/palmux` run with the checkout's tsx; route `server/cli-api.ts` `POST /cli`). The CLI
+  `scripts/palmux`; route `server/cli-api.ts` `POST /cli`). The CLI
   resolves relative paths against its cwd (a `~`/`~/` path and an absolute one go as typed), posts
   `{cmd:'download', tty, paths}` with the secret as the session cookie to the port
   `resolveAppConfig` names, and the server sends a `download {paths}` frame on the DATA socket
@@ -3377,7 +3608,7 @@ user-facing interaction.
   checked with `resolveDownload` first; the ones that fail are answered to the CLI (exit 1) and
   the rest still go. A request with an `Origin` is refused (403): only the CLI posts here, and a
   cross-site browser POST would carry the cookie. No terminal on the tty, or none attached: 409.
-  The old `packages/cli` + `focusTab` design is on branch `jvPalma/dev` (6db54ba), not here.
+  The old `packages/cli` + `focusTab` design never landed here (6db54ba).
   **`palmux open <file>...`, `palmux git` and `palmux comments`** (`openspec/changes/palmux-cli-commands`,
   D1–D10) extend the same route. `open` and `git` ride the same DATA socket (D1: that socket IS the
   caller's window, detached ones included; `app.terminalSocket(id)` replaced `sendToTerminal`). Unlike
@@ -3401,8 +3632,8 @@ user-facing interaction.
   every later argument a path (`-` alone is an operand).
   **`open file:line[:col]`, `open --wait`, `web` and `status`** (owner, 2026-11-09, after `code`'s
   `-g`, `-w` and `--status`). `open` tries each argument as typed first and strips a `:N[:M]` suffix
-  only when that is not a file, so a file named `notes:12` opens as itself (**known limit, deferred, 1.4.0
-  inspection round 3, CLI-01:** an argument goes through `path.resolve` (the CLI's `serverPath` for a
+  only when that is not a file, so a file named `notes:12` opens as itself (**known limit,
+  deferred:** an argument goes through `path.resolve` (the CLI's `serverPath` for a
   relative one, then `/cli` for every one), which collapses `..` by name before anything is checked or opened, so `link/../x` through a symbolic link opens the file the
   spelling names, not the one the kernel would reach); the position rides
   `cliOpen.goto` (an older bundle drops it and opens at the top), App parks it in
@@ -3422,37 +3653,63 @@ user-facing interaction.
   because the window answers `open` on its data socket while its `createTab` travels on the control
   socket. An unreachable server is retried once a second for 60 s (tabs survive a restart). The
   registry's `onListChanged` has one slot (`broadcastSessions`), which is why `wait` polls `tabs()`.
-- **Inline images** (`@xterm/addon-image` + `terminal/image-support.ts`, `settings.inlineImages`,
-  DEFAULT ON): real pixels in the terminal — **SIXEL** and **iTerm2 IIP**, drawn onto the addon's own
-  `xterm-image-layer` canvas above the WebGL one (verified live: `timg -ps` renders in colour with
-  WebGL active). Version is LOCKSTEP with xterm — `addon-image@0.9.0` ↔ `@xterm/xterm@6.0.0`; bumping
-  one without the other is the whole compatibility story, and the addon declares NO peerDependencies,
-  so the root `resolutions` pin is the only thing enforcing it. **Kitty's protocol is out**: the
-  shipped addon has no Kitty handler at all (measured: zero references in its build).
-  The addon is loaded in its OWN effect (`useTerminal`) because the setting is a live toggle and
-  loading is not a private act — it claims `DCS q` + `OSC 1337`, turns on the CSI 14t/16t/18t pixel
-  reports, and REPLACES the DA1 answer with `CSI ?62;4;9;22c`. Only `dispose()` unregisters those, so
-  the toggle creates/destroys rather than setting a flag (verified: off → DA1 back to `?1;2c`, no
-  layer). Image storage needs no teardown — each image is anchored to a buffer marker, so the
-  `Terminal.reset()` on a tab switch disposes the markers and the addon evicts itself.
-  **That DA1 answer is the entire integration.** `tmux` (3.7b, sixel compiled in) queries DA1 at
-  CLIENT ATTACH and gains the `sixel` feature from the `;4;` in it — measured both ways via
-  `#{client_termfeatures}`. Without it tmux draws its own `SIXEL IMAGE (WxH)` placeholder box of `+`
-  instead of passing the image through, which is what a stale client (attached before this landed)
-  still does: features are negotiated once, so a `tmux detach` + re-attach is the fix. This is also
-  why `TerminalPane`'s focus-based DA/DSR report gate had to go — see the comment there; tmux's query
-  landed inside the old 1s post-focus grace and got swallowed, and `suppressInputRef` already covers
-  the replay case exactly (one binary frame, flag held across the whole `write()`).
-  **What the apps do is the weak link, not the terminal.** `timg` 1.5.2 and `chafa` 1.14 pick a
-  protocol from a hard-coded terminal-name table, never DA1 — measured: neither switches for any
-  `TERM`/`TERM_PROGRAM` we could honestly claim (`TERM=xterm-kitty` makes chafa emit KITTY, which we
-  cannot draw). So: `timg -ps`, `chafa -f sixel`. timg's own man page says the same ("alias
-  timg='timg -ps'"). **IIP needs `size=`**: the addon's `IIPHandler` aborts on a header without
-  `inline` AND a non-zero `size` — `imgcat` sends it (verified rendering, exact colour), `timg -pi`
-  does NOT, so that flag silently draws nothing. Budgets are per-pane and mobile-aware
-  (`image-support.ts`): a decode holds two RGBA buffers at once, so mobile caps at 2048×2048 (32 MB
-  peak) + a 32 MB FIFO cache, desktop stays at the addon defaults. Animation/video are a non-goal —
-  every frame crosses the WebSocket as raw pixels.
+  **`notify`, `hooks`, `agent-hook`, `skill` and `mcp`** are under "Agents".
+- **Inline images** (`terminal/vendor/addon-image/` + `terminal/image-support.ts`, `settings.inlineImages`,
+  DEFAULT ON): real pixels in the terminal — **SIXEL**, **iTerm2 IIP** and **Kitty graphics**, drawn onto the
+  addon's own canvas above the WebGL one.
+  **The addon is VENDORED source, not a package.** The published `@xterm/addon-image` draws direct Kitty
+  images but not Kitty's Unicode placeholders (`U=1` with U+10EEEE cells), which are what a Kitty client
+  sends inside tmux, where only text survives a redraw. The patch that adds them is Orca's (MIT) and is
+  against `src/`, which cannot apply to the minified `lib/`, so the `src/` of `0.10.0-beta.335` lives in the
+  tree with the patch applied whole and palmux's own changes on top. `VENDOR.md` beside it lists each change, with
+  the source, hashes, licences and how to move. The ones to know: a chunk may carry no payload, and each chunk may
+  be padded (chafa 1.14 does both, and nothing was drawn); an image keeps no second, rescaled canvas; a refused
+  transmit-and-display draws nothing, where it drew the older image of that id; an image sent with no id gets one
+  above 32 bits, so it never replaces one a program named. It imports xterm's internals: `vite.config.ts` points `common/`
+  and `browser/` at `node_modules/@xterm/xterm/src/`, and `vite-vendor-ts.ts` compiles both trees. So the
+  version is LOCKSTEP: the vendored addon is good for the `@xterm/xterm` beta the root `resolutions` pins
+  (`6.1.0-beta.340`, the only xterm entry there; the other addons are exact pins in the client's
+  `package.json`) and for no other. A bump takes a new tarball, a patch made for it and
+  `src/terminal/kitty.test.tsx`.
+  **`readKittyFile` is never passed.** With it, any program that prints to the terminal could name a file on
+  the host to read. A `t=f` transfer is answered `ENOTSUP`, so an app must send the bytes.
+  **The addon is a lazy chunk** (`terminal/image-module.ts`). The first terminal with inline images on waits for it,
+  so its parsers are there before the first output; if the chunk cannot load, the terminal opens without images.
+  It is loaded in its OWN effect (`useTerminal`) because the setting is a live toggle and loading is
+  not a private act: it claims `DCS q`, `OSC 1337` and `APC G` and turns on the CSI 14t/16t/18t pixel
+  reports. Only `dispose()` unregisters those, so the toggle creates and destroys.
+  **A tab switch clears the images by hand** (`clearImages`, with the `Terminal.reset()`). An image drawn in
+  cells hangs on a buffer marker and the reset evicts it; a Kitty file, its virtual placement and a
+  transfer still arriving have none and are named by an id the PROGRAM chose, so the next session's
+  placeholder cells for that id drew the previous session's picture.
+  **Kitty's answers go through `onKittyReply`**, to the connection whose output is being parsed, whichever tab the
+  pane shows by then. xterm's own route sends nothing while `disableStdin` is set, as it is on a phone. A command in
+  a replay gets no answer.
+  **DA1 has one owner, the server** (`CSI ?62;4;9;22c`; `pty.ts` finds the query in the shell's live output). A program that
+  asks what the terminal is gets its answer with no browser attached, or while one replays; tmux learns
+  `sixel` from nothing else, and it asks once, at CLIENT ATTACH. The browser keeps quiet once its own data
+  socket's `ready` said `answersDa1` (its own, because after a restart the app's control socket may still be on
+  its way to the new server), and the server drops an input frame that is exactly a primary DA reply, which is
+  what an older window would still send. For a 1.4 server, which does not say `answersDa1`, the browser gives the
+  answer itself, also on a phone. Without `sixel` tmux draws its `SIXEL IMAGE (WxH)` box of `+`; the
+  fix is a `tmux detach` and re-attach. Known limit: the answer advertises SIXEL even with inline images
+  turned off on the device, because one server answer serves every device.
+  **Kitty inside tmux needs `set -g allow-passthrough on`**: tmux drops the graphics sequences otherwise.
+  The program must wrap them for tmux as well: `chafa -f kitty --passthrough tmux` inside tmux, plain
+  `chafa -f kitty` outside it. chafa wraps by itself only when TERM starts with `screen`. SIXEL needs neither.
+  **What the apps do is the weak link, not the terminal.** `timg` 1.5.2 and `chafa` 1.14 pick a protocol
+  from a hard-coded terminal-name table, never DA1, so tell them: `chafa -f kitty`, `chafa -f sixel`,
+  `timg -ps`. timg's own man page says the same ("alias timg='timg -ps'"). **IIP needs `size=`**: the addon's
+  `IIPHandler` aborts on a header without `inline` AND a non-zero `size` — `imgcat` sends it, `timg -pi` does
+  NOT, so that flag silently draws nothing.
+  **Budgets are per pane and mobile-aware** (`image-support.ts`). `storageLimit` bounds THREE stores
+  separately (images drawn, Kitty files kept for a later placement, images still arriving), so a phone's
+  10 MB is 30 MB at most. Its `pixelLimit` is 2,400,000 pixels (9.6 MB decoded, the largest one store can
+  hold) and its `kittySizeLimit` and `iipSizeLimit` are 6,000,000 bytes: a decoder reserves 4/3 of that before the
+  first byte and refuses to start when it is more than the store, so at 8 MB it would refuse every image, however
+  small. The images still arriving share ONE budget over Kitty, iTerm2 and SIXEL (`PendingDecoder.ts`), and the
+  newest transfer wins: the oldest is dropped for room, because one that was cut off never ends. Desktop keeps the addon's defaults (4096×4096, 128 MB a store, 33,554,432 bytes a sequence).
+  Animation and video are a non-goal — every frame crosses the WebSocket as raw pixels.
 - **Markdown viewer** (`server/markdown.ts` + `GET /md-file?path=` / `GET /md-list?dir=`, client
   `panes/MarkdownPane.tsx` + lazy `panes/markdown-render.ts` = marked→DOMPurify→link/image
   rewriting). `markdown` tab kind; file path in `TabMeta.url` (kind-aware gate: absolute path).
@@ -3470,22 +3727,71 @@ user-facing interaction.
   view they are an open instead (`PaneHost` focuses that pane, then App's `onOpenFile`, the Explorer's
   preview open): the tab is an editor, and retargeting it put a second editor over a file another tab held,
   so an existing tab for the target is shown and one another window holds is refused. **Known limit,
-  deferred (1.4.0 inspection round 3, MD-01):** a document's relative links and images are resolved
+  deferred:** a document's relative links and images are resolved
   LEXICALLY (`resolveRelative` in `markdown-render.ts` collapses `..`) while the document itself is read
   as written, so in a file reached through `link/..` a link names a file in the folder the spelling
   collapses to, not the one the document was read from. A pinned file tab
   that links to an unopened file now opens it in the pane's preview tab instead of turning into it. marked/dompurify are their own
   lazy chunks (terminal-only downloads neither).
-**Surviving a restart.** Two mechanisms, for two different deaths.
-`handoff.ts` is the good one: it passes each live pty master fd to a detached
-successor, so the SAME shells keep running (SIGUSR1, or a staged self-update).
-It **refuses under systemd** — `handoffBlockedReason` checks `INVOCATION_ID`,
-because with `Type=simple` + the default `KillMode=control-group` the successor
-dies with the unit's cgroup the moment we exit, which is worse than not trying.
-The shipped unit IS Type=simple, and `service:update` runs `systemctl restart`,
-so **on a normal install the handoff never fires** and every restart is a cold
-start. A reboot always is. `session-restore.ts` covers the cold start: a process
-whose pty master died cannot be reattached by anyone, so the terminal is REBUILT
+**Surviving a restart.** The shells are owned by the PTY host, a process of its own, so stopping the server
+does not end them. Where there is no host, or it died, or the machine rebooted, the server rebuilds each
+terminal from a snapshot (the cold restore, below).
+The SIGUSR1 fd handoff was removed in 2.0.0; the PTY host replaced it.
+**The PTY host** (`native/pty-host`, D1 in `openspec/changes/palmux-v2-0-0/design.md`) is one static Rust
+binary, about 1 MB. The server looks for it beside the bundle (`bin/palmux-pty-host`), then in
+`native/target/x86_64-unknown-linux-musl/release/`, then in `native/target/release/`
+(`PALMUX_PTY_HOST_BIN` names another). `yarn build:native` builds it and needs `rustup` with the musl target.
+- **It owns the pty masters, the child processes and a replay ring per shell, and nothing else.** Tabs,
+  groups, snapshots, titles and the terminal mirror stay the server's, so the part that must not restart is
+  the part that seldom changes. Its run files are `<configDir>/run/pty-host-<port>.{sock,token,pid}` (directory
+  0700, files 0600), and `run/` is in the config dir's `.gitignore`, because whoever holds the token drives
+  every shell. It exits after 60 s with no server and no shell, and logs to `pty-host.log`.
+- **The wire is a Unix socket with framed messages**: `[u32 BE length][u8 kind][payload]`, kind 1 a JSON control
+  message, 2 live bytes, 3 ring bytes, 8 MiB a frame at most. A session is `{ id, gen }` and never the id
+  alone, so a message about a closed terminal cannot reach the one that recycled its id.
+- **One server owns the host at a time.** Each connection says who it is (`owner`, 16 hex); a second server
+  takes over and the first is told `superseded`, discards its unsaved tab writes and exits 1, because the files
+  are the other's now. The PORT is taken before any contact with the host (`boot.ts`), so a second copy started
+  by mistake ends at `EADDRINUSE` and never touches the running one's shells.
+- **Reconcile runs on every connect.** The server reads the host's inventory and its own `tabs.json`
+  together: a shell with its tab is taken over with its ring, a shell with no tab gets one back, a tab whose
+  shell ended is dropped, and a tab with no shell is dormant and cold-restored on attach. Nothing is listed,
+  saved or started before that (the registry is not `ready`), because a half-read list written to disk would
+  lose tabs. An unreadable `tabs.json` or `groups.json` is retried every second for the same reason: unreadable
+  is not empty.
+- **A closed terminal is remembered until its shell is dead.** The tab is saved as `closing` and its id
+  stays reserved, so a server that dies in between ends that shell on its next start instead of bringing the
+  tab back. Closing is SIGHUP, then SIGKILL after 3 s; an attach that wants the id waits for up to 5 s.
+- **A lost connection is not a restart.** The server suspends the registry, reconnects, reconciles, and
+  closes the data sockets with 1012 so every pane attaches again and replays; the log says
+  `palmux: pty-host reconnected sessions=<n>`. A host that is gone reads `gone, cold restore`.
+- **A host of another protocol version is shut down and the terminals are cold-restored.** A live host that
+  a pid file names and that does not answer is never replaced: a second one would start every shell twice.
+- **Back-pressure is per shell.** The host stops reading a pty at 4 MiB of unsent output and goes on at 1 MiB,
+  with 16 MiB for live output as a whole, so one `yes` cannot take the memory. Input waiting for a shell that
+  does not read is held to 8 MiB. **Known limit, accepted:** a paste over that is dropped whole, with the log
+  line `input refused: <n> bytes is over the limit`.
+- **Without the binary the PTYs run in-process** through `node-pty`, as before 2.0, and the log says so
+  (`pty-host binary not found, PTYs run in-process (shells end with the server)`). `PALMUX_PTY_HOST=off` asks for
+  that, and is ignored while a live host still holds shells. There is no `config.json` key for it. The host is
+  Linux only.
+- **`scripts/stop.sh` leaves the host and its shells running**, and the next start takes them over.
+  `scripts/stop.sh --all` ends the host too, after it checked by pid, start time and command line that the
+  process is this config's. A rollback to 1.4 needs `--all` first, or its shells run on with no server that
+  knows them. **The first start of 2.0 is a cold one**: a 1.4 server owns its shells itself, so they end with it
+  and only the snapshots come back. **Known limit:** two servers on two ports over one config dir have a host
+  each but share `tabs.json`; that is not supported.
+**A self-update restarts through the same shutdown.** The staged bundle is unpacked beside `bin/`
+(`.palmux-update-*`, since a rename cannot cross filesystems), the live one becomes `bin.prev`, and the
+health check asks both parts for their version: the `palmux` command through the launcher and the server
+itself, which must agree. A failure puts `bin.prev` back; a rollback that itself fails is reported as
+`rollback-failed` and finished by the next check, which every start of an enabled updater makes. What says that it is
+unfinished is a file in the staged bundle, `.unproven`, written before the swap and removed once the health check
+passes, so a process started from that very bundle still knows that `bin.prev` is the one to keep. And `run.sh` restores `bin.prev` when it finds no `bin/`.
+`createShutdown` then starts a successor only when neither systemd (`INVOCATION_ID`) nor `run.sh`
+(`PALMUX_SUPERVISED`) will.
+`session-restore.ts` is the cold restore: a process whose pty master died cannot be reattached by anyone, so
+the terminal is REBUILT
 from `cwd` + the foreground process group's command line (`/proc/<shell>/stat`
 field 8 `tpgid` → `/proc/<tpgid>/cmdline` — parsed after the LAST `)`, since
 `comm` may contain spaces and parens) + the replay ring, snapshotted to
@@ -3540,7 +3846,7 @@ numbers are handed out LOWEST-FREE, so a restart frees the low numbers and a
 brand-new terminal lands on `pts/2` and inherits `tmux attach-session -t build-0`
 — and the hint BEATS the /proc capture, so the correct reading is discarded in
 favour of the ghost. `HintStore.sweep(liveTtys)` is the counterpart the snapshots
-always had: it runs at boot (AFTER the handoff adopt, so an adopted terminal
+always had: it runs at boot (AFTER the PTY host's shells are taken over, so a surviving terminal
 keeps its own) and on every snapshot tick.
 **Liveness, NOT age.** A TTL looks equivalent and is not: a terminal attached to
 the same tmux session for a fortnight has a fortnight-old hint that is still
@@ -3554,7 +3860,7 @@ recycled lowest-free, so a snapshot outliving its tab is not litter — it is
 handed to whoever takes the id next, which surfaces as a shell closed weeks ago
 reappearing in a brand-new tab. `killTab` forgetting was never enough:
 (1) the pty's `onExit` forgets too, so `exit`/Ctrl-D counts, gated on a registry
-`shuttingDown` flag that `index.ts` sets BEFORE the final capture — every shell
+`shuttingDown` flag that `boot.ts` sets (`beginShutdown`) BEFORE the final capture — every shell
 exits on shutdown, and those are the snapshots the feature exists to keep;
 (2) `killTab` marks the record `dying` and `snapshotForRestore` skips it,
 because a kill returns before the shell is dead (up to the 3s SIGKILL
@@ -3578,7 +3884,7 @@ null once the process is gone, so nothing after the exit could find it.
   the stored `.txt`, i.e. a previous 3.5 output, so 3.5 is partly scoring against itself — which is
   exactly why the tie is not a reason to move. The probe is `dictate.ts`'s own request shape, run
   straight against `generativelanguage.googleapis.com`; `dictation` is read at BOOT, so changing it
-  costs a restart and every live terminal.
+  costs a restart (the shells survive one only under the PTY host).
   **The two passes therefore have their own model**: pass 1 carries the audio, pass 2 is pure text,
   and they fail independently — so a regressed-for-audio model can still do the cleanup. Config keys
   are `dictation.model-audio` / `model-text` (`modelAudio`/`modelText` internally — the hyphenated
@@ -3594,7 +3900,8 @@ null once the process is gone, so nothing after the exit could find it.
   and the 2.5 family rejects the whole request over it, so without the retry a model swap would
   trade a 500 for a 400. `rejectsThinkingLevel` matches that message ONLY, so a 500 stays a 500.
   `dictation` is read at BOOT, so a model change needs a server restart — which
-  costs every live terminal. To check a model before restarting anything, POST the clip straight to
+  ends every shell where the PTY host does not run. To check a model before restarting anything, POST the
+  clip straight to
   `generativelanguage.googleapis.com/v1beta/models/<model>:generateContent`; the stored clips in
   `<configDir>/transcripts/` are exactly the bytes the server would send.
 - **Dictation history is AUDIO-FIRST** (`server/transcripts.ts` + `dictation/DictationHistory.tsx`).
@@ -3673,15 +3980,16 @@ null once the process is gone, so nothing after the exit could find it.
   column; a Switch and a `LinkRow` chevron sit at its right edge. The column is 140px because
   132px clipped the cursor Segmented to "Blo… / Underli… / B…": its labels need ~101px of text,
   which is also why a settings Segmented item takes 2px of padding, not the kit's 10px. A row is
-  44px at rest (a 28px control + 2 × 8px padding) with the control centred, hint or no hint. The
-  hairline between rows takes 1px of the next row's own padding back, because a border is height:
-  without that every row after the first was 45px while a Switch row, which has no control to hold
-  it up, stayed 44. A hint too long for the label column is a `note` under the row (`.srow-note`,
+  40px at rest on a desktop (a 24px control + 2 × 8px padding) with the control centred, hint or no hint;
+  on a phone the 36px control makes it 52px, and a row holding only a Switch keeps a 44px floor. The
+  hairline between rows takes 1px of the next row's own padding back, because a border is height: without
+  that every row after the first is 1px taller. A hint too long for the label column is a `note` under the
+  row (`.srow-note`,
   `grid-column: 1 / -1`) — the Sidebar rail row's warning in the label column was a ~180px strip of
   one-word lines; that row is gone and no row passes a `note` today. There is no stacked row either:
   Import theme, the one that spanned both columns, now lives in the theme browser (see "The theme
   chooser"), where a URL or an install command gets a full-width line of its own.
-  **Every control is `--ctl-h`** (28px; 36px under `:root[data-mobile='true']`), and the kit now
+  **Every control is `--ctl-h`** (24px; 36px under `:root[data-mobile='true']`), and the kit now
   gets there itself: Button, Input and the Select trigger are `--ctl-h` tall, and a Segmented's
   wrapper is a `--ctl-h` floor over items of `calc(var(--ctl-h) - 6px)` (it adds 2px of padding and a
   1px border a side). That was not so while the kit read `--mbtn-h`: its Button and Input carried a
@@ -3694,9 +4002,9 @@ null once the process is gone, so nothing after the exit could find it.
   a control. What still differs on a Segmented item is its 2px of padding, not the kit's `--sp-3`,
   and its ellipsis. The Switch keeps its 42×24 look
   and gets a hit area `--ctl-h` tall from an absolutely positioned `::before`, so the row's layout
-  does not move. Measured in Chromium on a
-  static render of the built CSS: Input, Select, Theme button, Segmented and Button are 28px at
-  1440 and 36px at 390, with identical left and right edges. `SettingsFields.test.tsx` resolves the
+  does not move. Input, Select, Theme button, Segmented and Button share one height and
+  identical left and right edges (measured in Chromium when the desktop step was 28px; the 24px step is held by
+  the tests and was not re-measured there). `SettingsFields.test.tsx` resolves the
   control heights from the stylesheets (and `ui.test.tsx` the Select trigger's), because happy-dom
   has no layout.
   **No native `<select>` is left.** Font is the kit `Select` (`ui/Select.tsx`, Radix Select): a
@@ -3925,8 +4233,8 @@ the saturated stock green. Every other token DOES honour the override. Palmux al
 writes `<configDir>/theme.json` (resolved palette + delta diff colours + target
 path); if `<configDir>/theme-hook.mjs` exists it is run with palmux's own node
 (`theme-hook.ts`) and REPLACES the built-in Claude export — re-read from disk each
-run, so the mapping can be changed without restarting the service (a restart costs
-every live terminal). Hook output goes to `theme-hook.log`; a broken hook is
+run, so the mapping can be changed without restarting the service. Hook output goes to `theme-hook.log`; a
+broken hook is
 non-fatal. Writes are atomic and each target is isolated
 so one failure can't cost the others. A palette CHANGE (rendered `theme.tmux` differs from disk —
 stateless, no cache) also re-sources the user's `~/.tmux.conf` via `tmux-reload.ts`, but ONLY if
@@ -3951,7 +4259,7 @@ A writes `themeId` on a scheme change and device B saves an unrelated setting in
 before A's broadcast reaches it, B's stale `themeId` wins the export until the next real scheme
 change. The server-side merge (below) does not close it: B's blob CARRIES `themeId`, so it replaces,
 and the merge only protects keys a save OMITS. Closing it needs patch semantics from the client —
-another restart, which ends every terminal — for a window one broadcast round trip wide whose only
+a change on both sides — for a window one broadcast round trip wide whose only
 effect is the tmux/Claude palette, so it is documented instead.
 **An older window no longer erases keys it does not know: the settings write is a MERGE.** It used to
 replace the stored object with whatever a client sent, and a window on a bundle from before a setting
@@ -3994,8 +4302,15 @@ nothing in it is fetched — `themeNameFromCommand` treats it purely as a carrie
 (first one wins; a standalone ` -- ` is required so `-qO-`/`-sLo-` can't match), and the URL it
 carries is deliberately ignored because git.io still resolves to the pre-rename `Mayccoll/Gogh`. The
 newer per-theme form (`.../installs/<name>.sh`) has no `--`, so there the URL IS used.
-The server fetches (256 KB cap, 15s), parses (JSON → Windows-Terminal scheme, else Gogh), and writes
-to `<configDir>/themes/<slug>.{yml,json}` named after the PARSED theme, never the URL. `watchThemes`
+The server fetches (256 KB cap, 15s), parses by SHAPE (JSON → Windows-Terminal scheme, a
+`palette = <n>=` line → Ghostty, else Gogh), and writes
+to `<configDir>/themes/<slug>.{yml,json,conf}` named after the PARSED theme, never the URL. The extension is the
+format, because discovery picks its parser by it. A name whose id another file already has takes a number
+(`<slug>-2`): two files with one id would list two themes nobody can tell apart.
+**A Ghostty theme can be PASTED**: a paste with a line break in it is taken whole at the paste event and sent as
+`importTheme { source: '', content }` (64 KiB at most), because a single-line input would drop the breaks. A Ghostty
+file holds no name, so palmux writes `# palmux-name: <name>` as its first line: the URL's file name, or "Ghostty
+import" for pasted text. `watchThemes`
 then rebroadcasts `themes` and the client selects the new id for the target captured at submit
 (see "Import is the browser's own section"). Gogh ships YAML (`themes/*.yml`)
 with `color_01`…`color_16` — **1-indexed**, so `color_01` is ansi0; `parseGoghTheme` (shared) reads

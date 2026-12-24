@@ -494,7 +494,9 @@ describe('a drop from another pane', () => {
         onDropFromOtherPane,
       });
       // Left uncancelled, so the source window reads `none` and keeps the tab.
-      expect(fireEvent.drop(screen.getByTestId('session-tabs'), { dataTransfer: dirtyDt('9') })).toBe(true);
+      expect(
+        fireEvent.drop(screen.getByTestId('session-tabs'), { dataTransfer: dirtyDt('9') }),
+      ).toBe(true);
       expect(onDropFromOtherPane).not.toHaveBeenCalled();
       expect(onReorder).not.toHaveBeenCalled();
       expect(onMoveGroup).not.toHaveBeenCalled();
@@ -2327,5 +2329,26 @@ describe('show as chat', () => {
     renderTabs({ chatOn: new Set(['0']) });
     open('0');
     expect(screen.queryByTestId('menu-chat')).toBeNull();
+  });
+});
+
+// A row low in the sidebar, or the strip of a lower pane, has less room under the pointer than the
+// menu is tall, and its last items are the closes.
+describe('where the tab menu opens', () => {
+  afterEach(() => vi.restoreAllMocks());
+  const openAt = (clientY: number) => {
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(300);
+    renderTabs();
+    fireEvent.contextMenu(screen.getByTestId('session-tab-0'), { clientX: 40, clientY });
+    const { left, top } = screen.getByTestId('tab-menu').style;
+    return [left, top];
+  };
+
+  it('is the pointer, where there is room', () => {
+    expect(openAt(10)).toEqual(['40px', '10px']);
+  });
+
+  it('is higher where it would run off the bottom of the window', () => {
+    expect(openAt(window.innerHeight - 20)).toEqual(['40px', `${window.innerHeight - 308}px`]);
   });
 });

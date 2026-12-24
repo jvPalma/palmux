@@ -16,7 +16,10 @@ https://github.com/user-attachments/assets/a4a1cf45-205c-413e-bc26-0e6b648fce5f
   scrollback, mouse reporting, text selection, search, and clickable links natively.
 - **Server** — a TypeScript [Fastify](https://fastify.dev) app that serves the built client,
   upgrades `/ws` with [`ws`](https://github.com/websockets/ws), and bridges each socket to a
-  PTY via [`node-pty`](https://github.com/microsoft/node-pty). Run directly with `tsx`.
+  PTY. Run directly with `tsx`.
+- **PTY host** — one small Rust binary that owns the shells, so they keep running while the server
+  restarts or updates. Without it palmux runs the shells itself through
+  [`node-pty`](https://github.com/microsoft/node-pty), and a restart ends them.
 - **Mobile** — the headline feature. A Termux-style extra-keys bar (sticky `CTRL`/`ALT`/`SHIFT`,
   arrows, tmux prefix combos) plus touch gestures (pinch-zoom, tap-to-focus-pane, swipe-scroll,
   long-press select + copy) make even `tmux` practical from a phone.
@@ -68,7 +71,7 @@ It is coupled to no cloud and no host: anywhere Node 22 and a shell run, palmux 
     <td width="50%" valign="top">
       <img src="docs/screenshots/settings-and-editor.png" alt="Settings panel beside a Monaco editor" width="100%">
       <p><b>Full editing, and configuration that reaches past the browser.</b><br>
-      <sub>Monaco with syntax highlighting for 20+ languages, coloured from the terminal's palette; saves are atomic. Themes (import any Gogh scheme), fonts, a separate code size, SIXEL and iTerm2 inline images, rebindable keys, and an installable PWA. The theme can also drive your shell prompt and tmux bar.</sub></p>
+      <sub>Monaco with syntax highlighting for 20+ languages, coloured from the terminal's palette; saves are atomic. Themes (import any Gogh scheme), fonts, a separate code size, Kitty, SIXEL and iTerm2 inline images, rebindable keys, and an installable PWA. The theme can also drive your shell prompt and tmux bar.</sub></p>
     </td>
   </tr>
   <tr>
@@ -91,14 +94,20 @@ It is coupled to no cloud and no host: anywhere Node 22 and a shell run, palmux 
 - **Yarn 4** (the repo pins `yarn@4.13.0` via `packageManager`)
 - A shell (`$SHELL`, falling back to a login shell)
 - **`tmux`** — optional companion; the mobile layer is built for it
+- **Rust** — optional, for the PTY host (Linux x86-64): [`rustup`](https://rustup.rs), then
+  `rustup target add x86_64-unknown-linux-musl`. `native/rust-toolchain.toml` pins the version
 
 ## Quick start
 
 ```sh
 yarn install
 yarn build          # builds shared + client (Vite) + typechecks server
+yarn build:native   # optional, needs Rust: builds the PTY host
 yarn start          # starts the server on :44040
 ```
+
+Without `yarn build:native` everything works, with one difference: stopping or restarting the server
+ends its shells. See [Restarts and your shells](#restarts-and-your-shells).
 
 On first start the server generates a token, prints it, and tells you where to
 authenticate:
@@ -137,6 +146,7 @@ resolved result with `yarn start --print-config`.
   "idleTimeoutMs": 0,
   "webApps": [],
   "markdownRoots": [],
+  "publicUrl": "",
   "dictation": { "apiKey": "", "provider": "gemini", "model-audio": "gemini-3.5-flash", "model-text": "gemini-3.7-flash" }
 }
 ```
@@ -154,9 +164,11 @@ resolved result with `yarn start --print-config`.
 | `maxUploadBytes`  | max size of a pasted/dropped/picked upload (default 50 MB). Accepts bytes or `"<n><KB\|MB\|GB>"`. **0 means no limit**; the body is buffered in memory, so a large cap really costs RSS. Enforced server-side (413) and pre-checked client-side                                                                                           |
 | `webApps`         | apps offered on the new-tab page — `[{ "name": "SilverBullet", "url": "https://sb.local", "icon": "📓" }]`. `icon` is optional. Opening one creates a pre-named web tab                                      |
 | `markdownRoots`   | directories the **markdown viewer** can browse (`~` expanded). Listing is confined to these; opening a file by absolute path is not (same trust as the shell). Empty = browsing off, direct paths still work |
-| `restoreSessions` | rebuild terminals after a restart — cwd + the foreground command, replayed as scrollback. `false` disables it entirely                                                                             |
+| `restoreSessions` | rebuild a terminal whose shell ended with a restart or a reboot — cwd + the foreground command, with its scrollback. `false` disables it entirely                                                                             |
 | `maxDownloadBytes`| cap on `GET /download` (default 1 GB, streamed). Accepts bytes or `"<n><KB\|MB\|GB>"`. **0 means no limit**                                                                                             |
 | `idleTimeoutMs`   | evict a session with no attached client after this long. `0` (default) never evicts                                                                                                                    |
+| `notify`          | push notifications through [ntfy](https://ntfy.sh) when an agent waits or finishes and nobody is looking at its terminal: `{ "ntfy": { "url", "topic", "token" } }`. Off until `url` and `topic` are set |
+| `publicUrl`       | the address you open palmux at, such as `https://term.example.com`. A tapped notification opens the terminal there |
 | `selfUpdate`      | opt-in self-update (`enabled: false` by default, and inert with no `repo`). Off means the server never reaches the network on its own                                                                    |
 | `dictation`       | voice dictation, **inert until `apiKey` is set**. `provider` picks the API (`gemini` default · `openai` for any OpenAI-compatible endpoint incl. OpenRouter · `anthropic` text-only), `provider-audio`/`provider-text` override per pass, `base-url` points `openai` at another host. `model-audio` transcribes, `model-text` cleans up — separate because a model can serve text while rejecting audio |
 | `env`             | not a config field — a **file**: `~/.config/palmux/env` (created on first run, gitignored). `KEY=VALUE` per line, loaded into the process at boot in every run mode (systemd included). Reference a key from `config.json` as `"apiKey": "$OPEN_ROUTER_API_KEY"` — the value never lands in the file |
@@ -275,6 +287,28 @@ browse those folders; opening a file by absolute path works without it.
 </details>
 
 <details>
+<summary><b>A push on your phone when an agent needs you</b></summary>
+
+Subscribe to the topic in the ntfy app. The token is a secret, so put it in `~/.config/palmux/env`:
+
+```sh
+# ~/.config/palmux/env
+PALMUX_NTFY_TOKEN=tk_...
+```
+
+```json
+{
+  "notify": { "ntfy": { "url": "https://ntfy.example.com", "topic": "palmux" } },
+  "publicUrl": "https://term.example.com"
+}
+```
+
+A notification holds the tab's title and the agent's message. One terminal sends at most one every
+30 seconds, and none while you are looking at it.
+
+</details>
+
+<details>
 <summary><b>Large file transfers</b></summary>
 
 Both limits take bytes or `"<n><KB|MB|GB>"`, and `0` removes the limit. An upload is held in
@@ -315,7 +349,7 @@ Then manage it with:
 
 ```sh
 yarn service:status      # health + recent logs
-yarn service:update      # rebuild client + restart the service (kills live sessions!)
+yarn service:update      # rebuild client + restart the service
 yarn service:uninstall   # stop, disable, remove
 ```
 
@@ -325,7 +359,7 @@ moving the repo or switching node versions, just re-run `yarn service:install`.
 **`KillMode=process` is deliberate and load-bearing.** A `tmux` server started from
 inside a palmux shell daemonizes but stays in this unit's cgroup, so the systemd
 default (`control-group`) killed every tmux session on the machine on each
-restart. Do not "tidy" it away.
+restart. The PTY host, and so your shells, survive a restart for the same reason. Do not "tidy" it away.
 
 ### Mode 2 — process (no systemd)
 
@@ -351,7 +385,7 @@ Underneath, `start.sh` hands off to `scripts/run.sh`, which runs the server in a
 restart loop (crash → relaunch after 2 s) and logs to `$PALMUX_LOG` (default
 `<repo>/palmux.log`). It needs only **Node ≥ 22** at run time, and refuses to
 start — with a clear log line rather than silently — if the client bundle is
-missing. With `bin/` committed (see below) there is no build step at all: just
+missing. With a prebuilt `bin/` (see below) there is no build step at all: just
 Node on the target.
 
 If `node` is not on `PATH` at boot (nvm, a container that skips profile files),
@@ -367,14 +401,32 @@ export PATH="$HOME/.nvm/versions/node/vXX/bin:$PATH"
 > `PALMUX_CONFIG_DIR` to a persisted volume, or the token and your config
 > regenerate every restart.
 
+### Restarts and your shells
+
+With the PTY host built, the shells belong to it and not to the server. `systemctl --user restart
+palmux`, `./scripts/restart.sh`, `yarn service:update` and a crash leave them running, and the windows
+reconnect to them.
+
+- **The first start of 2.0.0 is a cold one.** A 1.4 server owns its shells itself, so they end with it:
+  terminals come back in their folder with their command typed again, and a shell that was not in
+  `tmux` loses what it was running. Later restarts keep the shells.
+- **Without the host, or after a reboot, every restart is a cold one.** The log says
+  `pty-host binary not found, PTYs run in-process (shells end with the server)`.
+- **To stop everything**, run `./scripts/stop.sh --all`. Plain `stop.sh` leaves the shells running for
+  the next start.
+- **To go back to 1.4**, run `./scripts/stop.sh --all` first: 1.4 does not know the host, and its
+  shells would run on unseen.
+- `PALMUX_PTY_HOST=off` runs the shells in the server even when the host is built. It is ignored while
+  a host still holds shells.
+
 ### The scripts
 
-All four live in `scripts/` and work from any directory:
+They live in `scripts/` and work from any directory:
 
 | | |
 |---|---|
 | `./scripts/start.sh` | idempotent start — systemd if it owns palmux, else the supervised runtime |
-| `./scripts/stop.sh` | its mirror: systemd where it applies, else the supervised process group |
+| `./scripts/stop.sh` | its mirror: systemd where it applies, else the supervised process group. The shells stay with the PTY host; `--all` ends them too |
 | `./scripts/restart.sh` | stop + start, or `systemctl restart` |
 | `./scripts/dev.sh` | both dev servers in the foreground (`:44040` + `:5173`), Ctrl+C stops both |
 
@@ -386,21 +438,24 @@ no yarn, no `node_modules`, no toolchain on the target:
 ```
 bin/
 ├── palmux.mjs            single ESM server bundle (fastify/ws/fontkit/… inlined)
+├── palmux-cli.mjs, palmux-mcp.mjs   the `palmux` command and its MCP server
+├── palmux-cli-commands.txt   the words that start the command instead of the server
+├── palmux-pty-host      the PTY host (only when Rust and its musl target are installed)
 ├── build/Release/pty.node   the node-pty native addon (platform-specific!)
 ├── client/              the built web client
-└── palmux               launcher (./bin/palmux) — sets PALMUX_CLIENT_DIR, runs the bundle
+└── palmux               launcher: `./bin/palmux` starts the server, `./bin/palmux open <file>` is the command
 ```
 
 Build it on a machine of the **same OS/arch** as the target (the `.node` is native — an x64 bundle
-won't run on arm64), then commit it:
+won't run on arm64), then copy it over:
 
 ```sh
 yarn install && yarn bundle
-git add -f bin           # bin/build sits under a gitignored name; force-add once, then it stays tracked
+rsync -a --delete bin/ target:palmux/bin/     # git ignores bin/
 ```
 
-With `bin/` committed to master, a fresh target just needs Node — clone and `./bin/palmux`. To ship
-multiple architectures, run `yarn bundle` on each and commit the results side by side.
+The target needs only Node: run `./bin/palmux` there. For another architecture, run `yarn bundle` on a
+machine of that architecture.
 
 ### CLI flags & environment
 
@@ -420,7 +475,7 @@ Options:
 ```
 
 Every `PALMUX_*` variable overrides its `config.json` counterpart and is itself
-overridden by a CLI flag.
+overridden by a CLI flag. The two `PALMUX_PTY_HOST` variables have no counterpart there.
 
 | Variable                       | Default            | Purpose                                                     |
 | ------------------------------ | ------------------ | ----------------------------------------------------------- |
@@ -432,6 +487,12 @@ overridden by a CLI flag.
 | `PALMUX_MAX_UPLOAD_BYTES`      | `50MB`             | Upload cap; bytes or `<n><KB\|MB\|GB>`, `0` = no limit      |
 | `PALMUX_MAX_DOWNLOAD_BYTES`    | `1GB`              | Download cap, same grammar                                  |
 | `PALMUX_IDLE_TIMEOUT_MS`       | `0`                | Evict a session idle this long; `0` never evicts            |
+| `PALMUX_NTFY_URL`              | unset              | ntfy server; with a topic, turns notifications on           |
+| `PALMUX_NTFY_TOPIC`            | unset              | ntfy topic                                                  |
+| `PALMUX_NTFY_TOKEN`            | unset              | ntfy access token; keep it in `~/.config/palmux/env`        |
+| `PALMUX_PUBLIC_URL`            | unset              | The address a notification opens                            |
+| `PALMUX_PTY_HOST`              | unset              | `off` runs the shells in the server process                 |
+| `PALMUX_PTY_HOST_BIN`          | found by itself    | Path of the PTY host binary                                 |
 | `PALMUX_DICTATION_API_KEY`     | unset              | Gemini key — dictation stays inert without it               |
 | `PALMUX_DICTATION_MODEL_AUDIO` | `gemini-3.5-flash` | Model for the transcription pass                            |
 | `PALMUX_DICTATION_MODEL_TEXT`  | `gemini-3.7-flash` | Model for the clean-up pass                                 |
@@ -445,7 +506,8 @@ writes, default `<repo>/palmux.log`).
 - **`--new-token`** rotates the secret, invalidating every existing browser session, then exits.
 - **`--print-config`** resolves flags, env and `config.json` and prints the result — the fastest
   way to find out why a setting is not taking effect.
-- **`--version`** prints `<package version>+<git sha>`. Quote it in bug reports; it is the only
+- **`--version`** prints `<package version>+<git sha>` (a bundle prints the bare version;
+  `./bin/palmux version` prints the command's). Quote it in bug reports; it is the only
   thing that says which build you are actually running.
 
 ```sh
@@ -480,9 +542,10 @@ server with `--no-auth`.
 yarn test        # vitest across all packages
 yarn typecheck   # tsc --noEmit across all packages
 yarn lint        # oxlint
+yarn test:native # cargo test, for the PTY host
 ```
 
-There is no CI in this repository; those three are the gates.
+There is no CI in this repository; those are the gates.
 
 ## Mobile usage
 
@@ -502,10 +565,10 @@ turns on the on-screen affordances:
 - **Long-press to select + Copy** — long-press starts a selection; a **Copy** action writes
   it to the clipboard (with an `execCommand` fallback where the Clipboard API is unavailable).
 - **File upload** — paste an image (Ctrl+Shift+V), drag **any** file onto the terminal, or use
-  the ⬆ button (top bar on desktop, drawer footer on mobile). The file is saved to a temp path
+  the ⬆ button (side rail on desktop, drawer footer on mobile). The file is saved to a temp path
   on the server and that absolute path is typed into the shell — hand it straight to a CLI (e.g.
   Claude Code) or press Enter. Capped by `maxUploadBytes` (50 MB default).
-- **File download** — the ⬇ button (top bar on desktop, drawer footer on mobile) pulls files
+- **File download** — the ⬇ button (side rail on desktop, drawer footer on mobile) pulls files
   OFF the server: give it an absolute path for a single file, a glob (`/home/user/notes/*.md`),
   or a directory (a leading `~/` is the server's `$HOME`) — globs and directories arrive as one `.zip` (built in-process, no extra
   tools). Also works as a plain URL: `GET /download?path=<path-or-glob>` (cookie-gated like
@@ -534,7 +597,8 @@ bugs against an authed WebSocket app are worse than a network-fresh load.
 ## The palmux CLI
 
 `scripts/palmux` drives the palmux window your shell is shown in. Put it on your PATH once, from
-the checkout: `ln -s "$PWD/scripts/palmux" ~/.local/bin/palmux`.
+the checkout: `ln -s "$PWD/scripts/palmux" ~/.local/bin/palmux`. `yarn build:cli` is optional and makes it
+start faster; after a source change it falls back to the sources until you build again.
 
 | Command | What it does |
 |---|---|
@@ -545,6 +609,10 @@ the checkout: `ln -s "$PWD/scripts/palmux" ~/.local/bin/palmux`.
 | `palmux git` | The window adds the git work tree your shell is in to Source Control (from any folder inside it), makes it the active project and opens Source Control. |
 | `palmux comments` | Prints the work tree's review comments to standard output, as the markdown Copy comments produces. |
 | `palmux status` | Prints this checkout's version, the server's version and address, and which palmux terminal and window your shell is in. |
+| `palmux notify <working\|waiting\|done\|none> [--message <text>]` | Puts a mark on the terminal's tab, or takes it back with `none`. |
+| `palmux hooks install` | Lets Claude Code report by itself. `palmux hooks print` shows what it would add. |
+| `palmux skill` | Prints how an agent uses palmux. |
+| `palmux mcp` | The MCP server for agents, on standard input and output. |
 
 - **Paths** are read the way the shell reads them: relative paths from the current directory,
   `~/` is your home. `~user` is not expanded.
@@ -578,12 +646,46 @@ the checkout: `ln -s "$PWD/scripts/palmux" ~/.local/bin/palmux`.
 - **A path that starts with `-`** goes after `--`: `palmux open -- -notes.md`.
 - A server started before a command existed answers that it predates it: restart the server.
 
+## Agents
+
+palmux shows what a coding agent in a terminal is doing. The tab, the sidebar and the phone's drawer
+carry a mark: yellow for **waiting**, green for **done**, the accent colour for a bell. Looking at the
+terminal clears it.
+
+```sh
+palmux hooks install     # Claude Code: once per machine
+```
+
+It adds one command to six events in `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`), keeps the rest
+of the file and saves a copy as `settings.json.palmux-bak`. Claude Code sessions you start afterwards report. For any
+other program, run `palmux notify waiting` or `palmux notify done`; a bell and the usual terminal
+notification sequences (OSC 9, OSC 777) count too.
+
+**Chat view.** `Ctrl+Alt+A`, or **Show as chat** in the tab menu, shows a terminal that runs Claude Code
+as a conversation with a field to write in. What you send is typed into the same session, so you can
+go back to the terminal at any time. palmux calls no model API. Sending needs the hooks; without them
+a session can only be read. Text you have not sent stays with its conversation, also after `/clear`.
+After a palmux restart you can send again once Claude Code has reported its next event.
+
+**Let an agent use palmux.** Either of these teaches it the commands above:
+
+```sh
+claude mcp add palmux -- palmux mcp      # tools: open_file, open_web, download, add_git_project,
+                                         #        review_comments, status, notify
+palmux skill                             # the same as text, for an agent with a shell
+```
+
+You can also give an agent the address `http://localhost:44040/palmux-skill-and-mcp.txt`. It needs no
+login and says nothing about your machine.
+
 ## Images in the terminal
 
-palmux renders **SIXEL** and **iTerm2 inline images** — real pixels on the GPU canvas, not
+palmux renders **Kitty graphics**, **SIXEL** and **iTerm2 inline images** — real pixels on the GPU canvas, not
 unicode blocks. On by default; *Settings → Terminal → Inline images* turns it off.
 
 ```bash
+chafa -f kitty photo.png    # Kitty graphics, outside tmux
+chafa -f kitty --passthrough tmux photo.png    # Kitty graphics, inside tmux
 timg -ps photo.png          # sixel
 chafa -f sixel photo.png    # sixel
 imgcat photo.png            # iTerm2 protocol
@@ -594,7 +696,17 @@ reply is `CSI ?62;4;9;22c`, and it answers XTSMGRAPHICS), but `timg` 1.5.2 and `
 don't ask — they pick a protocol from a built-in table of terminal *names*. timg's own man page
 recommends `alias timg='timg -ps'`.
 
-**Inside tmux it works**, and tmux does use the DA1 answer, but it asks **once, when a client
+**Kitty graphics inside tmux** need one line in `~/.tmux.conf`, because tmux drops the sequences
+otherwise:
+
+```tmux
+set -g allow-passthrough on
+```
+
+The program has to wrap them for tmux too. chafa does that by itself only when `TERM` starts with
+`screen`, so give it `--passthrough tmux` as above.
+
+**SIXEL inside tmux works** without it. tmux uses the DA1 answer, but it asks **once, when a client
 attaches**. A tmux client that attached before you upgraded palmux still thinks the terminal has
 no sixel and draws a `SIXEL IMAGE (81x23)` box of `+` characters instead of the picture. Fix:
 
@@ -631,11 +743,11 @@ Known limits:
 
 - **`timg -pi` (iTerm2) draws nothing.** The renderer requires a `size=` field in the
   `OSC 1337;File=` header; timg omits it. `imgcat` sends it and works. Use `-ps` with timg.
-- **No Kitty graphics protocol.** It only exists in an xterm.js beta line two major versions
-  ahead; the iTerm2 protocol covers the same clients.
+- **A Kitty image must be sent, not named.** A program that asks palmux to read a file on the host
+  (`t=f`) is refused.
 - **Animation and video are a bad idea.** Every frame crosses the WebSocket as raw pixel data.
-- Memory is capped per pane — on mobile at 2048×2048 per image and a 32 MB cache, on desktop at
-  4096×4096 and 128 MB. Images beyond the cap are dropped; evicted ones leave a placeholder.
+- Memory is capped per pane — on mobile at 2.4 megapixels per image and at most 30 MB in all, on
+  desktop at 4096×4096 and 128 MB per store. Images beyond the cap are dropped; evicted ones leave a placeholder.
 
 ## Customizing the extra-keys toolbar
 
@@ -687,30 +799,31 @@ Yarn 4 workspaces monorepo (`node-modules` linker):
 ```
 packages/
 ├── shared/   wire protocol as plain-TS discriminated unions (no codegen)
-├── server/   Fastify static host + ws upgrade + node-pty, token-cookie auth, config persistence
+├── server/   Fastify static host + ws upgrade + PTY host client (node-pty without it), token-cookie auth, config persistence
 └── client/   React + Vite + @xterm/xterm 6 (webgl/fit/search/web-links/clipboard/unicode11)
+native/
+└── pty-host/ the PTY host, a Rust binary that owns the shells
 ```
 
 ### Workspaces
 
-The URL path is the workspace: `/0`, `/1`, `/2`, … (bare `/` is `0`), and `/new` redirects to
-the lowest free number — bookmark it to always land in a fresh session. Each number is its own
-persistent shell on the server — close the tab, come back later, and the session is intact with
-its recent scrollback replayed (vscode `serve-web` semantics). Terminal shells live in the server
-process's memory: they survive any number of client disconnects, but a server restart ends them
-(that's what `tmux` inside a session is for).
+palmux lives at one address, `/`. Each browser window remembers which tab it shows, so two windows can
+show two tabs, and `/new` opens a new terminal. Each terminal is its own persistent shell on the
+server: close the browser tab, come back later, and the shell is intact with its recent scrollback
+replayed. With the PTY host the shells also survive a server restart (see
+[Restarts and your shells](#restarts-and-your-shells)).
 
 #### Chrome-style tabs & tab kinds
 
-The top bar is a browser-style tab strip. Click a tab to switch, click its ✕ to close (terminals
+Each pane has a browser-style tab strip. Click a tab to switch, click its ✕ to close (terminals
 confirm first — you land on the closed tab's **left strip neighbor**, else the right one, and
 the New-tab page appears as real content when nothing is left), `+` opens the **new-tab
-popover** (anchored, non-blocking — the terminal stays visible; any outside click dismisses it). Any tab can be **renamed** (double-click, or
-right-click → Rename; long-press a drawer row on mobile) and given one of **12 theme-aware accent
+chooser** in the side panel, beside the terminal. Any tab can be **renamed** (double-click, or
+right-click → Rename; long-press a drawer row on mobile) and given one of **15 theme-aware
 colors** (right-click menu / mobile sheet) — the same color name renders in whatever theme is
 active. Names and colors are persisted server-side and synced to every device.
 
-The selected **color theme skins the whole app** — topbar, tabs, panels, drawer, and controls all
+The selected **color theme skins the whole app** — tabs, panels, drawer, and controls all
 follow the terminal palette, not just the xterm canvas — and the built-ins include **light themes**
 (Catppuccin Latte, GitHub Light, Solarized Light) with matching `color-scheme`. Pick it in Settings;
 it applies before first paint (no flash) and live on change.
@@ -730,26 +843,37 @@ A tab has a **kind**:
   open one), saves on Ctrl+S and on idle. `GET`/`PUT /pane-file?tab=<id>` back it.
 
 Non-terminal tabs and every tab's name/color persist to `~/.config/palmux/tabs.json`, so they
-survive a server restart (a terminal slot keeps its name/color and respawns a fresh shell on next
-attach; its process is not resurrected).
+survive a server restart.
+
+On the desktop a **sidebar** down the left edge lists every tab under its group, whatever pane it is
+in, and counts the terminals that wait or have finished. `Ctrl+Alt+B` shows and hides it.
+
+#### Files: Markdown, HTML and going to a file
+
+- **A `.md` file's Read view is an editor.** Type into the formatted text; the parts you do not touch
+  keep their exact source, and Edit shows the same buffer as source. A file that formatted editing would
+  change opens as source and says so. `mermaid` blocks are drawn as diagrams.
+- **A `.html` file has a Read view** that runs its own scripts and styles and loads nothing from the
+  network.
+- **`Ctrl+Alt+P`** goes to a file of the active Source Control project by name.
+- **A web tab** has a phone button that shows the page 390px wide.
 
 #### Rearrange tabs (drag to reorder)
 
 Drag a tab along the strip to move it, Chrome-style — an accent bar marks the insertion point.
-Display order is **decoupled from tab id**: `/0 /1 /2` URLs are stable identities and never change;
+Display order is **decoupled from tab id**;
 the order is a separate property, **server-authoritative** (shared live across every connected
 device) and persisted via `tabs.json`'s array order, so it survives restarts. New tabs always
-append at the end — a recycled low id never teleports into the middle of the strip. Split-member
-tabs move like any other (the pairing follows the tab). Dropping a tab on the strip only reorders;
-un-splitting is the per-slot **⏏ eject**.
+append at the end — a recycled low id never teleports into the middle of the strip. Dropping a
+tab of another pane on a strip moves it into that pane.
 
 #### Group tabs (Chrome-like)
 
 Right-click a tab → **New group from this tab** (or **Add to _group_**) to cluster related tabs
 behind a colored **chip**. Grouped tabs are always kept **contiguous** in the strip — the server
 pulls members together and keeps them together through any reorder. A group has its **own name and
-color, independent of each tab's**: a member shows _both_ — its own accent as the top stripe and the
-group color as an underline + faint wash. The group model is **server-authoritative** and shared
+color, independent of each tab's**: a member shows _both_ — its own color as a bar on its left edge
+and the group's as a frame around the whole group. The group model is **server-authoritative** and shared
 across every connected device; it persists across restarts (per-tab `groupId` in `tabs.json` plus a
 `groups.json` sidecar, both additive so an older build still loads).
 
@@ -766,27 +890,18 @@ toast. Landing on a collapsed member by any route (back/forward, a split re-tile
 were on) **auto-expands** the group. On mobile the same groups appear as tappable headers in the
 sessions drawer.
 
-#### Split view (desktop)
+#### Panes (desktop)
 
-See two tabs at once — any pairing, including **two terminals** or an editor beside a shell.
-Right-click a tab → **Split right / Split down**, or **drag a tab to a screen edge**.
+Drag a tab to the edge of a pane to open a new pane there, or onto a pane's middle or its strip to move
+it. Right-click a tab → **Split right / Split down** does the same from the menu. Every pane has its own
+tab strip and `+`, closes with its last tab, and its borders drag to resize. A tab is in exactly one
+pane. The layout is remembered per window; the mobile layer always shows a single tab.
 
-The split is a stable **pairing of exactly two tabs**, shown only while the active tab is one of
-them (Chrome-tab-group style): selecting any other tab — or creating a new one with **+** — shows
-it **full-width**, and the pairing re-tiles when you return to a member. Both members carry a
-**◧/◨ badge** in the strip; the lit badge is the focused slot. Replacing a slot's content is an
-explicit gesture: **drag a tab onto a slot**. Each slot has an **⏏ eject** control that removes it
-(the other tab goes full-width; nothing is closed). Drag the divider to resize (each slot 15–85%),
-**⬍/⬌** flips orientation. Click a slot to
-focus it (the focused slot drives the URL and the keyboard). The layout is remembered per device.
-Split is **desktop-only** — the mobile layer always shows a single tab.
+#### Open in a new window
 
-#### Pop out to a window
-
-Right-click a tab → **Open in new window** to pop it into a separate browser window on the same
-session. Because a session is a server-side PTY, both windows **mirror the live shell** (like
-`tmux attach` from two places), sized smallest-window-wins so neither renders wrapped garbage. The
-popped window is chrome-less with a **⇱ return to main** button; closing it never ends the session.
+Right-click a tab → **Open in new window** to move it into a window of its own, with panes and strips like
+the main one. Tabs drag between windows. Close the window and its tabs come back to the main one, still
+running.
 
 ### Wire protocol
 
@@ -795,8 +910,9 @@ A single WebSocket carries two kinds of frames:
 - **Binary frames** are **raw PTY bytes** — client keystrokes server-bound, terminal output
   client-bound. No framing, no protocol overhead.
 - **Text frames** are JSON control messages defined in `packages/shared`:
-  - **Server → client:** `ready`, `settings`, `extraKeys`, `sessions`, `snapshot`, `fonts`, `exit`
-  - **Client → server:** `resize`, `settings`, `extraKeys`, `kill`
+  - **Server → client:** `ready`, `settings`, `extraKeys`, `sessions`, `snapshot`, `fonts`, `exit`, …
+  - **Client → server:** `resize`, `settings`, `extraKeys`, `kill`, `createTab`, `viewing`, …
+  - `packages/shared/src/protocol.ts` has the full list.
 
 The WebSocket upgrade carries the workspace id (`/ws?session=2`); the server keeps one PTY per
 id in a registry and replays a 512 KB output ring buffer to (re)connecting clients. The same
@@ -828,8 +944,8 @@ behind your own authenticating reverse proxy / tunnel for anything beyond local 
 
 - **A real shell**, one PTY per tab, surviving browser reloads and reconnects on a
   512 KB replay ring.
-- **Tabs, groups and splits** — Chrome-like strip with drag-reorder, colours, and
-  desktop split view. Non-terminal tabs too: a file explorer, a Monaco editor, a
+- **Tabs, groups and panes** — Chrome-like strip with drag-reorder, colours, a
+  sidebar, and desktop panes. Non-terminal tabs too: a file explorer, a Monaco editor, a
   markdown viewer, and framed web pages.
 - **A mobile layer that is the point** — Termux-style extra-keys bar with sticky
   modifiers, pinch-zoom, swipe-scroll into `tmux`, native text selection, and a
@@ -841,17 +957,22 @@ behind your own authenticating reverse proxy / tunnel for anything beyond local 
   Reviewed moves on to the next file in the same tab; the Open review button on a
   group header shows the whole group as one continuous diff.
 - **Alt+Z** toggles word wrap in the editor and the diff review.
-- **Inline images** — SIXEL and iTerm2 IIP, drawn over the WebGL canvas.
+- **Agents you can follow** — a mark on the tab when one waits or finishes, a push to
+  your phone, and a chat view of a Claude Code session.
+- **Inline images** — Kitty graphics, SIXEL and iTerm2 IIP, drawn over the WebGL canvas.
 - **Themes that leave the browser** — pick one and palmux regenerates your shell
   prompt, `tmux` bar and `git-delta` colours from the same palette.
-- **Survives a restart** — terminals come back in their working directory with the
-  foreground command typed back in; `tmux` sessions reattach because `tmux`'s own
-  server outlives palmux.
+- **Survives a restart** — with the PTY host the shells keep running. After a reboot, or
+  without it, terminals come back in their working directory with the foreground
+  command typed back in.
 
 ## License
 
-[MIT](./LICENSE) for palmux's own code. Two sets of bundled assets keep their
+[MIT](./LICENSE) for palmux's own code. Three bundled parts keep their
 upstream terms:
+
+- **Terminal images** — the source of `@xterm/addon-image` with Orca's Kitty placeholder patch,
+  both MIT. Origin and licences at `packages/client/src/terminal/vendor/addon-image/VENDOR.md`.
 
 - **File icons** — the [Material Icon Theme](https://github.com/PKief/vscode-material-icon-theme),
   MIT. Licence at `packages/client/public/file-icons/LICENSE.txt`.

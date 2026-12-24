@@ -5,11 +5,12 @@
 // under test; only the socket is a fake that this test speaks for. The same harness holds what a
 // session switch must forget with the reset: the old session's OSC 8 links and OSC 133 output range.
 import { act, cleanup, render } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerMessage } from '@palmux/shared';
 import type { Terminal } from '@xterm/xterm';
 import { DEFAULTS } from '../settings/settings';
 import { createSplitRegistry } from '../session/SplitFocusContext';
+import { loadImageModule } from './image-module';
 import { TerminalPane } from './TerminalPane';
 import { resetTabFocus } from '../session/tab-focus';
 
@@ -46,8 +47,10 @@ vi.mock('../lib/ws', () => ({
       this.messageHandlers.push(h);
     }
     onOpen() {}
+    onClose() {}
     connect() {}
     stopReconnect() {}
+    retire() {}
     destroy() {}
     sendResize() {}
     sendInput(d: string) {
@@ -130,6 +133,7 @@ const row = (y = 0) => term!.buffer.active.getLine(y)!.translateToString(true);
 const writeText = vi.fn<(text: string) => Promise<void>>();
 const copies = () => writeText.mock.calls.map(([text]) => text);
 
+beforeAll(loadImageModule);
 beforeEach(() => {
   sockets.length = 0;
   term = null;
@@ -245,13 +249,10 @@ describe('an OSC 52 copy and the replay of the ring', () => {
     expect(term!.modes.bracketedPasteMode).toBe(true);
   });
 
-  it('renders a replay with no OSC 52 as before and releases the input gate when it is parsed', async () => {
+  it('renders a replay with no OSC 52 as before and leaves the input open when it is parsed', async () => {
     render(view('0'));
     const socket = socketFor('0');
     replay(socket, 'plain \x1b[1mbold\x1b[0m');
-    // Typed while the replay is still queued: it is the replay's own answers that are dropped.
-    act(() => term!.input('too early', true));
-    expect(socket.inputs).toEqual([]);
     await parsed();
     expect(row()).toBe('plain bold');
     act(() => term!.input('after', true));

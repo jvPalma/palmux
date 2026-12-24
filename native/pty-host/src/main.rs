@@ -1195,7 +1195,7 @@ mod coordinator_tests {
         host.close_sessions().await;
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_welcome_larger_than_the_high_mark_completes_while_every_session_prints() {
         const SESSIONS: usize = 12;
         const RING: usize = MIB / 2;

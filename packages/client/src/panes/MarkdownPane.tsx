@@ -16,7 +16,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import type { TabMeta } from '@palmux/shared';
-import { renderMarkdown } from './markdown-render';
+import { renderDiagrams, renderMarkdown } from './markdown-render';
 import { Icon } from '../ui/icons';
 import { useMarkdownFontPx } from '../settings/markdown-font-size';
 import { MarkdownFontStepper } from './MarkdownFontStepper';
@@ -60,6 +60,11 @@ interface MarkdownPaneProps {
    * re-rendered, in place, when it changed.
    */
   fileEtags?: boolean | undefined;
+  /**
+   * The document's text, for a host that holds it (the unsaved buffer of a file tab). Nothing is
+   * fetched or watched then: this text is the document, and a new one is drawn in its place.
+   */
+  source?: string | undefined;
 }
 
 const baseName = (p: string): string => p.split('/').pop() ?? p;
@@ -73,6 +78,7 @@ export const MarkdownPane = ({
   onFocusPane,
   visible = true,
   fileEtags = false,
+  source,
 }: MarkdownPaneProps) => {
   const path = tab.url;
   const [browsing, setBrowsing] = useState(path === undefined);
@@ -105,9 +111,30 @@ export const MarkdownPane = ({
     setBrowsing(path === undefined);
   }
 
+  const given = source !== undefined;
+  useEffect(() => {
+    if (source === undefined) return;
+    let stale = false;
+    void (async () => {
+      try {
+        const rendered = await renderMarkdown(source, path);
+        if (stale) return;
+        setHtml(rendered);
+        setStatus('ready');
+      } catch (err) {
+        if (stale) return;
+        setError(err instanceof Error ? err.message : String(err));
+        setStatus('error');
+      }
+    })();
+    return () => {
+      stale = true;
+    };
+  }, [source, path]);
+
   // Document view: fetch + render, newest request wins.
   useEffect(() => {
-    if (path === undefined || browsing) return;
+    if (path === undefined || browsing || given) return;
     let stale = false;
     setStatus('loading');
     void (async () => {
@@ -130,7 +157,7 @@ export const MarkdownPane = ({
     return () => {
       stale = true;
     };
-  }, [path, browsing, nonce]);
+  }, [path, browsing, nonce, given]);
 
   // Follow the file on disk. A check is a conditional fetch and a 304 changes nothing; a new version
   // is re-rendered into the document that is already on screen, with no loading state, so the
@@ -139,7 +166,7 @@ export const MarkdownPane = ({
   // document the tab shows NOW is asked about: in the render where the tab moves to another path the
   // record is still the old one's, until the new path loads.
   useFileWatch(
-    fileEtags && visible && !browsing && path !== undefined && status === 'ready',
+    fileEtags && visible && !browsing && !given && path !== undefined && status === 'ready',
     async (signal) => {
       const from = shownRef.current;
       if (!from || from.path !== path) return;
@@ -236,6 +263,16 @@ export const MarkdownPane = ({
     return () => {
       stale = true;
     };
+  }, [html]);
+
+  // The same for its diagrams, and a document with none loads nothing for them either.
+  useEffect(() => {
+    const host = bodyRef.current;
+    if (!host?.querySelector('code.language-mermaid')) return;
+    const ended = new AbortController();
+    // A chunk that does not load (a deploy replaced it) leaves the diagrams' source to read.
+    renderDiagrams(host, ended.signal).catch(() => undefined);
+    return () => ended.abort();
   }, [html]);
 
   return (

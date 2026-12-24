@@ -29,7 +29,7 @@ export function resolveRelative(fromFile: string, rel: string): string {
 /** marked percent-encodes link/image targets; decode once so paths reach the
  *  server as real filenames (café.png, "my notes.md") instead of double-encoded
  *  404s. Malformed sequences pass through untouched. */
-function decodeTarget(raw: string): string {
+export function decodeTarget(raw: string): string {
   try {
     return decodeURIComponent(raw);
   } catch {
@@ -37,9 +37,9 @@ function decodeTarget(raw: string): string {
   }
 }
 
-const isExternal = (href: string): boolean => /^https?:\/\//i.test(href);
-const isAnchor = (href: string): boolean => href.startsWith('#');
-const isMd = (p: string): boolean => /\.(md|markdown|mdx)$/i.test(p.split('#')[0] ?? '');
+export const isExternal = (href: string): boolean => /^https?:\/\//i.test(href);
+export const isAnchor = (href: string): boolean => href.startsWith('#');
+export const isMd = (p: string): boolean => /\.(md|markdown|mdx)$/i.test(p.split('#')[0] ?? '');
 
 export const MD_FILE_URL = (path: string): string => `/md-file?path=${encodeURIComponent(path)}`;
 
@@ -144,4 +144,37 @@ export async function renderMarkdown(text: string, currentPath?: string): Promis
   }
 
   return tpl.innerHTML;
+}
+
+/**
+ * Draw the diagrams of a rendered document, each above its source, which stays in the page: hidden once
+ * it is drawn, shown with the reason when it cannot be. Until `signal` aborts they are drawn anew when
+ * the theme changes. Apart from `renderMarkdown` because it takes a page to measure in and a chunk that
+ * only a document with a diagram may load, and prose that is not a document (an agent's message) loads
+ * nothing.
+ */
+export async function renderDiagrams(root: HTMLElement, signal: AbortSignal): Promise<void> {
+  const sources = [...root.querySelectorAll<HTMLElement>('pre > code.language-mermaid')];
+  if (sources.length === 0) return;
+  const { onDiagramTheme, renderMermaid, showDiagram } = await import('./mermaid');
+  if (signal.aborted) return;
+  const boxes = sources.map(({ parentElement: pre }) => {
+    const box = document.createElement('div');
+    box.className = 'md-diagram';
+    pre?.before(box);
+    return box;
+  });
+  const draw = () =>
+    Promise.all(
+      sources.map(async (code, i) => {
+        const [box, pre] = [boxes[i], code.parentElement];
+        const diagram = await renderMermaid(code.textContent ?? '');
+        if (box && pre && !signal.aborted) pre.hidden = showDiagram(box, diagram);
+      }),
+    );
+  signal.addEventListener(
+    'abort',
+    onDiagramTheme(() => void draw()),
+  );
+  await draw();
 }

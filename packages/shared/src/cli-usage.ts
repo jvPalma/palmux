@@ -110,11 +110,13 @@ hooks.`,
 ];
 
 function renderEntry({ forms, about, exits }: CliUsage): string {
-  const lines = [...about.split('\n'), ...(exits === USUAL_EXITS ? [] : [`Exit status: ${exits}.`])];
-  return [
-    ...forms.map((form) => `  palmux ${form}`),
-    ...lines.map((line) => `      ${line}`),
-  ].join('\n');
+  const lines = [
+    ...about.split('\n'),
+    ...(exits === USUAL_EXITS ? [] : [`Exit status: ${exits}.`]),
+  ];
+  return [...forms.map((form) => `  palmux ${form}`), ...lines.map((line) => `      ${line}`)].join(
+    '\n',
+  );
 }
 
 /** The text of `palmux --help`. */

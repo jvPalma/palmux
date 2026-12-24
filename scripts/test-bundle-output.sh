@@ -12,8 +12,9 @@ fail() { echo "test-bundle-output: $*" >&2; exit 1; }
 
 fake="$root/repo"
 mkdir -p "$fake/scripts" "$fake/native" "$fake/packages/client/public" \
-  "$fake/packages/server/src" "$root/stubs"
-cp -- "$REPO/scripts/bundle.mjs" "$fake/scripts/"
+  "$fake/packages/server/src" "$fake/packages/shared/src" "$root/stubs"
+cp -- "$REPO/scripts/bundle.mjs" "$REPO/scripts/build-cli.mjs" "$fake/scripts/"
+cp -- "$REPO/packages/shared/src/cli-usage.ts" "$fake/packages/shared/src/"
 ln -s -- "$REPO/node_modules" "$fake/node_modules"
 printf '{"type":"module","version":"9.8.7"}\n' > "$fake/package.json"
 # fonts.ts has this shape in the real server, and esbuild does not follow it.
@@ -24,7 +25,13 @@ TS
 cat > "$fake/packages/server/src/index.ts" <<'TS'
 import { fontkit } from './fonts';
 console.log(typeof fontkit.openSync === 'function' ? __PALMUX_VERSION__ : 'no fontkit');
+console.log(['server', ...process.argv.slice(2)].join('|'));
 TS
+cat > "$fake/packages/server/src/palmux-cli-main.ts" <<'TS'
+if (process.argv[2] === 'mcp') await import('./palmux-mcp');
+else console.log(['cli', __PALMUX_VERSION__, ...process.argv.slice(2)].join('|'));
+TS
+echo 'console.log("mcp");' > "$fake/packages/server/src/palmux-mcp.ts"
 
 cat > "$root/stubs/yarn" <<'SH'
 #!/bin/sh
@@ -112,8 +119,29 @@ for run in first second; do
   [[ -f $root/g/out/client/index.html ]] || fail "$run run: no client in the bundle"
   [[ ! -e $root/g/out/client/.palmux-bundle ]] || fail "$run run: marker in the served client"
 done
-# Outside the checkout there is no node_modules to fall back on.
-[[ $(cd "$root" && g/out/palmux --version) == 9.8.7 ]] || fail "the unpacked bundle does not run"
+# Outside the checkout there is no node_modules to fall back on. A command goes to the CLI,
+# through a link too, and anything else to the server.
+ln -s -- "$root/g/out/palmux" "$root/linked"
+# launches <what it prints last> <args...>
+launches() {
+  local said
+  said=$(cd "$root" && ./linked "${@:2}" 2>&1) || fail "the bundle fails with ${*:2}: $said"
+  [[ ${said##*$'\n'} == "$1" ]] || fail "${*:2} ran $said"
+}
+[[ $(cd "$root" && g/out/palmux --port 1) == $'9.8.7\nserver|--port|1' ]] || fail "the server does not run"
+launches server
+launches 'server|' ''
+launches 'server|stat' stat
+launches 'server|.*' '.*'
+launches 'server|--port|status' --port status
+launches 'cli|9.8.7|open|a b.ts|' open 'a b.ts' ''
+launches mcp mcp
+for word in download open wait web git comments status notify agent-hook hooks skill \
+  -v version -h --help help; do
+  launches "cli|9.8.7|$word" "$word"
+done
+# The server's own: the updater of a 1.x install reads it through this launcher.
+launches 'server|--version' --version
 
 # The default outputs need no marker and get none. The committed bin/ has none.
 precious "$fake/bin"

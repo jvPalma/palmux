@@ -129,6 +129,15 @@ describe('GET /file-raw', () => {
     expect((await get('/file-image', proto)).statusCode).toBe(400);
   });
 
+  // A page would run its script in the app's own origin, which reaches the shell.
+  it('refuses a .html file', async () => {
+    const f = join(tmp(), 'page.html');
+    writeFileSync(f, '<script>1</script>');
+    const res = await get('/file-raw', f);
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: 'not a viewable file' });
+  });
+
   it('answers 404, 400 and 400 for a missing file, a relative path and a directory', async () => {
     const d = tmp();
     expect((await get('/file-raw', join(d, 'gone.pdf'))).statusCode).toBe(404);

@@ -1,0 +1,283 @@
+/* ── The agent chat view ──────────────────────────────────────────────────────
+ *
+ * The transcript of a Claude Code session over the terminal it runs in, with a composer under it on
+ * a desktop and in the extra-keys bar's slot on a phone (`.composer-bar`).
+ *
+ * Only the theme tokens and the size scale; scale.test.ts reads this file with the others.
+ */
+
+/* The host's box, filled; the terminal is under it and must not show through. */
+.chat {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  background: var(--t-base);
+  color: var(--t-text);
+}
+
+.chat-session-title,
+.chat-session-picker {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.chat-session-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* What stands where the messages would be. */
+.chat-message {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-3);
+  padding: var(--sp-4);
+  color: var(--t-subtext);
+  font-size: var(--fs-3);
+  text-align: center;
+}
+
+/* ── Messages ────────────────────────────────────────────────────────────── */
+
+.chat-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  /* MessageList.tsx keeps the reader's place itself, and two corrections for one change fight. */
+  overflow-anchor: none;
+}
+
+/* The rows' real height, and react-window's estimate of it out of the way (see `Extent`). */
+.chat-extent {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.chat-list > [aria-hidden='true']:not(.chat-extent) {
+  display: none;
+}
+
+/* The space between rows is padding: a margin is no part of the height the list measures. */
+.chat-row {
+  box-sizing: border-box;
+  display: flow-root;
+  padding: var(--sp-1) var(--sp-3);
+  font-size: var(--fs-3);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* The markdown viewer's reading column. */
+.chat-row > * {
+  max-width: 820px;
+  margin-inline: auto;
+}
+
+.chat-plain {
+  white-space: pre-wrap;
+}
+
+.chat-said {
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--t-surface);
+  border-radius: var(--r-3);
+}
+
+.chat-reply.md-body {
+  padding: 0;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.chat-reply.md-body > :last-child {
+  margin-bottom: 0;
+}
+
+.chat-skipped {
+  color: var(--t-subtext);
+  font-size: var(--fs-2);
+}
+
+/* No glide: the list measures a row again for every height it passes through. */
+.chat-tool .ui-collapsible-track,
+.chat-tool .ui-collapsible-inner {
+  transition: none;
+}
+
+/* A closed call still holds its input and result, which can be long: not laid out until opened. */
+.chat-tool[data-state='closed'] .chat-tool-body {
+  content-visibility: hidden;
+}
+
+.chat-tool-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-tool-name {
+  color: var(--t-text);
+}
+
+.chat-tool-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-1) 0;
+}
+
+.chat-pre {
+  margin: 0;
+  max-height: 40vh;
+  overflow: auto;
+  padding: var(--sp-2);
+  background: var(--t-mantle);
+  border: 1px solid var(--t-surface);
+  border-radius: var(--r-2);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--fs-2);
+  white-space: pre-wrap;
+}
+
+.chat-pre[data-error='true'] {
+  border-left: 2px solid var(--tab-c-red);
+}
+
+/* ── Claude waits for an answer ──────────────────────────────────────────── */
+
+.chat-waiting {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--t-mantle);
+  border-top: 1px solid var(--t-accent);
+}
+
+/* The message has a line of its own, over the keys. */
+.chat-waiting-message {
+  flex: 1 0 100%;
+  margin: 0;
+  max-height: 20vh;
+  overflow-y: auto;
+  font-size: var(--fs-3);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* A line about the conversation as a whole, between the messages and the composer. */
+.chat-aside {
+  flex: 0 0 auto;
+  padding: var(--sp-2) var(--sp-3);
+}
+
+/* ── Composer ────────────────────────────────────────────────────────────── */
+
+.chat-composer {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--t-mantle);
+  border-top: 1px solid var(--t-surface);
+}
+
+.chat-composer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+}
+
+.chat-input {
+  box-sizing: border-box;
+  width: 100%;
+  /* As tall as its text, up to a part of the screen; a browser without it keeps `rows`. */
+  field-sizing: content;
+  max-height: 30vh;
+  padding: var(--sp-1) var(--sp-2);
+  background: var(--t-base);
+  border: 1px solid var(--t-surface);
+  border-radius: var(--r-2);
+  color: var(--t-text);
+  font: inherit;
+  font-size: var(--fs-3);
+  line-height: 1.5;
+  resize: none;
+}
+
+.chat-input::placeholder {
+  color: var(--t-subtext);
+}
+
+.chat-input:focus-visible {
+  outline: 2px solid var(--t-accent);
+  outline-offset: -1px;
+}
+
+.chat-note {
+  margin: 0;
+  color: var(--t-subtext);
+  font-size: var(--fs-2);
+  line-height: 1.5;
+}
+
+.chat-note code {
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.chat-note-error {
+  color: var(--t-text);
+  border-left: 2px solid var(--tab-c-red);
+  padding-left: var(--sp-2);
+}
+
+/* ── Composer bar (phone) ────────────────────────────────────────────────── */
+
+/* The review bar's box (mobile/review-bar.css): one key row, over the safe area. */
+.composer-bar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px var(--sp-2) calc(2px + env(safe-area-inset-bottom, 0px));
+  background: var(--t-mantle);
+  border-top: 1px solid var(--t-surface);
+  /* The bar reads horizontal swipes itself: the browser must not scroll or navigate from one. */
+  touch-action: none;
+}
+
+.composer-bar-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--sp-1);
+}
+
+.composer-bar .chat-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  /* One line is as tall as the buttons beside it. */
+  min-height: calc(var(--ctl-h) - var(--sp-1));
+  /* A long message scrolls under the finger; sideways is still the bar's. */
+  touch-action: pan-y;
+}
+
+/* A disabled control swallows the press in some browsers, and a swipe that begins on one (Send,
+   while there is nothing to send) has to open the drawer all the same. */
+.composer-bar :disabled {
+  pointer-events: none;
+}

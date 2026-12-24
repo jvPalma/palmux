@@ -43,6 +43,11 @@ describe('editorKeyAction', () => {
     expect(editorKeyAction('f', mods({ ctrl: true }))).toEqual({ kind: 'command', id: 'actions.find' });
   });
 
+  it('asks for bold and italic by name, which only a text with a format can answer', () => {
+    expect(editorKeyAction('b', mods({ ctrl: true }))).toEqual({ kind: 'mark', mark: 'bold' });
+    expect(editorKeyAction('i', mods({ ctrl: true }))).toEqual({ kind: 'mark', mark: 'italic' });
+  });
+
   // A control code has no editor meaning, and typing a literal ^R into a file is
   // never what the press meant — so it does nothing rather than something wrong.
   it('drops a Ctrl-combination with no editor meaning', () => {

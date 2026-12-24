@@ -4,9 +4,12 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
-import type { FastifyInstance } from 'fastify';
-import type { CliResultEntry, ScmCommentInput, ServerMessage } from '@palmux/shared';
+import Fastify, { type FastifyInstance } from 'fastify';
+import type { CliResultEntry, ScmCommentInput, ServerMessage, TabMeta } from '@palmux/shared';
+import { createAgentSessions } from './agent-sessions';
 import { DEFAULT_APP_CONFIG, type AppConfig } from './app-config';
+import { createAttention, type AttentionChange } from './attention';
+import { registerCliRoutes } from './cli-api';
 import type { PtyHostClient } from './pty-host-client';
 import { localPtyHost } from './pty-host-local';
 import { createComment } from './scm-comments';
@@ -61,7 +64,8 @@ afterAll(async () => {
 /** Attach a data socket to terminal `id`, collecting its text frames, once `ready` arrives. */
 function attach(id: string): Promise<{ ws: WebSocket; messages: ServerMessage[] }> {
   return new Promise((resolve) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?session=${id}`);
+    const nonce = registry.tabs().find((tab) => tab.id === id)?.nonce ?? '';
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?session=${id}&nonce=${nonce}`);
     const messages: ServerMessage[] = [];
     ws.on('message', (data, isBinary) => {
       if (isBinary) return;
@@ -165,6 +169,18 @@ describe('the ready frame', () => {
   });
 });
 
+const COMMANDS = [
+  'download',
+  'open',
+  'git',
+  'comments',
+  'web',
+  'status',
+  'wait',
+  'notify',
+  'agent-hook',
+];
+
 describe('POST /cli requests', () => {
   it('answers 400 for a request that names no command, an unknown one, or lacks a field', async () => {
     const { ws, messages } = await attach('0');
@@ -195,7 +211,7 @@ describe('POST /cli requests', () => {
   });
 
   it('lists the supported commands in every kind of reply', async () => {
-    const commands = ['download', 'open', 'git', 'comments', 'web', 'status', 'wait'];
+    const commands = COMMANDS;
     const ok = await postJson({ cmd: 'download', tty: 'pts/99999', paths: ['/x'] });
     expect(ok.status).toBe(409);
     expect(ok.body['commands']).toEqual(commands);
@@ -212,7 +228,7 @@ describe('POST /cli requests', () => {
   });
 
   it('answers a body that is not JSON in the same shape, refuses it with an Origin, and logs each once', async () => {
-    const commands = ['download', 'open', 'git', 'comments', 'web', 'status', 'wait'];
+    const commands = COMMANDS;
     const raw = (payload: string, headers: Record<string, string> = {}) =>
       app.inject({
         method: 'POST',
@@ -260,7 +276,7 @@ describe('POST /cli requests', () => {
     expect(res.statusCode).toBe(413);
     expect(res.json()).toEqual({
       error: 'the request body is too large',
-      commands: ['download', 'open', 'git', 'comments', 'web', 'status', 'wait'],
+      commands: COMMANDS,
     });
   });
 });
@@ -409,7 +425,10 @@ describe('POST /cli open', () => {
       expect(res.json()).toMatchObject({
         opened: [pdf],
         failed: [
-          { path: text, error: `file is ${EDIT_LIMIT + 1} bytes; the editor limit is ${EDIT_LIMIT}` },
+          {
+            path: text,
+            error: `file is ${EDIT_LIMIT + 1} bytes; the editor limit is ${EDIT_LIMIT}`,
+          },
         ],
       });
     } finally {
@@ -793,5 +812,314 @@ describe('POST /cli wait', () => {
     for (const paths of [[], ['relative.txt'], 'x']) {
       expect((await postJson({ cmd: 'wait', paths })).status).toBe(400);
     }
+  });
+});
+
+/** The routes alone, over a list of tabs, with a socket for each id in `shown`. */
+async function cliOver(
+  tabs: TabMeta[] | (() => TabMeta[]),
+  over: Partial<Parameters<typeof registerCliRoutes>[1]> = {},
+  shown = ['3', '5'],
+) {
+  const cli = Fastify();
+  const sent: { id: string; frame: unknown }[] = [];
+  cli.decorate('terminalSocket', (id: string) => {
+    const send = (frame: string): number => sent.push({ id, frame: JSON.parse(frame) });
+    return shown.includes(id) ? ({ send } as unknown as WebSocket) : undefined;
+  });
+  const listed: Partial<Parameters<typeof registerCliRoutes>[1]['registry']> = {
+    tabs: () => (typeof tabs === 'function' ? tabs() : tabs),
+    terminal: (id) => (id === DORMANT ? undefined : { pid: 0, write: () => {} }),
+    terminalOnTty: (tty) => (tty === 'pts/7' ? '3' : undefined),
+    windowOf: () => undefined,
+    hostMode: () => null,
+  };
+  registerCliRoutes(cli, {
+    registry: listed as SessionRegistry,
+    maxDownloadBytes: 0,
+    maxEditBytes: EDIT_LIMIT,
+    ...over,
+  });
+  const ask = async (payload: object) => {
+    const res = await cli.inject({ method: 'POST', url: '/cli', payload });
+    return { status: res.statusCode, body: res.json() as Record<string, unknown> };
+  };
+  return { ask, sent };
+}
+
+const OLD = '0a1b2c3d';
+/** A terminal with no shell: it was restored and nobody looked at it yet, or its shell would not start. */
+const DORMANT = '6';
+const TABS: TabMeta[] = [
+  { id: '3', kind: 'terminal', nonce: 'ffffffff' },
+  { id: '4', kind: 'editor' },
+  // The shell that was in terminal 3 before the server restarted.
+  { id: '5', kind: 'terminal', nonce: OLD },
+  { id: DORMANT, kind: 'terminal', nonce: '66666666' },
+];
+
+describe('POST /cli from a program with no terminal on its streams', () => {
+  const download = (from: object) => ({ cmd: 'download', ...from, paths: [join(files, 'a.mp4')] });
+
+  it('acts on the window that shows the tab', async () => {
+    const { ask, sent } = await cliOver(TABS);
+    expect((await ask(download({ tab: '3' }))).status).toBe(200);
+    expect(sent).toEqual([{ id: '3', frame: { type: 'download', paths: [join(files, 'a.mp4')] } }]);
+  });
+
+  it('finds a terminal that has another id now, and never the one that took its id', async () => {
+    const { ask, sent } = await cliOver(TABS);
+    expect((await ask(download({ tab: '3', gen: OLD }))).status).toBe(200);
+    expect(sent.map(({ id }) => id)).toEqual(['5']);
+    const gone = await ask(download({ tab: '3', gen: '00000000' }));
+    expect(gone.status).toBe(409);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('refuses a tab that is not a live terminal, and one no window shows', async () => {
+    const { ask, sent } = await cliOver(TABS, {}, []);
+    for (const cmd of ['download', 'open', 'git', 'web', 'status']) {
+      for (const from of [
+        { tab: '4' },
+        { tab: '9' },
+        { tab: DORMANT },
+        { tab: '3', gen: '66666666' },
+      ]) {
+        const request = { ...download(from), cmd, cwd: process.cwd(), url: '80' };
+        const { status, body } = await ask(request);
+        expect(status, cmd).toBe(409);
+        expect(body['error'], cmd).toMatch(/not a live terminal/);
+      }
+    }
+    const unseen = await ask(download({ tab: '3' }));
+    expect(unseen.status).toBe(409);
+    expect(unseen.body['error']).toMatch(/no palmux window shows terminal 3/);
+    expect(sent).toEqual([]);
+  });
+
+  it('believes a tty before a tab', async () => {
+    const { ask, sent } = await cliOver(TABS);
+    await ask(download({ tty: 'pts/7', tab: '5' }));
+    expect(sent.map(({ id }) => id)).toEqual(['3']);
+  });
+
+  it('answers status for the terminal the tab is now', async () => {
+    const { ask } = await cliOver(TABS);
+    const { body } = await ask({ cmd: 'status', tab: '3', gen: OLD });
+    expect(body['terminal']).toEqual({ id: '5', window: null, attached: true });
+  });
+
+  it.each([
+    { tab: 3 },
+    { tab: '03' },
+    { tab: '' },
+    { tab: '3', gen: 'zz' },
+    { gen: OLD },
+    { tty: '' },
+  ])('refuses %j as a caller', async (from) => {
+    const { ask } = await cliOver(TABS);
+    expect((await ask(download(from))).status).toBe(400);
+    // Naming none is no mistake for `status`, and naming one that cannot be read is.
+    expect((await ask({ cmd: 'status', ...from })).status).toBe(400);
+  });
+
+  describe('whose terminal closes while the files are looked at', () => {
+    /** The tabs as they are when a request arrives, and `then` from its first wait on. */
+    const turning = (then: TabMeta[]) => {
+      let now = TABS;
+      return () => {
+        queueMicrotask(() => {
+          now = then;
+        });
+        return now;
+      };
+    };
+    const FROM = [{ tab: '3' }, { tab: '3', gen: 'ffffffff' }, { tty: 'pts/7' }];
+    const another: TabMeta = { id: '3', kind: 'terminal', nonce: 'aaaaaaaa' };
+
+    it.each(['download', 'open', 'git'])('%s reaches no terminal that took its id', async (cmd) => {
+      for (const from of FROM) {
+        const { ask, sent } = await cliOver(turning([another]), { answerMs: 1 });
+        const { status } = await ask({ ...download(from), cmd, cwd: process.cwd() });
+        expect(sent, JSON.stringify(from)).toEqual([]);
+        expect(status).toBe(409);
+      }
+    });
+
+    it.each(['download', 'open', 'git'])('%s follows it to another id', async (cmd) => {
+      const moved: TabMeta = { id: '5', kind: 'terminal', nonce: 'ffffffff' };
+      for (const from of FROM) {
+        const { ask, sent } = await cliOver(turning([another, moved]), { answerMs: 1 });
+        await ask({ ...download(from), cmd, cwd: process.cwd() });
+        expect(
+          sent.map(({ id }) => id),
+          JSON.stringify(from),
+        ).toEqual(['5']);
+      }
+    });
+  });
+});
+
+describe('POST /cli agent-hook and notify', () => {
+  const PANE = { socket: '/tmp/tmux-1000/default', sessionId: '$2', pane: '%5' };
+  const TMUX = { tmux: PANE };
+
+  /** The routes with real states and sessions, over a tmux whose map is empty until it is asked. */
+  async function withAttention() {
+    const changes: AttentionChange[] = [];
+    let showing: string[] = [];
+    const tmux = {
+      refresh: async () => {
+        showing = ['3'];
+      },
+      pane: () => ({ ...PANE, sessionName: 'work', pid: 50, current: true }),
+      panesOn: () => [],
+    };
+    const attention = createAttention({
+      onChange: (change) => changes.push(change),
+      resolvePlace: (key) => {
+        if (key.startsWith('tmux:')) return { terminals: showing, session: 'work' };
+        return { terminals: [key === 'tty:pts/7' ? '3' : key.slice('tab:'.length)] };
+      },
+      isCurrent: () => true,
+      log: () => {},
+    });
+    const agentSessions = createAgentSessions({
+      tmux,
+      shellPid: () => undefined,
+      onState: ({ reg, key, attn }, event) =>
+        attention.setAgent(reg, key, attn.state, attn.message, {
+          asks: event === 'PermissionRequest',
+        }),
+      onRemoved: ({ reg }) => attention.forgetAgent(reg),
+      every: () => () => {},
+    });
+    const { ask } = await cliOver(TABS, { attention, agentSessions, tmux });
+    return {
+      attention,
+      entered: () => changes.flatMap(({ entered }) => entered ?? []),
+      notify: (place: object, state: string, message?: string) =>
+        ask({ cmd: 'notify', place, state, message }),
+      hook: (event: string, fields: object = {}, place: object = TMUX) =>
+        ask({
+          cmd: 'agent-hook',
+          place,
+          claudePid: null,
+          claudeStart: null,
+          payload: { hook_event_name: event, session_id: 'abc', ...fields },
+        }),
+    };
+  }
+
+  it('waits on a permission once, whatever Claude Code notifies about it after', async () => {
+    const { hook, attention, entered } = await withAttention();
+    expect((await hook('PermissionRequest', { tool_name: 'Bash' })).status).toBe(200);
+    const waiting = { state: 'waiting', message: 'Permission: Bash' };
+    expect(attention.shownAttention('3')).toEqual(waiting);
+    await hook('Notification', { notification_type: 'permission_prompt', message: 'Needs you' });
+    expect(attention.shownAttention('3')).toEqual(waiting);
+    // The next question is another one, and nobody has looked at the first yet.
+    await hook('PermissionRequest', { tool_name: 'Write' });
+    expect(attention.shownAttention('3')).toEqual({ ...waiting, message: 'Permission: Write' });
+    expect(entered()).toMatchObject([{ ...waiting, terminals: ['3'], session: 'work' }]);
+  });
+
+  it('waits when Claude Code idles, and is done when it stops', async () => {
+    const { hook, attention } = await withAttention();
+    await hook('Notification', { notification_type: 'idle_prompt', message: 'Your turn' });
+    expect(attention.shownAttention('3')).toEqual({ state: 'waiting', message: 'Your turn' });
+    await hook('UserPromptSubmit', { prompt: 'go on' });
+    await hook('Stop');
+    expect(attention.shownAttention('3')).toEqual({ state: 'done' });
+  });
+
+  it('keeps the state of a terminal that has another id now under that id', async () => {
+    const { hook, notify, attention } = await withAttention();
+    await hook('Stop', {}, { tab: '3', gen: OLD });
+    expect(attention.shownAttention('5')).toEqual({ state: 'done' });
+    await notify({ tab: '3', gen: OLD }, 'waiting');
+    expect(attention.shownAttention('5')).toEqual({ state: 'waiting' });
+    expect(attention.shownAttention('3')).toBeUndefined();
+    expect(attention.places()).toEqual(['tab:5']);
+  });
+
+  it('notify marks the terminal that shows the tmux session, with no agent in it', async () => {
+    const { notify, attention, entered } = await withAttention();
+    expect((await notify(TMUX, 'waiting', 'Which database?')).status).toBe(200);
+    const waiting = { state: 'waiting', message: 'Which database?' };
+    expect(attention.shownAttention('3')).toEqual(waiting);
+    expect(entered()).toMatchObject([{ ...waiting, terminals: ['3'] }]);
+    await notify(TMUX, 'none');
+    expect(attention.shownAttention('3')).toBeUndefined();
+  });
+
+  it('refuses a terminal palmux does not have', async () => {
+    const { hook, notify, attention } = await withAttention();
+    for (const place of [
+      { tty: 'pts/99' },
+      { tab: '9' },
+      { tab: DORMANT },
+      { tab: '3', gen: '00000000' },
+    ]) {
+      for (const res of [await notify(place, 'done'), await hook('Stop', {}, place)]) {
+        expect(res).toMatchObject({ status: 409, body: { error: 'not in a palmux terminal' } });
+      }
+    }
+    expect((await notify({ tty: 'pts/7' }, 'done')).status).toBe(200);
+    expect(attention.places()).toEqual(['tty:pts/7']);
+  });
+
+  it('logs where an event came from and its name, and nothing the user wrote', async () => {
+    const { hook, notify } = await withAttention();
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      await hook('UserPromptSubmit', { prompt: 'secret plan' });
+      await hook('secret event');
+      await notify({ tab: '3' }, 'done', 'secret text');
+      expect(info.mock.calls.map(([line]) => line)).toEqual([
+        'palmux: cli agent-hook tmux=default:%5 -> 200 UserPromptSubmit applied',
+        'palmux: cli agent-hook tmux=default:%5 -> 200 unknown event ignored',
+        'palmux: cli notify tab=3 -> 200 done',
+      ]);
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it('answers 501 on a server that holds no states', async () => {
+    const { ask } = await cliOver(TABS);
+    const place = { tab: '3' };
+    const event = { claudePid: 4, claudeStart: 5, payload: { hook_event_name: 'Stop' } };
+    for (const request of [
+      { cmd: 'notify', place, state: 'done' },
+      { cmd: 'agent-hook', place, ...event },
+    ]) {
+      const { status, body } = await ask(request);
+      expect(status).toBe(501);
+      expect(body['error']).toMatch(/this palmux server/);
+    }
+  });
+
+  const NOTIFY = { cmd: 'notify', place: TMUX, state: 'done' };
+  const HOOK = { cmd: 'agent-hook', place: TMUX, claudePid: 4, claudeStart: 5, payload: {} };
+  it.each<object>([
+    { ...NOTIFY, place: undefined },
+    { ...NOTIFY, place: {} },
+    { ...NOTIFY, place: { tmux: null } },
+    { ...NOTIFY, place: { tmux: { ...PANE, socket: 'default' } } },
+    { ...NOTIFY, place: { tmux: { ...PANE, sessionId: 'work' } } },
+    { ...NOTIFY, place: { tmux: { ...PANE, pane: '5; kill-server' } } },
+    { ...NOTIFY, place: { tty: '' } },
+    { ...NOTIFY, state: 'bell' },
+    { ...NOTIFY, message: 5 },
+    { ...HOOK, place: undefined },
+    { ...HOOK, claudePid: null },
+    { ...HOOK, claudePid: -1 },
+    { ...HOOK, claudeStart: 1.5 },
+    { ...HOOK, payload: [] },
+    { ...HOOK, payload: null },
+  ])('answers 400 for %j', async (request) => {
+    const { ask } = await cliOver(TABS);
+    expect((await ask(request)).status).toBe(400);
   });
 });

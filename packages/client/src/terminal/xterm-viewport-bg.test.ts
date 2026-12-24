@@ -1,6 +1,6 @@
 // The black band under the terminal (ui-rework task 4.3).
 //
-// xterm.css paints `.xterm .xterm-viewport` `#000`, and in xterm 6 that element is
+// xterm.css paints `.xterm:not(.allow-transparency) .xterm-viewport` `#000`, and in xterm 6 that element is
 // an absolute layer over the whole `.xterm` box, beneath the scrollable element
 // that draws the grid. Whatever the grid does not cover — xterm's 2px inset and
 // the sub-cell remainder `height mod cellHeight` — therefore showed pure black
@@ -30,7 +30,7 @@ const XTERM_CSS = readFileSync(
 );
 
 /** The rule the fix lives in: the host, the terminal, then the layer xterm paints black. */
-const FIX_SELECTOR = '.term-host .xterm .xterm-viewport';
+const FIX_SELECTOR = '.term-host .xterm:not(.allow-transparency) .xterm-viewport';
 
 interface Paint {
   selector: string;
@@ -45,11 +45,14 @@ interface Paint {
 
 /**
  * Selectors Level 4 specificity for the plain selectors this file reads: classes,
- * attributes, pseudo-classes and types. It refuses the functional pseudo-classes
- * (`:is`, `:not`, `:where`, `:has`) rather than guess how they weigh in, so a
- * selector that needs a better helper fails loudly instead of ranking wrongly.
+ * attributes, pseudo-classes and types. `:not(X)` weighs what X does and adds
+ * nothing itself, which reading X in place of it gives. It refuses the other
+ * functional pseudo-classes (`:is`, `:where`, `:has`) rather than guess how they
+ * weigh in, so a selector that needs a better helper fails loudly instead of
+ * ranking wrongly.
  */
-function specificity(selector: string): number {
+function specificity(raw: string): number {
+  const selector = raw.replace(/:not\(([.#[][^(),\s]*)\)/g, '$1');
   if (/:(?:is|not|where|has|matches)\(/.test(selector)) {
     throw new Error(`specificity() does not model functional pseudo-classes: ${selector}`);
   }
@@ -131,8 +134,10 @@ describe('xterm.css, the premise of the fix', () => {
 
   // If xterm stops painting this layer, the rule is dead weight; if it starts
   // using `!important`, the rule stops working and nothing else would say so.
-  it('paints the viewport layer #000 at (0,2,0), without !important', () => {
-    const paint = theirs.find((p) => p.selector === '.xterm .xterm-viewport');
+  it('paints the viewport layer #000 at (0,3,0), without !important', () => {
+    const paint = theirs.find(
+      (p) => p.selector === '.xterm:not(.allow-transparency) .xterm-viewport',
+    );
     expect(
       paint,
       'xterm.css no longer paints .xterm-viewport — the fix may be obsolete',
@@ -140,11 +145,13 @@ describe('xterm.css, the premise of the fix', () => {
     expect(paint?.prop).toBe('background-color');
     expect(paint?.value).toBe('#000');
     expect(paint?.important).toBe(false);
-    expect(paint?.specificity).toBe(200);
+    expect(paint?.specificity).toBe(300);
   });
 
   it('paints it from no other selector our rule would have to outrank', () => {
-    expect(theirs.map((p) => p.selector)).toEqual(['.xterm .xterm-viewport']);
+    expect(theirs.map((p) => p.selector)).toEqual([
+      '.xterm:not(.allow-transparency) .xterm-viewport',
+    ]);
   });
 });
 
@@ -215,7 +222,7 @@ describe('the detector, proven on synthetic sheets', () => {
   // The fix is (0,3,0). A rule that matches it ties, and a tie is decided by where
   // each stylesheet lands in the bundle — which is not ours to depend on.
   it('flags an xterm.css rule that ties or beats the fix on specificity', () => {
-    for (const rival of ['.a .b .xterm-viewport', '.app .term-host .xterm .xterm-viewport']) {
+    for (const rival of ['.a .b .c .xterm-viewport', '.app .term-host .xterm .xterm-viewport']) {
       const sheet = `${rival} { background-color: #000; }`;
       expect(problems(FIX, sheet).join('\n'), rival).toContain('does not outrank');
     }
@@ -242,7 +249,8 @@ describe('the detector, proven on synthetic sheets', () => {
 
   it('weighs selectors the way Selectors Level 4 does', () => {
     expect(specificity('.xterm .xterm-viewport')).toBe(200);
-    expect(specificity(FIX_SELECTOR)).toBe(300);
+    expect(specificity('.a:not(.b)')).toBe(200);
+    expect(specificity(FIX_SELECTOR)).toBe(400);
     expect(specificity('.term-wrap:hover')).toBe(200);
     expect(specificity('div.a > span')).toBe(102);
     expect(specificity('#a .b')).toBe(10_100);

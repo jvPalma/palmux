@@ -11,8 +11,10 @@ import { Icon } from '../ui/icons';
 import { loadSettings } from '../settings/settings';
 import { MARKDOWN_FONT_SIZE_KEY, readMarkdownFontSize } from '../settings/markdown-font-size';
 
+const diagrams = vi.hoisted(() => ({ draw: vi.fn(() => Promise.resolve()) }));
 vi.mock('./markdown-render', () => ({
   renderMarkdown: (text: string) => Promise.resolve(`<p data-src>${text}</p>`),
+  renderDiagrams: diagrams.draw,
 }));
 
 let fetchMock: ReturnType<typeof vi.fn>;
@@ -92,6 +94,60 @@ describe('document view', () => {
     body.innerHTML = '<a data-md-path="/docs/b.md" href="#">b</a>';
     fireEvent.click(body.querySelector('a')!);
     expect(onChangePath).toHaveBeenCalledWith('/docs/b.md');
+  });
+});
+
+// A file tab's Read hands over the text it holds, unsaved edits included.
+describe('a text given by the host', () => {
+  it('draws it with no request, and a new one in the same place', async () => {
+    const at = (source: string) => (
+      <MarkdownPane
+        tab={mdTab('/docs/a.md')}
+        onChangePath={vi.fn()}
+        embedded
+        fileEtags
+        source={source}
+      />
+    );
+    const { rerender } = render(at('unsaved'));
+    await waitFor(() => expect(screen.getByTestId('md-body')).toHaveTextContent('unsaved'));
+    const body = screen.getByTestId('md-body');
+    rerender(at('more unsaved'));
+    expect(screen.getByTestId('md-body')).toBe(body);
+    await waitFor(() => expect(body).toHaveTextContent('more unsaved'));
+    fireEvent(window, new Event('focus'));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('diagrams', () => {
+  const FENCE = '<pre><code class="language-mermaid">flowchart LR</code></pre>';
+  const at = (source: string) => (
+    <MarkdownPane tab={mdTab('/docs/a.md')} onChangePath={vi.fn()} embedded source={source} />
+  );
+  type Call = [root: HTMLElement, signal: AbortSignal];
+
+  it('are drawn once the document is on screen, and given up with it', async () => {
+    diagrams.draw.mockClear();
+    const { rerender, unmount } = render(at('text'));
+    await waitFor(() => expect(screen.getByTestId('md-body')).toHaveTextContent('text'));
+    expect(diagrams.draw).not.toHaveBeenCalled();
+    rerender(at(FENCE));
+    await waitFor(() => expect(diagrams.draw).toHaveBeenCalledTimes(1));
+    const [root, signal] = diagrams.draw.mock.calls[0] as unknown as Call;
+    expect(root).toBe(screen.getByTestId('md-body'));
+    expect(signal.aborted).toBe(false);
+    rerender(at(`${FENCE} more`));
+    await waitFor(() => expect(diagrams.draw).toHaveBeenCalledTimes(2));
+    expect(signal.aborted).toBe(true);
+    unmount();
+    expect((diagrams.draw.mock.calls[1] as unknown as Call)[1].aborted).toBe(true);
+  });
+
+  it('that cannot be loaded leave the document readable', async () => {
+    diagrams.draw.mockRejectedValueOnce(new Error('chunk gone'));
+    render(at(FENCE));
+    await waitFor(() => expect(screen.getByTestId('md-body')).toHaveTextContent('flowchart LR'));
   });
 });
 

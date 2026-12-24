@@ -36,7 +36,6 @@ What is new:
   - `/llms.txt` points to the same document.
   - `palmux skill` prints the skill.
   - `palmux mcp` runs an MCP server over stdio whose tools call the existing `/cli` route.
-- **Native clients (specified only, built in a later change).** A Tauri 2 app for Linux, macOS, Windows and Android. It holds a home address and an external address and uses whichever answers, as Home Assistant does. It ships the client bundle inside the app, so its origin is secure and dictation works on the home http address.
 - **Quick wins:**
   - Mermaid diagrams in the markdown viewer and the rich editor.
   - `.html` files open rendered in a sandboxed, CSP-locked frame in the file tab.
@@ -63,7 +62,6 @@ Who it affects: the owner, the only user, on every device. The PTY host changes 
 - `pty-host`: the detached process that owns every PTY and its replay ring, outlives the server, and lets a new server reattach; no service manager required.
 - `markdown-rich-editor`: WYSIWYG editing of `.md` files with block-level source preservation, autosave and the existing ETag conflict rules, plus Mermaid.
 - `agent-integration`: the agent-only instructions document, `/llms.txt`, `palmux skill` and `palmux mcp`.
-- `native-clients`: the planned desktop and Android apps, with home/external endpoint selection and secure-context dictation on the home network.
 
 ### Modified Capabilities
 - `session-handoff`: a restart reattaches to the PTY host; the fd handoff requirements are removed; cold restore remains the fallback.
@@ -78,7 +76,7 @@ Who it affects: the owner, the only user, on every device. The PTY host changes 
 
 ## Scope
 
-In scope: everything under "What is new". For `native-clients` this change writes the spec, the design and the tasks only, and its tasks phase is marked "do not implement in v2.0.0".
+In scope: everything under "What is new". Native desktop and Android apps are a change of their own, `palmux-native-clients`.
 
 Out of scope, by owner decision (brief, 2026-12-14):
 - "Send to terminal" for review comments.
@@ -126,5 +124,5 @@ Non-goals:
 - **Depends on:** the completed `palmux-cli-commands` change being archived first, so the CLI's requirements exist as a living spec.
 - **Points where the zoom-out review was overruled, with reasons:**
   - The review wanted this split into separate changes. The owner asked for one change, so it stays one, and each tasks phase ships on its own.
-  - It wanted `native-clients` moved to a brief. The owner asked for the spec now.
+  - It wanted `native-clients` moved to a brief. The owner asked for the spec now; it lives in the `palmux-native-clients` change.
   - It questioned MCP and Kitty. The owner asked for both explicitly.

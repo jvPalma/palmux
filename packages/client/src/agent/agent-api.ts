@@ -79,15 +79,19 @@ export function fetchAgentSessions(
   );
 }
 
-/** One page, from `at`, or from the start of the transcript when there is none yet. */
+/**
+ * One page, from `at`, or from the start of the transcript when there is none yet. It names the
+ * conversation it is for: the server refuses it once the Claude is in another.
+ */
 export function fetchTranscriptPage(
-  { tab, reg }: Pick<ChatTarget, 'tab' | 'reg'>,
+  { tab, reg, id }: ChatTarget,
   at: TranscriptCursor | null,
   signal?: AbortSignal,
 ): Promise<AgentResult<TranscriptPage>> {
   const query = new URLSearchParams({
     tab,
     reg,
+    session: id,
     ...(at ? { cursor: at.cursor, file: at.fileId } : {}),
   });
   return getJson(

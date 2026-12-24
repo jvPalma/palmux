@@ -11,8 +11,9 @@
 // to test this without publishing a real signed release.
 
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { accessSync, constants, existsSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { Release, ReleaseAsset, UpdateDeps } from './self-update';
 
@@ -21,14 +22,29 @@ export const GITHUB_API_BASE = 'https://api.github.com';
 /** Refuse absurd downloads outright rather than filling the disk. */
 const MAX_BUNDLE_BYTES = 256 * 1024 * 1024;
 const HTTP_TIMEOUT_MS = 30_000;
-/** How long a staged bundle has to print its version. */
+/** How long each part of a staged bundle has to print its version. */
 const HEALTH_CHECK_MS = 10_000;
+
+/** Starts the server, or the `palmux` command from the files beside it. */
+const LAUNCHER = 'palmux';
+/** The server never reads them, so it runs just as well without a command. */
+const COMMAND_FILES = ['palmux-cli.mjs', 'palmux-cli-commands.txt', 'palmux-mcp.mjs'];
+
+/**
+ * In a bundle from before it goes live until its health-check has passed. The server can be restarted
+ * in between, from this very bundle, and the next process has only the disk to learn from that the
+ * previous one is still the bundle to keep. Inside the bundle, so one rename moves both.
+ */
+const UNPROVEN = '.unproven';
+/** A bundle that was rolled back, until it is deleted: `<prefix><hex><suffix>` beside the live one. */
+const WORK_PREFIX = '.palmux-update-';
+const REJECTED = '.rejected';
 
 export interface UpdateRuntimeOptions {
   repo: string;
   /** Directory holding the live bundle (the `bin/` dir). */
   bundleDir: string;
-  /** Executable inside the bundle used for the `--version` health-check. */
+  /** The server inside the bundle, which the health-check asks for its `--version`. */
   entryName?: string;
   notify: UpdateDeps['notify'];
   apiBase?: string;
@@ -71,9 +87,12 @@ async function untar(archive: string, into: string): Promise<void> {
   });
 }
 
-function runVersion(exe: string): Promise<string> {
+function runVersion(command: string, ...args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(exe, ['--version'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const child = spawn(command, args, {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, PALMUX_NODE: process.execPath },
+    });
     let out = '';
     // It rejects by itself: the rollback must not wait for an exit that may not come.
     const deadline = setTimeout(() => {
@@ -107,7 +126,32 @@ async function discard(dir: string): Promise<void> {
 export function createUpdateDeps(opts: UpdateRuntimeOptions): UpdateDeps {
   const api = opts.apiBase ?? GITHUB_API_BASE;
   const doFetch = opts.fetchImpl ?? fetch;
-  const entryName = opts.entryName ?? 'palmux';
+  const entryName = opts.entryName ?? 'palmux.mjs';
+  const live = opts.bundleDir;
+  const parent = dirname(live);
+  // Exactly ONE previous bundle is retained — that is what rollback needs, and keeping every past
+  // version would silently fill the disk.
+  const prev = join(parent, `${basename(live)}.prev`);
+  const isUnproven = (): boolean => existsSync(join(live, UNPROVEN)) && existsSync(prev);
+
+  /**
+   * Each step only if the disk says it is still to do, so that a rollback that failed can be tried
+   * again, by this process or by the one after a restart.
+   */
+  const rollBack = async (): Promise<void> => {
+    if (isUnproven()) {
+      // Moved aside whole before it is deleted: a process killed here leaves either no
+      // bundle, which run.sh puts back from `prev`, or a complete one. The name is new each
+      // time, so no leftover can stand in the way.
+      const aside = `${WORK_PREFIX}${randomBytes(4).toString('hex')}${REJECTED}`;
+      await rename(live, join(parent, aside));
+    }
+    if (!existsSync(live) && existsSync(prev)) await rename(prev, live);
+    for (const name of await readdir(parent)) {
+      if (name.startsWith(WORK_PREFIX) && name.endsWith(REJECTED))
+        await discard(join(parent, name));
+    }
+  };
 
   return {
     async fetchLatestRelease(repo, channel) {
@@ -147,10 +191,9 @@ export function createUpdateDeps(opts: UpdateRuntimeOptions): UpdateDeps {
     },
 
     async stage(bundle) {
-      const parent = dirname(opts.bundleDir);
       // Beside the bundle, not in the OS temp dir: rename() cannot cross filesystems, and that
       // failure would only come after the live bundle had already moved aside.
-      const work = await mkdtemp(join(parent, '.palmux-update-'));
+      const work = await mkdtemp(join(parent, WORK_PREFIX));
       try {
         const archive = join(work, 'bundle.tar.gz');
         await writeFile(archive, bundle);
@@ -166,37 +209,44 @@ export function createUpdateDeps(opts: UpdateRuntimeOptions): UpdateDeps {
         if (!existsSync(join(root, entryName))) {
           throw new Error(`staged bundle has no ${entryName}`);
         }
-
-        // Exactly ONE previous bundle is retained — that is what rollback needs,
-        // and keeping every past version would silently fill the disk.
-        const prev = join(parent, `${basename(opts.bundleDir)}.prev`);
-        await rm(prev, { recursive: true, force: true });
-        const hadLive = existsSync(opts.bundleDir);
-        if (hadLive) await rename(opts.bundleDir, prev);
+        for (const file of [LAUNCHER, ...COMMAND_FILES]) {
+          if (!existsSync(join(root, file))) throw new Error(`staged bundle has no ${file}`);
+        }
         try {
-          await rename(root, opts.bundleDir);
-        } catch (err) {
-          if (hadLive) await rename(prev, opts.bundleDir);
-          throw err;
+          accessSync(join(root, LAUNCHER), constants.X_OK);
+        } catch {
+          throw new Error(`staged bundle cannot run ${LAUNCHER}`);
         }
 
-        return {
-          restore: async () => {
-            // Moved aside whole before it is deleted: a process killed here leaves either no
-            // bundle, which run.sh puts back from `prev`, or a complete one.
-            // The name is this update's own, so no leftover can stand in the way.
-            const rejected = `${work}.rejected`;
-            await rename(opts.bundleDir, rejected);
-            if (hadLive) await rename(prev, opts.bundleDir);
-            await discard(rejected);
-          },
-        };
+        // `prev` is then the only bundle that works.
+        if (isUnproven()) throw new Error('a rollback is unfinished');
+        if (!existsSync(live)) throw new Error('no bundle is live');
+        await writeFile(join(root, UNPROVEN), '');
+        await rm(prev, { recursive: true, force: true });
+        await rename(live, prev);
+        try {
+          await rename(root, live);
+        } catch (err) {
+          await rollBack();
+          throw err;
+        }
+        return { accept: () => rm(join(live, UNPROVEN)), restore: rollBack };
       } finally {
         await discard(work);
       }
     },
 
-    healthCheck: () => runVersion(join(opts.bundleDir, entryName)),
+    recover: rollBack,
+    // The launcher hands `version` to the `palmux` command, which answers in a bundle whose server
+    // cannot start, and the server answers in one without a command: each is asked.
+    async healthCheck() {
+      const command = await runVersion(join(live, LAUNCHER), 'version');
+      const server = await runVersion(process.execPath, join(live, entryName), '--version');
+      if (command !== `palmux ${server}`) {
+        throw new Error(`the command reports ${command}, the server ${server}`);
+      }
+      return server;
+    },
     notify: opts.notify,
     now: () => Date.now(),
   };

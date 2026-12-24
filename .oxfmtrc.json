@@ -5,5 +5,10 @@
   "jsxSingleQuote": false,
   "trailingComma": "all",
   "printWidth": 100,
-  "ignorePatterns": ["**/dist/**", "bin/**", "**/node_modules/**"]
+  "ignorePatterns": [
+    "**/dist/**",
+    "bin/**",
+    "**/node_modules/**",
+    "packages/client/src/terminal/vendor/addon-image/**"
+  ]
 }

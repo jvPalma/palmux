@@ -277,4 +277,37 @@ describe('tips', () => {
       expect(formatChord(DEFAULT_BINDINGS.copyLastOutput)).toBe('Ctrl+Shift+G');
     });
   });
+
+  describe('agents, images and the sidebar', () => {
+    it('shows the live chord of every key it names', () => {
+      for (const [title, action, chord] of [
+        ['A terminal as a chat', 'toggleChat', 'Ctrl+Alt+A'],
+        ['The sidebar', 'toggleSidebar', 'Ctrl+Alt+B'],
+        ['Go to a file', 'quickOpen', 'Ctrl+Alt+P'],
+      ] as const) {
+        expect(tip(title).action, title).toBe(action);
+        expect(formatChord(DEFAULT_BINDINGS[action]), title).toBe(chord);
+      }
+    });
+
+    it('says how to draw an image, and what Kitty graphics need inside tmux', () => {
+      const text = tip('Images in the terminal').description;
+      expect(text).toContain('Images: chafa -f kitty or timg -ps');
+      expect(text).toContain('chafa -f kitty --passthrough tmux');
+      expect(text).toContain('set -g allow-passthrough on');
+    });
+
+    it('names the commands that connect an agent', () => {
+      expect(tip('See which agent needs you').description).toContain('palmux hooks install');
+      expect(tip('A terminal as a chat').description).toContain('palmux hooks install');
+      const text = tip('Teach an agent to use palmux').description;
+      expect(text).toContain('palmux skill');
+      expect(text).toContain('claude mcp add palmux -- palmux mcp');
+    });
+
+    it('keeps no wording from the strip that coloured whole tabs', () => {
+      expect(tip('Rename & color').description).not.toMatch(/16 ANSI|fills solid/i);
+      expect(tip('Group tabs').description).not.toMatch(/colored line|lights up/i);
+    });
+  });
 });

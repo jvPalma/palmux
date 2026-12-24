@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Plans installable palmux apps for desktop and Android that pick the home or the external address on their own and keep dictation working on the home network. Specified in v2.0.0, built in a later change.
+Plans installable palmux apps for desktop and Android that pick the home or the external address on their own and keep dictation working on the home network. Nothing here is built yet.
 
 ## ADDED Requirements
 
@@ -45,3 +45,14 @@ An app SHALL authenticate as a device registered once by entering the server sec
 #### Scenario: Revoke a lost phone
 - **WHEN** the owner revokes the phone as a device
 - **THEN** that phone can no longer connect and every other device keeps working
+
+### Requirement: The home connection cannot be altered on the way
+On the plain-http home address, every message after the connection is set up, terminal input and control messages included, SHALL carry proof that this device or that server sent it, in that order and once. A message that fails the proof SHALL be discarded and SHALL end the connection.
+
+#### Scenario: A frame is changed after a genuine connection
+- **WHEN** a service in the middle relays a genuine connection and then changes, repeats or adds a frame of terminal input
+- **THEN** the shell receives nothing from that frame and the connection ends
+
+#### Scenario: Ordinary use
+- **WHEN** nothing alters the traffic
+- **THEN** typing and output work as on the external address

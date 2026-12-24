@@ -21,6 +21,10 @@
 // (`onConflict`) and offers Reload or Overwrite, and no save goes out until one is chosen. A save
 // holds `If-Match` to the version it was read at, so a stale buffer cannot rewrite what an agent just
 // wrote.
+//
+// A markdown file has a second editor over the same buffer, the formatted view (RichMarkdownEditor.tsx).
+// This pane owns the buffer and hands it over (`onApi`); an edit made there counts as an edit here from
+// its first keystroke, before its text has been written into the buffer.
 
 import { useEffect, useRef, useState } from 'react';
 import type * as Monaco from 'monaco-editor';
@@ -28,12 +32,18 @@ import { editorFontSize, loadSettings, onSettingsChange } from '../settings/sett
 import { languageOf } from '@palmux/shared';
 import { Icon } from '../ui/icons';
 import { editorLayoutOptions, observeEditorWidth } from './editor-layout';
-import { focusEditor, registerEditor, unregisterEditor } from './editor-registry';
+import { registerEditor, unregisterEditor } from './editor-registry';
 import { onGoto, takeGoto } from './editor-goto';
 import { onTabFocusRequest, takeTabFocus } from '../session/tab-focus';
 import { useFileWatch } from './file-watch';
 
 const AUTOSAVE_MS = 2000;
+
+/** How long after the last edit of the formatted view its text is written into the buffer. */
+const LAND_MS = 300;
+
+/** The formatted view holds an edit its file cannot: a list in a table's cell, say. */
+const UNWRITABLE = 'markdown cannot hold this edit; undo it or edit the file as source';
 
 /**
  * The terminal's own family, and it must be set explicitly. Monaco's default
@@ -76,6 +86,12 @@ const versionOf = (res: Response, body: unknown): string | null =>
 const etagOfAnswer = async (res: Response): Promise<string | null> =>
   versionOf(res, await res.json().catch(() => null));
 
+/** Monaco gives every line the ending most of them have, so a save of such a text changes the rest. */
+function hasMixedEndings(text: string): boolean {
+  const endings = new Set(text.match(/\r\n?|\n/g));
+  return endings.size > 1 || endings.has('\r');
+}
+
 /**
  * The file changed on disk under unsaved edits, or a save found it changed. The buffer is left as it
  * is and nothing is saved until the person picks: `reload` discards the edits and shows the disk,
@@ -86,6 +102,32 @@ export interface EditorConflict {
   reload: () => void;
   overwrite: () => void;
   pending: boolean;
+}
+
+/**
+ * This pane's buffer, for the formatted view of the same file. The view writes its text into the model
+ * itself, when this pane tells it to: `setFlush` hands over how.
+ */
+export interface RichBufferApi {
+  model: () => Monaco.editor.ITextModel;
+  /** The file has line endings the model has not kept: an edit of one line would change others. */
+  mixedEndings: () => boolean;
+  /**
+   * Told of every change of the text, the formatted view's own and a reload from disk included, and of
+   * a save that ends `mixedEndings`.
+   */
+  onModelContentChange: (cb: () => void) => () => void;
+  hasTextFocus: () => boolean;
+  /**
+   * The formatted view was edited. The buffer is unsaved from now on, as after a key typed in Monaco,
+   * although its text is written later: once the typing pauses, or before anything that saves, replaces
+   * or shows the buffer.
+   */
+  noteEdit: () => void;
+  /** Ctrl+S. */
+  save: () => void;
+  /** `flush` answers false when markdown has no text for the edit, and has then written nothing. */
+  setFlush: (flush: (() => boolean) | null) => void;
 }
 
 interface EditorPaneProps {
@@ -105,7 +147,7 @@ interface EditorPaneProps {
    * buffer. A host that previews the tab pins it on this.
    */
   onSaved?: (() => void) | undefined;
-  /** The tab a focus request names, when `tabId` is not it (a file passes its path as `tabId`). */
+  /** The tab a focus request or a key of the bar names, when `tabId` is not it (a file's is its path). */
   focusKey?: string | undefined;
   /**
    * `/file` refused to hand this file over as text (413 too large, 415 binary or not UTF-8) and
@@ -114,14 +156,16 @@ interface EditorPaneProps {
    */
   onUnreadable?: ((reason: string) => void) | undefined;
   /**
-   * The pane is on screen. A file is watched only then (and the window is visible), and a check runs
-   * at once when it becomes shown, which is also how a Read view that flips to Edit catches up.
+   * The file's tab is on screen, in Edit or in a Read view that shows this buffer. A file is watched
+   * only then (and the window is visible), and a check runs at once when it becomes shown.
    */
-  shown?: boolean | undefined;
+  watching?: boolean | undefined;
   /** The server answers ETags (`ready.fileEtags`): the file is watched and saves are held to its version. */
   fileEtags?: boolean | undefined;
   /** A conflict began (with what resolves it) or ended (`null`). Cleared when the source changes. */
   onConflict?: ((conflict: EditorConflict | null) => void) | undefined;
+  /** The buffer once it holds the text, and `null` when it goes (an unmount, another file). */
+  onApi?: ((api: RichBufferApi | null) => void) | undefined;
 }
 
 /** `clean`: nothing to write. `started`: a PUT began. `queued`: one is in flight, re-run after it. */
@@ -137,9 +181,10 @@ export const EditorPane = ({
   onSaved,
   focusKey = tabId,
   onUnreadable,
-  shown = true,
+  watching = true,
   fileEtags = false,
   onConflict,
+  onApi,
 }: EditorPaneProps) => {
   const hostRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -157,21 +202,20 @@ export const EditorPane = ({
   onUnreadableRef.current = onUnreadable;
   const onConflictRef = useRef(onConflict);
   onConflictRef.current = onConflict;
+  const onApiRef = useRef(onApi);
+  onApiRef.current = onApi;
   // Read at load: a file loaded before the server's `ready` said it has versions is not conditional.
   const fileEtagsRef = useRef(fileEtags);
   fileEtagsRef.current = fileEtags;
   // The check of the file the effect below opened: it owns the buffer and the version.
   const pollRef = useRef<(signal?: AbortSignal) => Promise<void>>(async () => {});
   // Read by a save that ends with its version unknown: only a pane on screen asks at once.
-  const shownRef = useRef(shown);
-  shownRef.current = shown;
+  const watchingRef = useRef(watching);
+  watchingRef.current = watching;
 
   const src = filePath
     ? `/file?path=${encodeURIComponent(filePath)}`
     : `/pane-file?tab=${encodeURIComponent(tabId)}`;
-  // The registry key. `src` and not `tabId`: one tab can hold a note OR a file,
-  // and the effect below re-creates the editor when it changes.
-  const regId = src;
 
   useEffect(() => {
     let disposed = false;
@@ -180,6 +224,7 @@ export const EditorPane = ({
     let waitLayout: { dispose(): void } | null = null;
     let instance: Monaco.editor.IStandaloneCodeEditor | undefined;
     let autosave: ReturnType<typeof setTimeout> | undefined;
+    let landing: ReturnType<typeof setTimeout> | undefined;
     // A new source starts from scratch: the previous file's error must not
     // caption this one, and a previously-loaded editor is about to be replaced.
     // The HOST is told too — it keeps its own copy of both, so without this a
@@ -259,14 +304,6 @@ export const EditorPane = ({
         // the dock opening beside a split, a window resize. Only the crossing
         // fires, so a drag does not re-lay-out the editor on every frame.
         stopWidthWatch = observeEditorWidth(hostRef.current, (opts) => editor.updateOptions(opts));
-        // Reachable by the extra-keys bar, which on a phone is the only source
-        // of ESC / arrows / HOME / END / TAB there is.
-        registerEditor(regId, {
-          run: (handlerId) => editor.trigger('extra-keys', handlerId, null),
-          type: (text) => editor.trigger('extra-keys', 'type', { text }),
-          focus: () => editor.focus(),
-        });
-        editor.onDidFocusEditorText(() => focusEditor(regId));
         const model = editor.getModel();
         if (!model) return;
         let savedVersion = model.getAlternativeVersionId();
@@ -291,14 +328,49 @@ export const EditorPane = ({
         let generation = 0;
         // A reload from disk writes the model, which is not an edit.
         let applying = false;
+        // The formatted view holds an edit the model does not have yet, and how to write it there.
+        let pending = false;
+        let flush: (() => boolean) | null = null;
+        // That edit has no text in markdown, and the host was told.
+        let unwritable = false;
+        // Of the file as last read or written, which the model alone cannot tell.
+        let mixedEndings = hasMixedEndings(content);
+        let onEndingsSettled: (() => void) | null = null;
+
+        const isClean = () => !pending && model.getAlternativeVersionId() === savedVersion;
 
         const markDirty = () => {
-          const isDirty = model.getAlternativeVersionId() !== savedVersion;
+          const isDirty = !isClean();
           setDirty(isDirty);
           onDirtyRef.current(tabId, isDirty);
         };
 
-        const isClean = () => model.getAlternativeVersionId() === savedVersion;
+        // An edit, wherever it was made.
+        const edited = () => {
+          generation += 1;
+          markDirty();
+          clearTimeout(autosave);
+          autosave = setTimeout(save, AUTOSAVE_MS);
+        };
+
+        // Write the formatted view's edit into the model now. One that came to nothing (typed and
+        // taken back) leaves the model alone, and the buffer is as clean as it was. False when it
+        // cannot be written: the buffer lacks what is on screen, so it stays unsaved and nothing may
+        // save it.
+        const land = (): boolean => {
+          clearTimeout(landing);
+          if (!pending) return true;
+          if (flush?.() === false) {
+            unwritable = true;
+            onSaveErrorRef.current?.(UNWRITABLE);
+            return false;
+          }
+          pending = false;
+          if (unwritable) onSaveErrorRef.current?.(null);
+          unwritable = false;
+          markDirty();
+          return true;
+        };
 
         // Tell the host the conflict as it stands, or that there is none.
         const publish = () =>
@@ -328,7 +400,12 @@ export const EditorPane = ({
         // saved. Not an edit: nothing is marked, armed or sent, and nothing that tracks edits hears it.
         const applyDisk = (text: string, next: string | null) => {
           etag = next;
-          if (model.getValue(undefined, true) !== text) {
+          const wereMixed = mixedEndings;
+          mixedEndings = hasMixedEndings(text);
+          // An edit that could not be written is thrown away with the others, and only the formatted
+          // view has it: a change of the model, to the same text too, is what makes it read again. So
+          // does a file whose endings alone became what the model has.
+          if (pending || mixedEndings !== wereMixed || model.getValue(undefined, true) !== text) {
             const view = editor.saveViewState();
             applying = true;
             try {
@@ -338,6 +415,8 @@ export const EditorPane = ({
             }
             editor.restoreViewState(view);
           }
+          pending = false;
+          unwritable = false;
           savedVersion = model.getAlternativeVersionId();
           generation += 1;
           markDirty();
@@ -351,6 +430,9 @@ export const EditorPane = ({
           action = 'reload';
           publish();
           const at = conflictId;
+          // What was typed before the click is among the edits it throws away, also in the formatted
+          // view; landing it now is what tells it from an edit made while the file is read.
+          land();
           const sent = generation;
           // A failure is said only while the conflict it was chosen in stands: one a check ended, or a
           // newer one with its own "Changed on disk", is not this Reload's to caption.
@@ -404,7 +486,7 @@ export const EditorPane = ({
         // `overwrite` is the one save that goes out in a conflict, and it saves even a buffer that
         // reads clean, since it was asked for.
         const save = (overwrite = false): SaveResult => {
-          if (disposed) return 'queued';
+          if (disposed || !land()) return 'queued';
           if (conflict && !overwrite) {
             // An edit made while an Overwrite is out goes after it if it lands; a conflict that still
             // stands (refused again, failed) holds it, as it holds every save.
@@ -419,7 +501,7 @@ export const EditorPane = ({
             }
             // Don't drop this edit: flush it after the in-flight PUT, or once the check has told
             // which version the last one left on disk. A check that could not be sent is asked
-            // again here, because a hidden pane, or one in Read, runs none on a timer.
+            // again here, because a hidden pane runs none on a timer.
             saveAgain = true;
             if (!saving) confirm();
             return 'queued';
@@ -456,6 +538,10 @@ export const EditorPane = ({
                   else unconfirmed = { text };
                 }
                 savedVersion = version;
+                if (mixedEndings) {
+                  mixedEndings = false;
+                  onEndingsSettled?.();
+                }
                 leaveConflict();
                 markDirty();
                 onSaveErrorRef.current?.(null);
@@ -491,7 +577,7 @@ export const EditorPane = ({
               // whether or not the pane is on screen. With nothing queued, a pane on screen asks now
               // and a hidden one leaves it to the watch, once it is shown, or to the next save.
               if (unconfirmed !== null) {
-                if (saveAgain || (shownRef.current && document.visibilityState === 'visible')) {
+                if (saveAgain || (watchingRef.current && document.visibilityState === 'visible')) {
                   confirm();
                 }
                 return;
@@ -593,16 +679,38 @@ export const EditorPane = ({
         pollRef.current = ask;
 
         model.onDidChangeContent(() => {
-          if (applying) return;
-          generation += 1;
-          markDirty();
-          clearTimeout(autosave);
-          autosave = setTimeout(save, AUTOSAVE_MS);
+          if (!applying) edited();
         });
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
           if (save() === 'clean') onSavedRef.current?.();
         });
         setState('ready');
+        onApiRef.current?.({
+          model: () => model,
+          mixedEndings: () => mixedEndings,
+          onModelContentChange: (cb) => {
+            const sub = model.onDidChangeContent(cb);
+            onEndingsSettled = cb;
+            return () => {
+              sub.dispose();
+              onEndingsSettled = null;
+            };
+          },
+          hasTextFocus: () => editor.hasTextFocus(),
+          noteEdit: () => {
+            if (disposed) return;
+            pending = true;
+            edited();
+            clearTimeout(landing);
+            landing = setTimeout(land, LAND_MS);
+          },
+          save: () => {
+            if (save() === 'clean') onSavedRef.current?.();
+          },
+          setFlush: (next) => {
+            flush = next;
+          },
+        });
         // `palmux open file:line`: a request made before the text loaded, or any later one.
         if (filePath) {
           const go = () => {
@@ -645,22 +753,23 @@ export const EditorPane = ({
     return () => {
       disposed = true;
       clearTimeout(autosave);
+      clearTimeout(landing);
+      onApiRef.current?.(null);
       document.removeEventListener('visibilitychange', onHide);
       stopWidthWatch?.();
       stopGoto?.();
       waitLayout?.dispose();
-      unregisterEditor(regId);
       pollRef.current = async () => {};
       saveRef.current = () => 'queued';
       editorRef.current = null;
       instance?.dispose();
     };
-  }, [src, regId, filePath, tabId]);
+  }, [src, filePath, tabId]);
 
-  // Follow the file on disk while its pane is shown. The check lives in the effect above, which owns
+  // Follow the file on disk while its tab is shown. The check lives in the effect above, which owns
   // the buffer; `ready` is when it exists. A note has no version and is not watched.
   useFileWatch(
-    Boolean(filePath) && fileEtags && shown && state === 'ready',
+    Boolean(filePath) && fileEtags && watching && state === 'ready',
     (signal) => pollRef.current(signal),
     src,
   );
@@ -692,6 +801,20 @@ export const EditorPane = ({
     window.addEventListener('keydown', onKey, { capture: true });
     return () => window.removeEventListener('keydown', onKey, { capture: true });
   }, [active]);
+
+  // Reachable by the extra-keys bar, which on a phone is the only source of ESC / arrows / HOME / END /
+  // TAB there is. Not from behind the Read view: a key would change a text nobody sees there.
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!active || state !== 'ready' || !editor) return;
+    registerEditor(focusKey, {
+      run: (handlerId) => editor.trigger('extra-keys', handlerId, null),
+      type: (text) => editor.trigger('extra-keys', 'type', { text }),
+      focus: () => editor.focus(),
+    });
+    return () => unregisterEditor(focusKey);
+    // `src`: another file in this tab ends the editor before `state` says so.
+  }, [active, state, focusKey, src]);
 
   // The tab was just chosen or created: take the keyboard once Monaco exists, which for a new
   // editor is after the fetch and the lazy chunk. `active` is false while hidden and in Read view.

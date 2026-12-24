@@ -33,7 +33,7 @@ The chat SHALL be built from the session's transcript file written by Claude Cod
 - **THEN** the line is skipped and the rest of the chat renders
 
 ### Requirement: The chat follows the transcript live
-While the chat view is visible, new transcript lines SHALL appear within 2 seconds of being written, and a hidden chat view SHALL request nothing. A newer session registered for the same pane (after `/clear` or a restart of `claude`) SHALL replace the shown one.
+While the chat view is visible, new transcript lines SHALL appear within 2 seconds of being written, and a hidden chat view SHALL request nothing.
 
 #### Scenario: A reply streams in
 - **WHEN** Claude Code appends an assistant message while the chat view is visible
@@ -42,6 +42,17 @@ While the chat view is visible, new transcript lines SHALL appear within 2 secon
 #### Scenario: Hidden view is idle
 - **WHEN** the chat view is not visible
 - **THEN** no transcript request is made for it
+
+### Requirement: A new session never costs an unsent message
+A newer session registered for the same pane (after `/clear` or a restart of `claude`) SHALL replace the shown one, unless the composer holds unsent text for the shown one, or a message to it is being sent or was refused: then it stays, so the text is not lost, until the text is gone or the owner picks the newer session. A session that holds unsent text SHALL stay in the picker.
+
+#### Scenario: Text typed before a clear
+- **WHEN** the owner has typed a message for one session and `/clear` starts another in the same pane
+- **THEN** the chat stays on the first with the text in the field, and the picker offers the new one
+
+#### Scenario: Nothing typed
+- **WHEN** `/clear` starts another session and the field is empty
+- **THEN** the chat shows the new session
 
 ### Requirement: The composer types into the session's own input
 Sending SHALL deliver the text to the input of the pane the session runs in, even when another tmux pane is active, as one paste followed by Enter as a separate write. It SHALL never call a model API or any network service. It SHALL work with no window attached. When the pane is gone, sending SHALL fail and keep the text.

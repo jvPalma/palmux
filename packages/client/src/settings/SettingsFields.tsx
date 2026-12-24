@@ -93,8 +93,9 @@ export interface SettingsFieldsProps {
   onOpenTips?: (() => void) | undefined;
   /** Import a theme from a URL/name (omit to hide the importer). `target` is what
    *  the import is FOR, captured now: the host applies the answer to it when it
-   *  lands, however long that takes (see `themePick`). */
-  onImportTheme?: ((source: string, target: ThemeTarget) => void) | undefined;
+   *  lands, however long that takes (see `themePick`). `content` is the text of a
+   *  pasted theme file, and `source` is empty then. */
+  onImportTheme?: ((source: string, target: ThemeTarget, content?: string) => void) | undefined;
   /** True while an import is in flight — disables the Add button. */
   importingTheme?: boolean | undefined;
   /** Server build the client last saw, shown next to the reload control. */
@@ -544,7 +545,14 @@ function ThemeSubView({
           dark: themeName(profiles, slotPick('dark')),
           light: themeName(profiles, slotPick('light')),
         },
-        ...(onImportTheme ? { onImport: (source: string) => onImportTheme(source, target) } : {}),
+        ...(onImportTheme
+          ? {
+              onImport: (source: string, content?: string) =>
+                content === undefined
+                  ? onImportTheme(source, target)
+                  : onImportTheme(source, target, content),
+            }
+          : {}),
         importing: importingTheme,
       }}
     />
@@ -750,7 +758,7 @@ export function SettingsFields({
         <ToggleRow
           id="set-images"
           label="Inline images"
-          sub="SIXEL + iTerm2 IIP"
+          sub="SIXEL, iTerm2 and Kitty"
           checked={settings.inlineImages}
           onChange={(inlineImages) => onChange({ inlineImages })}
         />

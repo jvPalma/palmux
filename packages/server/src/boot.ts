@@ -6,8 +6,9 @@
 
 import type { FastifyInstance } from 'fastify';
 
-import type { PtyHostClient, PtyHostConnection } from './pty-host-client';
+import { ptyHostOff, type PtyHostClient, type PtyHostConnection } from './pty-host-client';
 import { localPtyHost } from './pty-host-local';
+import { PTY_HOST_PROTOCOL } from './pty-host-protocol';
 import { releaseAllLocks } from './scm-index';
 import type { SessionRegistry } from './server';
 import type { GroupsStore, TabsStore } from './tabs-store';
@@ -61,13 +62,26 @@ export function linkPtyHost(options: {
 }): { detach(): void } {
   const { registry, connect } = options;
   let client: PtyHostClient | null = null;
+  /** The pid of the host whose shells the registry had last. */
+  let attached: number | undefined;
   let stopped = false;
 
   const runLocally = (): void => {
-    console.warn(
-      'palmux: pty-host binary not found, PTYs run in-process (shells end with the server)',
-    );
+    const why = ptyHostOff() ? 'PALMUX_PTY_HOST=off' : 'pty-host binary not found';
+    console.warn(`palmux: ${why}, PTYs run in-process (shells end with the server)`);
     void registry.adopt(localPtyHost());
+  };
+
+  const logAttached = ({ mode, sessions }: PtyHostClient): void => {
+    const pid = mode.type === 'process' ? mode.pid : undefined;
+    const shells = sessions.filter((session) => !session.exit).length;
+    if (pid === attached) {
+      console.info(`palmux: pty-host reconnected sessions=${shells}`);
+      return;
+    }
+    if (attached !== undefined) console.info('palmux: pty-host gone, cold restore');
+    console.info(`palmux: pty-host attached protocol=${PTY_HOST_PROTOCOL} sessions=${shells}`);
+    attached = pid;
   };
 
   const superseded = (): void => {
@@ -83,11 +97,13 @@ export function linkPtyHost(options: {
     const lost = new Promise<void>((done) => {
       host.onClose(() => {
         registry.suspend();
+        console.info('palmux: pty-host connection lost, reconnecting');
         done();
       });
     });
     host.onSuperseded(superseded);
     if (await registry.adopt(host)) {
+      logAttached(host);
       await lost;
       return;
     }
@@ -97,6 +113,8 @@ export function linkPtyHost(options: {
 
   const run = async (): Promise<void> => {
     let silent = false;
+    // Before a host is asked: it would send what its shells print to a server that cannot take it.
+    await registry.load();
     while (!stopped) {
       const found = await connect();
       // First, because the fields of a client may be named like the other answers.
@@ -107,7 +125,10 @@ export function linkPtyHost(options: {
         continue;
       }
       if (stopped) return;
-      if (found === null) return runLocally();
+      if (found === null) {
+        if (attached !== undefined) console.info('palmux: pty-host gone, cold restore');
+        return runLocally();
+      }
       if ('superseded' in found) return superseded();
       if ('exited' in found) {
         client = found.exited;

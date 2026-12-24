@@ -234,6 +234,48 @@ describe('boot', () => {
   });
 });
 
+// A link named a terminal that has closed, and the id is another tab's now: nobody asked to see that one.
+describe('a boot that must not open on a tab', () => {
+  const boot = (avoid: string, over: Partial<UseEditorGroupsOptions> = {}) => {
+    const { result, rerender } = mount({ bootAvoid: avoid, ...over });
+    // As it was drawn first, and after a broadcast that brings nothing new.
+    const first = result.current.layout!;
+    rerender(base({ bootAvoid: avoid, ...over, tabs: [...(over.tabs ?? list('1', '2', '3'))] }));
+    expect(result.current.layout).toBe(first);
+    return result.current;
+  };
+
+  it('opens on the next one in order, and lists that tab', () => {
+    const { layout, focusedActive } = boot('1');
+    expect(tabIds(leaves(layout!)[0]!).toSorted()).toEqual(['1', '2', '3']);
+    expect(focusedActive).toBe('2');
+  });
+
+  it('shows nothing when there is no other tab', () => {
+    const { layout, focusedActive } = boot('1', { tabs: list('1') });
+    expect(tabIds(leaves(layout!)[0]!)).toEqual(['1']);
+    expect(focusedActive).toBeNull();
+  });
+
+  it('shows its neighbour in the saved pane that showed it', () => {
+    save(singleLeaf(refs('1', '2', '3'), '2'));
+    expect(boot('2').focusedActive).toBe('1');
+  });
+
+  it('drops the saved pane that held only it, and the tab joins the focused one unshown', () => {
+    save(twoPanes()); // p1 holds 2 and has the focus
+    const { layout, focusedActive } = boot('2');
+    expect(leaves(layout!).map((l) => [l.id, l.active])).toEqual([['p0', '1']]);
+    expect(tabIds(leafNamed(layout, 'p0'))).toEqual(['1', '3', '2']);
+    expect(focusedActive).toBe('1');
+  });
+
+  it('shows nothing when every other tab of the saved panes has closed', () => {
+    save(twoPanes());
+    expect(boot('2', { tabs: list('2') }).focusedActive).toBeNull();
+  });
+});
+
 describe('a show from before the first broadcast', () => {
   const early = (show: Parameters<ReturnType<typeof mount>['result']['current']['show']>[0]) => {
     const view = renderHook((props: UseEditorGroupsOptions) => useEditorGroups(props), {

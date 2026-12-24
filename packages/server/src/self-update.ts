@@ -30,6 +30,7 @@ export type UpdateOutcome =
   | 'rejected-signature'
   | 'staged'
   | 'rolled-back'
+  | 'rollback-failed'
   | 'error';
 
 export interface ReleaseAsset {
@@ -46,9 +47,17 @@ export interface Release {
 export interface UpdateDeps {
   fetchLatestRelease(repo: string, channel: 'stable' | 'prerelease'): Promise<Release | null>;
   download(url: string): Promise<Buffer>;
-  /** Replace the live bundle dir with `staged`, moving the old one aside. Returns a restore fn. */
-  stage(bundle: Buffer, version: string): Promise<{ restore: () => Promise<void> }>;
-  /** Run the staged bundle's `--version`; resolve the reported version (health-check). */
+  /**
+   * Replace the live bundle dir with `staged`, moving the old one aside. Until `accept` it is a
+   * bundle to roll back: `restore` does, and so does `recover`, after a restart too.
+   */
+  stage(
+    bundle: Buffer,
+    version: string,
+  ): Promise<{ accept: () => Promise<void>; restore: () => Promise<void> }>;
+  /** Finish putting the previous bundle back where that failed; does nothing otherwise. */
+  recover(): Promise<void>;
+  /** Run the staged server's `--version`; resolve the reported version (health-check). */
   healthCheck(): Promise<string>;
   notify(stage: 'downloading' | 'staging' | 'restarting' | 'failed', version?: string): void;
   now(): number;
@@ -130,6 +139,20 @@ const findAsset = (assets: ReleaseAsset[], suffix: string): ReleaseAsset | undef
 
 const firstToken = (text: string): string => text.trim().split(/\s+/)[0] ?? '';
 
+/** Whether the previous bundle is live again; the log says why not, as nobody awaits a scheduled
+ *  check. */
+async function isBack(putBack: () => Promise<void>): Promise<boolean> {
+  try {
+    await putBack();
+    return true;
+  } catch (error) {
+    console.error(
+      `self-update: could not put the previous bundle back, the next check tries again: ${String(error)}`,
+    );
+    return false;
+  }
+}
+
 export function createUpdater(
   cfg: SelfUpdateConfig,
   deps: UpdateDeps,
@@ -148,6 +171,13 @@ export function createUpdater(
     lastCheckAt = deps.now();
     if (!cfg.enabled) return 'disabled';
     if (isSourceDeployment(entry)) return 'source-deployment';
+
+    // While a rollback is unfinished the previous bundle is the only one that works, and staging
+    // would delete it.
+    if (!(await isBack(() => deps.recover()))) {
+      deps.notify('failed');
+      return 'rollback-failed';
+    }
 
     try {
       const latest = await deps.fetchLatestRelease(cfg.repo, cfg.channel);
@@ -194,21 +224,20 @@ export function createUpdater(
         if (compareVersions(reported, version) !== 0) {
           throw new Error(`health-check reported ${reported}, expected ${version}`);
         }
+        await staged.accept();
       } catch {
-        try {
-          await staged.restore();
-        } catch {
-          /* the previous bundle is unrecoverable — the operator must intervene */
-        }
+        const back = await isBack(() => staged.restore());
         deps.notify('failed', version);
-        return 'rolled-back';
+        return back ? 'rolled-back' : 'rollback-failed';
       }
 
       deps.notify('restarting', version);
       return 'staged';
     } catch {
+      // A swap that failed half-way may have left no live bundle.
+      const back = await isBack(() => deps.recover());
       deps.notify('failed');
-      return 'error';
+      return back ? 'error' : 'rollback-failed';
     }
   };
 

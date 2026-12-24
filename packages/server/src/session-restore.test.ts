@@ -274,6 +274,12 @@ describe('createRestoreStore', () => {
     expect(store.load('9')).toBe(null);
   });
 
+  it('throws for a file that cannot be read, which says nothing about what is in it', () => {
+    const dir = fresh('unreadable');
+    mkdirSync(join(dir, '3.json'));
+    expect(() => createRestoreStore(dir).load('3')).toThrow(/EISDIR/);
+  });
+
   it('lists nothing when the directory was never created', () => {
     expect(createRestoreStore(join(fresh('empty'), 'nope')).ids()).toEqual([]);
   });

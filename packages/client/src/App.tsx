@@ -4,6 +4,7 @@ import type {
   CliResultEntry,
   JsonObject,
   ScmGroup,
+  ShownTab,
   TabMeta,
   WebAppLink,
 } from '@palmux/shared';
@@ -39,7 +40,7 @@ import {
   formatChord,
   loadBindings,
 } from './keybindings/keybindings';
-import { CommandPalette } from './command-palette/CommandPalette';
+import { CommandPalette, type PaletteFiles } from './command-palette/CommandPalette';
 import { SettingsFields } from './settings/SettingsFields';
 import { reloadApp } from './settings/app-reload';
 import { ConfigEditor, focusLost, type ConfigEditorMode } from './settings/ConfigEditor';
@@ -66,6 +67,7 @@ import {
   SessionTabs,
   TAB_DIRTY_DND_TYPE,
   TAB_DND_TYPE,
+  TabMenu,
   type TabGrouping,
 } from './session/SessionTabs';
 import { displayTitle, pruneRecord, reorderIds } from './session/tab-meta';
@@ -95,7 +97,10 @@ import {
   type DockView,
 } from './session/DockPanel';
 import { TabSheet } from './session/TabSheet';
+import { readSidebarOpen, WorkspaceSidebar, writeSidebarOpen } from './session/WorkspaceSidebar';
 import {
+  FOCUS_TOAST,
+  focusOutcome,
   nextFreeId,
   wsControlUrl,
   readBootIntent,
@@ -113,7 +118,7 @@ import {
   type WindowSelection,
 } from './session/window-selection';
 import { createSplitRegistry } from './session/SplitFocusContext';
-import { requestTabFocus } from './session/tab-focus';
+import { requestTabFocus, takeTabFocus } from './session/tab-focus';
 import { useDictation } from './dictation/useDictation';
 import { DictationHistory } from './dictation/DictationHistory';
 import { layoutKey, useEditorGroups, type Placement } from './session/useEditorGroups';
@@ -126,6 +131,7 @@ import {
   moveTab,
   resizeSash,
   splitPane,
+  swapTab,
   type PaneLayout,
   type PaneLeaf,
   type Rect,
@@ -136,11 +142,15 @@ import {
 import { decide, type WorkspaceEffect, type WorkspaceEvent } from './session/workspaceController';
 import { GroupDropOverlay } from './session/GroupDropOverlay';
 import { GroupsView } from './session/GroupsView';
+import { ComposerBar } from './agent/ComposerBar';
+import { onChatTabsStored, pruneChatTabs, readChatTabs, writeChatTab } from './agent/chat-tabs';
+import { messageOf, useListed } from './agent/shown-session';
 import { type MobileGestures, type TakeSpawnTmux } from './terminal/TerminalPane';
 import { downloadFromServer } from './terminal/download';
 import { NewTabChooser } from './panes/NewTabChooser';
 import type { DropdownMenuItemSpec } from './ui';
 import { Dialog } from './ui/Dialog';
+import { ErrorBoundary } from './ui/ErrorBoundary';
 import { Icon } from './ui/icons';
 import { closeManyMessage } from './session/close-many';
 import {
@@ -149,7 +159,7 @@ import {
   LINE_BREAK_MESSAGE,
   type CreateSpec,
 } from './panes/DashboardBody';
-import { focusedEditor } from './panes/editor-registry';
+import { pressEditorKey } from './panes/editor-registry';
 import { requestGoto, takeGoto } from './panes/editor-goto';
 import { SourceControlView, type ScmOpenTarget } from './scm/SourceControlView';
 import { addScmProject } from './scm/scm-projects';
@@ -157,9 +167,11 @@ import { ReviewHostContext, type ReviewHost } from './review/review-host';
 import { reviewApiFor } from './review/review-registry';
 import { commentsStore, connectCommentsToStatus } from './review/use-comments';
 import { resolveActiveRepo, scmStatusStore } from './scm/status-store';
-import { editorKeyAction } from './mobile/editor-keys';
 import type { KeyMods } from './mobile/key-encoder';
 import { ReviewBar } from './mobile/ReviewBar';
+
+/** The server is told at most this often that the owner is typing in, or pressing on, one terminal. */
+const INTERACT_MS = 1000;
 
 /** How long an unanswered `createTab` for a review url or a pinned open blocks a second one. */
 const PENDING_REVIEW_MS = 5000;
@@ -243,6 +255,8 @@ const NO_OVERRIDES: WindowOverrides = new Map();
 
 /** The tabs a detached window asked to take back and the server has not answered yet: none. */
 const NO_RECLAIM: ReadonlySet<string> = new Set();
+const NONE_ENDED: ReadonlySet<string> = new Set();
+const NONE_ATTACHED: ReadonlyMap<string, string> = new Map();
 
 /** A tab the full list knows and this window does not show: another window holds it. */
 const heldElsewhere = (full: TabMeta[], visible: TabMeta[], id: string): boolean =>
@@ -333,14 +347,34 @@ interface DrawerHold {
  * sit a keyboard's worth below the screen as well.
  */
 function softKeyboardUp(): boolean {
-  if (document.activeElement?.id !== 'mobile-kbd') return false;
+  // Over a chat it types in the composer's own field.
+  if (!document.activeElement?.matches('#mobile-kbd, .composer-bar textarea')) return false;
   const pinned = Number.parseFloat(document.documentElement.style.getPropertyValue('--app-height'));
   return Number.isFinite(pinned) && window.screen.height - pinned > KEYBOARD_GONE_PX;
 }
 
 // No 'settings' member: settings have TWO hosts now, the dock on desktop and
 // the drawer on mobile, and neither is a modal. The third one was the modal.
-type Panel = 'none' | 'tips' | 'keybindings' | 'commandPalette' | 'dictationHistory';
+type Panel = 'none' | 'tips' | 'keybindings' | 'commandPalette' | 'quickOpen' | 'dictationHistory';
+
+/** The files of the project at `repo`. A server without the route answers something else. */
+async function listProjectFiles(repo: string): Promise<PaletteFiles> {
+  let body: Record<string, unknown> | null = null;
+  let ok = false;
+  try {
+    const res = await fetch(`/scm/files?repo=${encodeURIComponent(repo)}`);
+    ok = res.ok;
+    body = (await res.json()) as Record<string, unknown> | null;
+  } catch {
+    // Unreachable, or not JSON: said below, as any other answer that is no listing.
+  }
+  const { root, files, truncated, error } = body ?? {};
+  if (ok && typeof root === 'string' && Array.isArray(files)) {
+    return { status: 'ready', root, files: files as string[], truncated: truncated === true };
+  }
+  const why = typeof error === 'string' ? error : 'Could not list the project’s files';
+  return { status: 'failed', error: why };
+}
 
 /**
  * The ids of the strip's VISIBLE entries in display order: collapsed-group members are excluded.
@@ -454,6 +488,8 @@ export function App() {
   // The remembered selection, when it resolved to a live tab of its kind: the layout's boot choice.
   // Set in the same batch as `sessionsReady`, so the layout's first render sees it.
   const [bootSelection, setBootSelection] = useState<string | null>(null);
+  // The tab a notification's link would open by mistake (see the first `sessions`). Set in that batch too.
+  const [bootAvoid, setBootAvoid] = useState<string | null>(null);
   const [webApps, setWebApps] = useState<WebAppLink[]>([]);
   const [maxUploadBytes, setMaxUploadBytes] = useState(DEFAULT_MAX_UPLOAD_BYTES);
   // The server announced detached windows in its last `ready`: an older one sends no flag, and a
@@ -520,11 +556,19 @@ export function App() {
     },
     [detached],
   );
+  // The tab list on the left edge (session/WorkspaceSidebar.tsx) takes its width from the panes as
+  // the dock does, so it holds their terminals' resize the same way.
+  const [sidebarOpen, setSidebarOpen] = useState(readSidebarOpen);
+  const toggleSidebar = () => {
+    setDockBusy(true);
+    setSidebarOpen(!sidebarOpen);
+    writeSidebarOpen(!sidebarOpen);
+  };
   useEffect(() => {
     if (!dockBusy) return;
     const t = setTimeout(() => setDockBusy(false), DOCK_SETTLE_MS);
     return () => clearTimeout(t);
-  }, [dockBusy, dockView]);
+  }, [dockBusy, dockView, sidebarOpen]);
 
   // Whether Settings shows its form or the raw config.json editor (the "Edit
   // config.json" row opens it), and the file the browser opened into the content
@@ -569,6 +613,8 @@ export function App() {
   chooserPageRef.current = chooserPage;
   const [dirtyTabs, setDirtyTabs] = useState<{ [id: string]: boolean }>({});
   const [sheetTabId, setSheetTabId] = useState<string | null>(null);
+  // The strip's own menu, open on a row of the sidebar.
+  const [rowMenu, setRowMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   // The drawer holds the viewport effect's layout still while it is open, the way
   // a native selection does. A ref, not state: the effect must not re-subscribe
@@ -643,7 +689,13 @@ export function App() {
   // terminal is given the id, so a recycled id never inherits a previous target.
   // `closed`: this window sent the tab's close, so no pane gets the name.
   const pendingTmuxRef = useRef(new Map<string, { name: string | null; closed?: true }>());
+  // The ids this window picked for new terminals, until the server has said that it created them:
+  // `picked` while no pane has asked for one (see `GroupsView`'s `creates`), `asked` from then on. A pane
+  // peeks at its target as it opens its connection.
+  const newTerminalsRef = useRef(new Map<string, 'picked' | 'asked'>());
+  const creates = useCallback((id: string) => newTerminalsRef.current.get(id) === 'picked', []);
   const takeSpawnTmux = useCallback<TakeSpawnTmux>((id, peek) => {
+    if (newTerminalsRef.current.has(id)) newTerminalsRef.current.set(id, 'asked');
     const target = pendingTmuxRef.current.get(id);
     if (peek === undefined) pendingTmuxRef.current.delete(id);
     return target?.closed ? undefined : target?.name;
@@ -651,8 +703,10 @@ export function App() {
   // Every close goes through here. The tmux target goes with the kill, not with the next
   // broadcast: another terminal can have the id by then, and the list never shows it missing.
   // Sent is not done, though: a kill lost with its connection leaves the tab, and its target.
-  const sendKill = useCallback((id: string) => {
-    if (!wsControlRef.current?.sendKill(id)) return;
+  // `nonce` is the terminal's, read BEFORE the user is asked: by the answer another device can have
+  // closed it, and the id can be a terminal nobody asked about.
+  const sendKill = useCallback((id: string, nonce: string | undefined) => {
+    if (!wsControlRef.current?.sendKill(id, nonce)) return;
     const target = pendingTmuxRef.current.get(id);
     if (target) pendingTmuxRef.current.set(id, { ...target, closed: true });
   }, []);
@@ -954,6 +1008,7 @@ export function App() {
     storageKey: layoutKey(myWindow),
     ready: sessionsReady,
     bootSelection,
+    bootAvoid,
     // The New-tab page selects nothing, though `sessionId` keeps the closed tab's id. Handed to the
     // hook, that id would come back as a terminal the moment the mobile layer flips: the one-pane
     // path draws an unlisted id as a fresh terminal, and the restore keeps it pending, so its pane
@@ -1018,6 +1073,36 @@ export function App() {
   const onChooserPage = chooserPage || (groupsEnabled && layoutReady && focusedActive === null);
   const onChooserPageRef = useRef(onChooserPage);
   onChooserPageRef.current = onChooserPage;
+
+  // ── Terminals shown as chat ───────────────────────────────────────────────────
+  // This device's own choice (agent/chat-tabs.ts). The ref is ahead of the render, as `tabsRef` is.
+  const [chatTabs, setChatTabs] = useState(readChatTabs);
+  const chatTabsRef = useRef(chatTabs);
+  const holdChatTabs = useCallback((next: ReadonlySet<string>) => {
+    chatTabsRef.current = next;
+    setChatTabs(next);
+  }, []);
+  useEffect(() => onChatTabsStored(holdChatTabs), [holdChatTabs]);
+  // The keyboard follows the switch of the tab that has it, and only once the switch is on screen:
+  // asked before, the terminal would still count itself as the one on show and keep it.
+  const switchedChatRef = useRef<string | null>(null);
+  const toggleChat = useCallback(
+    (id: string) => {
+      if (id === sessionIdRef.current && !mobileActiveRef.current) switchedChatRef.current = id;
+      holdChatTabs(writeChatTab(chatTabsRef.current, id, !chatTabsRef.current.has(id)));
+    },
+    [holdChatTabs],
+  );
+  useEffect(() => {
+    const id = switchedChatRef.current;
+    switchedChatRef.current = null;
+    if (id !== null) requestTabFocus(id);
+  }, [chatTabs]);
+  // On a phone the composer takes the extra-keys bar's place, and the soft keyboard types in it.
+  const chatShown =
+    mobileActive && !onChooserPage && activeKind === 'terminal' && chatTabs.has(activeTab.id);
+  const chatShownRef = useRef(chatShown);
+  chatShownRef.current = chatShown;
 
   // Terminal ids ever seen in a broadcast — lets the controller's flat close-navigation (the mobile
   // layer, which has no layout to reconcile) tell a killed terminal from a fresh one.
@@ -1227,8 +1312,9 @@ export function App() {
     target: { mode: 'fixed' },
     modeGen: 0,
   });
-  const onImportTheme = useCallback((source: string, target: ThemeTarget) => {
-    if (wsControlRef.current?.sendImportTheme(source)) {
+  // `content` is a pasted theme file's own text; `source` is empty then.
+  const onImportTheme = useCallback((source: string, target: ThemeTarget, content?: string) => {
+    if (wsControlRef.current?.sendImportTheme(source, content)) {
       importTargetRef.current = { target, modeGen: themeModeGenRef.current };
       setImportingTheme(true);
     }
@@ -1285,8 +1371,18 @@ export function App() {
   // Dictated text goes in through `paste`, never `sendInput`: paste is
   // bracketed-paste aware, so even if a line break survived the server's
   // sanitiser the shell would insert it rather than RUN the line.
+  // Words dictated in a chat are for the message being written there, which is settled as the recording
+  // starts: by the time they come the owner may be back at the terminal, where they would be typed into
+  // a shell, or on another conversation.
+  const dictatedMessageRef = useRef<((text: string) => boolean) | null>(null);
   const dictation = useDictation({
     onText: (text) => {
+      const message = dictatedMessageRef.current;
+      if (message) {
+        if (!message(text))
+          showToast('No conversation — saved to dictation history', historyAction);
+        return;
+      }
       const api = registry.focusedApi();
       // Either failure leaves the text ONLY in the server-side history — say
       // so, or a 5-minute dictation silently evaporates.
@@ -1301,6 +1397,18 @@ export function App() {
     onAutoStop: () => showToast('Time limit reached — transcribing what was recorded'),
     maxBytes: maxUploadBytes,
   });
+  const { state: dictationState, toggle: toggleRecording } = dictation;
+  const toggleDictation = useCallback(() => {
+    if (dictationState === 'idle') {
+      const id = sessionIdRef.current;
+      const inChat =
+        activeKindRef.current === 'terminal' &&
+        !onChooserPageRef.current &&
+        chatTabsRef.current.has(id);
+      dictatedMessageRef.current = inChat ? messageOf(id) : null;
+    }
+    toggleRecording();
+  }, [dictationState, toggleRecording]);
 
   // The dictation notification pins to the FOCUSED pane's corner — in split
   // mode it must identify which terminal the text will land in.
@@ -1320,6 +1428,18 @@ export function App() {
   const [panel, setPanel] = useState<Panel>('none');
   const panelRef = useRef(panel);
   panelRef.current = panel;
+  // Quick Open lists the active project afresh each time it opens. Only the latest listing counts.
+  const [projectFiles, setProjectFiles] = useState<PaletteFiles>({ status: 'no-project' });
+  const listingRef = useRef(0);
+  const openQuickOpen = () => {
+    const listing = ++listingRef.current;
+    setPanel('quickOpen');
+    setProjectFiles({ status: activeScmRepo ? 'loading' : 'no-project' });
+    if (!activeScmRepo) return;
+    void listProjectFiles(activeScmRepo).then((files) => {
+      if (listingRef.current === listing) setProjectFiles(files);
+    });
+  };
 
   // A pane's terminal input is blocked while a panel/chooser is up.
   const paneBlocked = useCallback(
@@ -1327,12 +1447,14 @@ export function App() {
     [],
   );
   // The soft KEYBOARD is additionally blocked when no terminal is on screen: it
-  // types into a PTY, and an editor tab has Monaco's own input instead.
+  // types into a PTY, and an editor tab has Monaco's own input instead, as a
+  // terminal under its chat has the composer.
   const kbdBlocked = useCallback(
     () =>
       panelRef.current !== 'none' ||
       newTabOpenRef.current ||
       chooserPageRef.current ||
+      chatShownRef.current ||
       activeKindRef.current !== 'terminal',
     [],
   );
@@ -1355,8 +1477,8 @@ export function App() {
    * The extra-keys bar offers every key here BEFORE encoding it to PTY bytes.
    *
    * On a terminal tab this returns false immediately and nothing changes. On an
-   * editor tab it drives Monaco by COMMAND — measured: Monaco 0.55 takes input
-   * through the EditContext API and ignores synthetic keyboard events entirely,
+   * editor tab it drives the editor on screen by COMMAND — measured: Monaco 0.55 takes
+   * input through the EditContext API and ignores synthetic keyboard events entirely,
    * so there is no event to forward and `editor.trigger` is the only route.
    * The bar is present on every mobile tab but a review (it is the only way to the
    * drawer), so without this its keys would be visible and dead on half the tabs.
@@ -1367,15 +1489,8 @@ export function App() {
     // still "focused" — checking that sent every key to an invisible shell and
     // the editor never saw one. Measured: END did nothing on an editor tab.
     if (activeKindRef.current === 'terminal') return false;
-    const editor = focusedEditor();
-    if (!editor) return false;
-    const action = editorKeyAction(name, mods);
-    if (action.kind === 'none') return false;
-    if (action.kind === 'type') editor.type(action.text);
-    else editor.run(action.id);
-    // The press moved DOM focus onto the bar's button; put it back or the
-    // NEXT press has nothing to act on.
-    editor.focus();
+    // Taken even when it does nothing there: it was meant for what is on screen, not for a shell.
+    pressEditorKey(sessionIdRef.current, name, mods);
     return true;
   }, []);
   const onPasteImage = useCallback(
@@ -1405,7 +1520,30 @@ export function App() {
   // listeners (and drop `--app-height`) on every render. It reads `raise`
   // through this ref instead.
   const kbdRaiseRef = useRef(kbd.raise);
-  kbdRaiseRef.current = kbd.raise;
+  // Over a chat the keyboard is raised in the composer's field, by the same blur and focus.
+  const composerFieldRef = useRef<HTMLTextAreaElement>(null);
+  const raiseComposer = useCallback(() => {
+    composerFieldRef.current?.blur();
+    composerFieldRef.current?.focus({ preventScroll: true });
+  }, []);
+  kbdRaiseRef.current = chatShown ? raiseComposer : kbd.raise;
+  // `#mobile-kbd` hears nothing while a chat is shown. A keyboard that is up there moves to the
+  // composer, or goes down when no session can be written to: left up, it would eat what is typed.
+  // Which it is shows with the chat's first list, a moment after it opens: until then the keyboard is
+  // down, and it comes up again unless the owner has gone on to something else.
+  const chatListed = useListed(activeTab.id);
+  const kbdOwedRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (chatShown && document.activeElement === taRef.current) {
+      taRef.current?.blur();
+      kbdOwedRef.current = activeTab.id;
+    }
+    const isOwed = chatShown && kbdOwedRef.current === activeTab.id;
+    if (isOwed && !chatListed) return;
+    kbdOwedRef.current = null;
+    if (!isOwed || document.activeElement !== document.body) return;
+    if (composerFieldRef.current?.disabled === false) raiseComposer();
+  }, [chatShown, chatListed, activeTab.id, raiseComposer]);
 
   // Upload picker / clipboard-paste target the focused terminal pane; guard the
   // entry points so a non-terminal tab shows a toast instead of a silent drop.
@@ -1471,9 +1609,9 @@ export function App() {
       uploadFile: guardedOpenPicker,
       uploadImages: guardedOpenImagePicker,
       downloadFile: doDownload,
-      dictate: dictation.toggle,
+      dictate: toggleDictation,
     }),
-    [guardedOpenPicker, guardedOpenImagePicker, doDownload, dictation.toggle],
+    [guardedOpenPicker, guardedOpenImagePicker, doDownload, toggleDictation],
   );
 
   /**
@@ -1551,15 +1689,55 @@ export function App() {
 
   // A new terminal's id: the client picks one that no tab and no pane holds (any may not be
   // broadcast yet), and the PTY spawns on the first /ws attach.
-  const freshTerminalId = useCallback((): string => {
-    const exclude = [...tabsRef.current.map((t) => t.id), sessionIdRef.current];
+  // The ids the server refused since the last list: another window's terminals, which this list cannot
+  // name yet. Two of them would be asked for in turn, without end and each at once.
+  const refusedIdsRef = useRef(new Set<string>());
+  const freshTerminalId = useCallback((listed: TabMeta[] = tabsRef.current): string => {
+    const exclude = [...listed.map((t) => t.id), ...refusedIdsRef.current, sessionIdRef.current];
     const current = layoutRef.current;
     if (current) for (const l of leaves(current)) for (const t of l.tabs) exclude.push(t.id);
     const id = nextFreeId(exclude);
     // A terminal whose shell never started can leave its tmux target under an id that is free again.
     pendingTmuxRef.current.delete(id);
+    newTerminalsRef.current.set(id, 'picked');
     return id;
   }, []);
+
+  // Another window picked the same id and the server gave it that one, so this window's terminal gets
+  // another: in the same pane, for the same tmux session. The tab under the old id is left alone.
+  // `listed` is the tab list that says so, when that is what does.
+  const takenInDragRef = useRef<string[]>([]);
+  const onIdTaken = useCallback(
+    (taken: string, listed?: TabMeta[]) => {
+      refusedIdsRef.current.add(taken);
+      // A sash drag refuses every other change of the layout (see `commitLayout`), and the pane says
+      // this once: it is done when the drag is over (`endSashDrag`).
+      if (sashStartRef.current !== null) {
+        takenInDragRef.current.push(taken);
+        return;
+      }
+      newTerminalsRef.current.delete(taken);
+      const held =
+        groupsEnabledRef.current && layoutRef.current && leafHolding(layoutRef.current, taken);
+      // No pane holds it on the phone, nor before the first layout is drawn: the selection says it.
+      if ((held ? held.active : sessionIdRef.current) !== taken) return;
+      const id = freshTerminalId(listed);
+      seenTermIdsRef.current.delete(id);
+      const target = pendingTmuxRef.current.get(taken);
+      pendingTmuxRef.current.delete(taken);
+      if (target) pendingTmuxRef.current.set(id, target);
+      if (takeTabFocus(taken)) requestTabFocus(id);
+      pendingTabs.delete(taken);
+      if (!held) {
+        showTab(id);
+        return;
+      }
+      pendingTabs.add(id);
+      if (sessionIdRef.current === taken) sessionIdRef.current = id;
+      commitLayout((current) => swapTab(current, taken, { id, kind: 'terminal' }));
+    },
+    [freshTerminalId, showTab, pendingTabs, commitLayout],
+  );
 
   // Apply one declarative effect from the workspace controller.
   const applyEffect = useCallback(
@@ -1665,6 +1843,101 @@ export function App() {
           : [],
     [groupsEnabled, activeKey, sessionId, onChooserPage],
   );
+
+  // ── Who is looking ────────────────────────────────────────────────────────────
+  // The server marks a waiting terminal as seen, and sends no notification about one, by what a
+  // window says it shows. It keeps that per connection, so it is said again on every open (the
+  // control socket's `onOpen`). Null until the first list has been laid out: before that this window
+  // shows nothing it could name. The New-tab page draws no pane, whatever the layout holds.
+  const shownTabsRef = useRef<ShownTab[] | null>(null);
+  const sendViewing = useCallback(() => {
+    if (shownTabsRef.current === null) return;
+    const visible = document.visibilityState === 'visible' && document.hasFocus();
+    wsControlRef.current?.sendViewing(shownTabsRef.current, visible);
+  }, []);
+  // The terminal each pane is on (`TabMeta.nonce`), by tab, as the pane's own connection says it. The
+  // list cannot: under one id it can name a terminal the pane is not on, given that id while this window
+  // was offline or created by another window that picked the same one, and nobody has seen that one here.
+  const [paneNonces, setPaneNonces] = useState(NONE_ATTACHED);
+  // `null` is a pane whose connection is down or ended: its last screen stays up, and what the terminal
+  // does now is not on it.
+  const onTerminalAttached = useCallback((id: string, nonce: string | null) => {
+    if (nonce !== null) newTerminalsRef.current.delete(id);
+    setPaneNonces((prev) => {
+      if ((prev.get(id) ?? null) === nonce) return prev;
+      const next = new Map(prev);
+      if (nonce === null) next.delete(id);
+      else next.set(id, nonce);
+      return next;
+    });
+  }, []);
+  // A terminal under its end card is not being looked at: it runs on elsewhere, or another one has its
+  // id, and what either does is to be told.
+  const [endedIds, setEndedIds] = useState<ReadonlySet<string>>(NONE_ENDED);
+  const onTerminalEndCard = useCallback((id: string, shown: boolean) => {
+    setEndedIds((prev) => {
+      if (prev.has(id) === shown) return prev;
+      return new Set(shown ? [...prev, id] : [...prev].filter((other) => other !== id));
+    });
+  }, []);
+  const drawnIds = layoutReady && !onChooserPage ? activeIds : [];
+  // Each with its nonce: another terminal under the same id is another thing to see.
+  const shownKey = drawnIds
+    .filter((id) => !endedIds.has(id))
+    .map((id) => `${id}:${paneNonces.get(id) ?? ''}`)
+    .join(' ');
+  useEffect(() => {
+    if (!layoutReady) return;
+    shownTabsRef.current = shownKey
+      .split(' ')
+      .filter(Boolean)
+      .map((key) => {
+        const [id, nonce] = key.split(':') as [string, string];
+        return nonce ? { id, nonce } : { id };
+      });
+    sendViewing();
+  }, [layoutReady, shownKey, sendViewing]);
+  useEffect(() => {
+    window.addEventListener('focus', sendViewing);
+    window.addEventListener('blur', sendViewing);
+    document.addEventListener('visibilitychange', sendViewing);
+    return () => {
+      window.removeEventListener('focus', sendViewing);
+      window.removeEventListener('blur', sendViewing);
+      document.removeEventListener('visibilitychange', sendViewing);
+    };
+  }, [sendViewing]);
+  // The owner's own key or press on a terminal, which also counts as having seen it. Read from the
+  // DOM's events alone: what a terminal reports by itself goes out on its data socket. On the phone
+  // the keyboard and the bar are outside the pane and act on the active tab.
+  const interactAtRef = useRef(new Map<string, number>());
+  useEffect(() => {
+    const onInput = (e: Event) => {
+      const target = e.target instanceof Element ? e.target : null;
+      const pane = target?.closest<HTMLElement>('[data-terminal-tab]');
+      let id = pane?.dataset['terminalTab'];
+      if (!pane && target?.closest('#mobile-kbd, #extra-keys-bar, .composer-bar')) {
+        if (activeKindRef.current === 'terminal' && !onChooserPageRef.current)
+          id = sessionIdRef.current;
+      }
+      // Only a terminal this window says it shows: a press on the card over an ended one, or a key the
+      // phone types at it, is no look at what it does.
+      const shown = shownTabsRef.current?.find((tab) => tab.id === id);
+      if (!shown) return;
+      const { nonce } = shown;
+      const terminal = `${shown.id}:${nonce ?? ''}`;
+      const last = interactAtRef.current.get(terminal);
+      if (last !== undefined && Date.now() - last < INTERACT_MS) return;
+      if (wsControlRef.current?.sendInteract(shown.id, nonce))
+        interactAtRef.current.set(terminal, Date.now());
+    };
+    window.addEventListener('keydown', onInput, true);
+    window.addEventListener('pointerdown', onInput, true);
+    return () => {
+      window.removeEventListener('keydown', onInput, true);
+      window.removeEventListener('pointerdown', onInput, true);
+    };
+  }, []);
   const stripOf = useCallback(
     (tabId: string): string[] => {
       if (!groupsEnabledRef.current) return visibleTabsRef.current.map((t) => t.id);
@@ -2092,6 +2365,7 @@ export function App() {
       // A close sent on the connection before may never have arrived, so its tab can be started
       // again. If it did arrive, the list that follows leaves the tab out and drops the target.
       for (const [id, { name }] of pendingTmuxRef.current) pendingTmuxRef.current.set(id, { name });
+      sendViewing();
     });
     // A detached window takes back the tabs its layout holds that `list` shows with no owner
     // (design D6), plus the tab it was opened for on its first open only. Always INTO this window,
@@ -2183,6 +2457,7 @@ export function App() {
           requestTabFocus(msg.id);
         if (!create?.silent && preview !== 'silent') dispatch({ type: 'tabCreated', id: msg.id });
       } else if (msg.type === 'sessions') {
+        refusedIdsRef.current.clear();
         // The tab that replaced `id` in place (design D3a), counted only on the broadcast that
         // first lists it: the server keeps the hint on the record, so a later broadcast can still
         // name an id since recycled for an unrelated tab. Read before anything moves `tabsRef`.
@@ -2222,6 +2497,12 @@ export function App() {
         for (const { id } of tabsRef.current) {
           if (!msg.tabs.some((t) => t.id === id)) pendingTmuxRef.current.delete(id);
         }
+        // An id whose pane went before it asked for the terminal is anyone's again.
+        for (const id of newTerminalsRef.current.keys()) {
+          const kept = layoutRef.current && leafHolding(layoutRef.current, id);
+          const selected = id === sessionIdRef.current && !onChooserPageRef.current;
+          if (!kept && !selected) newTerminalsRef.current.delete(id);
+        }
         // A terminal this window picked an id for is pending until a broadcast lists it, and from
         // then on the server's list is the truth. The layout hook forgets the ids it RENDERS with
         // a list, and two frames batched into one render show only the second: one that lists a
@@ -2232,10 +2513,28 @@ export function App() {
         // listed kind only while the id is still pending, and the hook forgets that one after the
         // render that adopted it.
         for (const t of msg.tabs) {
+          // Listed for another window first: that one created it, and the pane here would go with it.
+          // A tab of another kind under the id of a terminal this window asked for is another's too,
+          // and the pane would become that tab before the server has refused the terminal.
+          const elsewhere = (t.window ?? null) !== myWindow;
+          const awaited = newTerminalsRef.current.has(t.id);
+          if (elsewhere ? awaited || pendingTabs.has(t.id) : awaited && t.kind !== 'terminal')
+            onIdTaken(t.id, msg.tabs);
+          // A server that names no terminals tells no pane that its own was created.
+          else if (awaited && t.nonce === undefined) newTerminalsRef.current.delete(t.id);
           const held = layoutRef.current && leafHolding(layoutRef.current, t.id);
           const heldKind = held ? held.tabs.find((r) => r.id === t.id)?.kind : undefined;
           if (heldKind === undefined || heldKind === t.kind) pendingTabs.delete(t.id);
         }
+        // Ids are recycled, so a closed terminal takes its place among the chats with it. Read from
+        // the whole list: a terminal another window shows is still open.
+        holdChatTabs(
+          pruneChatTabs(
+            chatTabsRef.current,
+            (id) =>
+              pendingTabs.has(id) || msg.tabs.some((t) => t.id === id && t.kind === 'terminal'),
+          ),
+        );
         // Group model + collapse pruning is owned by useTabGroups. An older server
         // (or a pre-groups broadcast) omits `groups` → treat as none (the parse
         // layer defaults it; this also guards direct injection in tests).
@@ -2259,10 +2558,16 @@ export function App() {
           // and before the resolve, which must see what it moved into this window.
           reclaim(msg.tabs);
           const shown = visibleTabsRef.current;
+          // A notification's link, to a terminal that may have closed or moved since it was sent. When
+          // it names nothing this window can show, the window starts much as a plain `/` does.
+          const link = boot.kind === 'focus' ? focusOutcome(boot, msg.tabs, shown) : null;
+          if (link !== null && link !== 'select') showToast(FOCUS_TOAST[link]);
           if (boot.kind === 'new') {
             // The list is here, so `nextFreeId` can finally pick an id that is
             // actually free.
             createTabRef.current?.({ kind: 'terminal' });
+          } else if (boot.kind === 'focus' && link === 'select') {
+            showTab(boot.id);
           } else if (boot.kind === 'legacy' && !heldElsewhere(msg.tabs, shown, boot.id)) {
             // A legacy `/<id>` names its tab outright: nothing else tells the layout to show it.
             // An id the list lacks is a fresh terminal, as it always was. One another window holds
@@ -2272,8 +2577,12 @@ export function App() {
             // A detached window was opened for a tab (`?tab=`), which wins when this window shows it.
             const named =
               boot.kind === 'detached' && boot.tab !== null ? selectionFor(shown, boot.tab) : null;
+            // The terminal a link named has closed and its id can be another tab's by now, which would be
+            // taken for it: nothing opens that one but the user.
+            const avoid = boot.kind === 'focus' && link === 'gone' ? boot.id : null;
+            const openable = shown.filter((t) => t.id !== avoid);
             const stored = named ?? readSelection(myWindow);
-            const remembered = resolveStoredSelection(shown, stored);
+            const remembered = resolveStoredSelection(openable, stored);
             // With editor groups the layout owns the selection: a restored one already knows which
             // pane shows what, so a remembered tab that no longer resolves must not override it
             // (`resolveSelection` would guess the first tab). With no saved layout the pick seeds
@@ -2281,7 +2590,7 @@ export function App() {
             const target =
               groupsEnabledRef.current && remembered === null && hasSavedLayout()
                 ? null
-                : resolveSelection({ stored, tabs: shown });
+                : resolveSelection({ stored, tabs: openable });
             // Coming back on the remembered tab RESTORES a selection, it does not
             // make one, so the persist effect's baseline starts at it. Without that
             // the effect read the reload as a change and copied this window's tab
@@ -2291,9 +2600,12 @@ export function App() {
             if (!detached && stored && target === stored.id && readLastTab()) {
               lastStoredRef.current = stored;
             }
-            if (groupsEnabledRef.current) setBootSelection(remembered);
+            if (groupsEnabledRef.current) {
+              setBootSelection(remembered);
+              setBootAvoid(avoid);
+            }
             if (target) showTab(target);
-            else if (shown.length === 0) setChooserPage(true);
+            else if (openable.length === 0) setChooserPage(true);
           }
         } else {
           // Close-navigation (active tab gone → neighbor / New-tab page) is a
@@ -2423,6 +2735,9 @@ export function App() {
     writeTabsRef,
     dropOptimistic,
     heldTabIds,
+    sendViewing,
+    holdChatTabs,
+    onIdTaken,
   ]);
 
   // The chooser is never a floating box: it opens in whichever CONTAINER this
@@ -2499,7 +2814,10 @@ export function App() {
     // The two that open a dock view are not wired in a detached window, which has no dock: the
     // chord falls through to the terminal and the palette does not offer them.
     ...(detached ? {} : { openSourceControl, settings: openSettings }),
+    // Nor where there is no sidebar to switch.
+    ...(detached || mobileActive ? {} : { toggleSidebar }),
     commandPalette: () => setPanel('commandPalette'),
+    quickOpen: openQuickOpen,
     search: () => registry.focusedApi()?.openSearch(),
     newTab: openNewTab,
     newEditorTab: () => createTab({ kind: 'editor' }, true),
@@ -2525,7 +2843,7 @@ export function App() {
           splitDown: () => splitFocused('bottom'),
         }
       : {}),
-    dictate: dictation.toggle,
+    dictate: toggleDictation,
     dictationHistory: () => setPanel('dictationHistory'),
     // Upload and download are RAIL actions, and the desktop action cluster that
     // used to hold them is gone. These are the keyboard route to them, and they
@@ -2546,6 +2864,10 @@ export function App() {
             else if (res) showToast(res === 'on' ? 'Word wrap on' : 'Word wrap off');
           },
         }
+      : {}),
+    // The active terminal's own switch; on any other tab the chord reaches the page.
+    ...(!onChooserPage && sessionId && activeTab.kind === 'terminal'
+      ? { toggleChat: () => toggleChat(activeTab.id) }
       : {}),
     increaseFontSize: () => updateSettings({ fontSize: settingsRef.current.fontSize + 1 }),
     decreaseFontSize: () => updateSettings({ fontSize: settingsRef.current.fontSize - 1 }),
@@ -2592,7 +2914,8 @@ export function App() {
   // Close = kill, with kind-appropriate confirmation owned here.
   const closeTab = useCallback(
     (id: string) => {
-      const kind = tabsRef.current.find((t) => t.id === id)?.kind ?? 'terminal';
+      const tab = tabsRef.current.find((t) => t.id === id);
+      const kind = tab?.kind ?? 'terminal';
       if (kind === 'terminal') {
         if (
           !window.confirm(
@@ -2604,7 +2927,7 @@ export function App() {
       } else if (kind === 'editor' && dirtyRef.current[id]) {
         if (!window.confirm('This editor tab has unsaved changes. Close and discard them?')) return;
       }
-      sendKill(id);
+      sendKill(id, tab?.nonce);
     },
     [sendKill],
   );
@@ -2653,7 +2976,7 @@ export function App() {
         `Close ${victims.length} tab${victims.length > 1 ? 's' : ''}?`,
       );
       if (!message || !window.confirm(message)) return;
-      for (const { id } of victims) sendKill(id);
+      for (const { id, nonce } of victims) sendKill(id, nonce);
     },
     [sendKill],
   );
@@ -2697,6 +3020,11 @@ export function App() {
     (id: string, name: string) => wsControlRef.current?.sendUpdateTab({ id, name }),
     [],
   );
+  // From the sidebar, where a row has no field to type in.
+  const askTabName = (tab: TabMeta) => {
+    const name = window.prompt('Tab name', tab.name ?? '');
+    if (name !== null) renameTab(tab.id, name.trim());
+  };
   const recolorTab = useCallback(
     (id: string, color: string) => wsControlRef.current?.sendUpdateTab({ id, color }),
     [],
@@ -3580,10 +3908,21 @@ export function App() {
   // compound: `sashStartRef` is that layout, taken when the drag starts and dropped when it ends
   // however it ends (release, cancel, or the sash unmounting). Each frame is drawn live and saved
   // only at the end.
-  const sashDragging = useCallback((on: boolean) => {
-    sashStartRef.current = on ? layoutRef.current : null;
-    sashFrameRef.current = sashStartRef.current;
-  }, []);
+  const endSashDrag = useCallback(() => {
+    sashStartRef.current = null;
+    for (const id of takenInDragRef.current.splice(0)) onIdTaken(id);
+  }, [onIdTaken]);
+  const sashDragging = useCallback(
+    (on: boolean) => {
+      if (!on) {
+        endSashDrag();
+        return;
+      }
+      sashStartRef.current = layoutRef.current;
+      sashFrameRef.current = layoutRef.current;
+    },
+    [endSashDrag],
+  );
   const dragSash = useCallback(
     (sash: SashGeometry, deltaFraction: number) => {
       const start = sashStartRef.current;
@@ -3592,7 +3931,7 @@ export function App() {
       // from before it, and applying the delta to it would put the old shape back. Later frames
       // are ignored until the next drag; the release saves what the broadcast left.
       if (layoutRef.current !== sashFrameRef.current) {
-        sashStartRef.current = null;
+        endSashDrag();
         return;
       }
       const next = resizeSash(start, sash.path, sash.index, deltaFraction);
@@ -3600,15 +3939,15 @@ export function App() {
       layoutRef.current = next;
       setLiveLayout(next);
     },
-    [setLiveLayout],
+    [setLiveLayout, endSashDrag],
   );
   // Reads the layout from the ref, not from state: it runs right after the final frame, before
   // React has rendered it, and also from a sash's unmount path after a broadcast reshaped the
   // layout. Whichever it is, the ref holds the layout the window now has.
   const settleSash = useCallback(() => {
-    sashStartRef.current = null;
+    endSashDrag();
     if (layoutRef.current) commitLayoutValue(layoutRef.current);
-  }, [commitLayoutValue]);
+  }, [commitLayoutValue, endSashDrag]);
 
   // One pane's strip. Every callback that depends on the pane is made once per pane and keeps its
   // identity (reading the layout through refs), so a sash frame, which re-renders GroupsView, does
@@ -3671,6 +4010,9 @@ export function App() {
   // `onChooserPage`, not `chooserPage`: the render that empties the focused pane is already the page,
   // or the pane host mounts a pane for the tab its id came back as.
   const newTabPageUp = onChooserPage || !sessionId;
+  // Only where a new window can hold the tab: the server supports it, and not on a phone.
+  const popout = capDetached && !mobileActive ? doPopout : undefined;
+  const menuTab = rowMenu ? visibleTabs.find((t) => t.id === rowMenu.id) : undefined;
   const renderStrip = (leaf: PaneLeaf) => {
     const handlers = handlersFor(leaf.id);
     return (
@@ -3688,8 +4030,7 @@ export function App() {
         onRecolor={recolorTab}
         onSplit={doSplit}
         onPin={pinTab}
-        // Only where a new window can hold the tab: the server supports it, and not on a phone.
-        onPopout={capDetached && !mobileActive ? doPopout : undefined}
+        onPopout={popout}
         onMoveToMain={detached ? doMoveToMain : undefined}
         onDrag={onDragTab}
         dragTabId={dragTabId}
@@ -3697,6 +4038,8 @@ export function App() {
         onReorder={handlers.onReorder}
         onDropFromOtherPane={handlers.onDropFromOtherPane}
         grouping={handlers.grouping}
+        chatOn={chatTabs}
+        onToggleChat={toggleChat}
       />
     );
   };
@@ -3711,6 +4054,23 @@ export function App() {
       {!mobileActive && !detached && <div className="wco-titlebar" />}
 
       <div className="content-row">
+        {/* A throw in it must not take the panes down with it. */}
+        {!mobileActive && !detached && sidebarOpen && (
+          <ErrorBoundary label="Sidebar">
+            <WorkspaceSidebar
+              tabs={visibleTabs}
+              groups={groups}
+              collapsedGroups={collapsedGroups}
+              activeIds={activeIds}
+              current={onChooserPage ? '' : sessionId}
+              onSelect={chooseTab}
+              onMoveTab={moveTabInTree}
+              onMoveGroup={moveGroupInTree}
+              onToggleGroup={toggleGroup}
+              onTabMenu={(id, at) => setRowMenu({ id, ...at })}
+            />
+          </ErrorBoundary>
+        )}
         <div className="content-area" ref={contentRef}>
           {/* The pane grid: every strip, terminal, non-terminal pane, drop overlay and sash is a flat
               child of GroupsView, placed by the rects the layout computes. */}
@@ -3748,6 +4108,12 @@ export function App() {
               takeSpawnTmux={takeSpawnTmux}
               terminalGestures={terminalGestures}
               window={myWindow}
+              onTerminalEndCard={onTerminalEndCard}
+              onIdTaken={onIdTaken}
+              onTerminalAttached={onTerminalAttached}
+              creates={creates}
+              chatOn={chatTabs}
+              onToggleChat={toggleChat}
               tabs={visibleTabs}
               webApps={webApps}
               quickLinks={settings.quickLinks}
@@ -3811,7 +4177,7 @@ export function App() {
               elapsedMs={Math.max(0, recNow - recStart)}
               narrow={mobileActive}
               phase={dictation.state === 'working' ? 'transcribing' : 'recording'}
-              onStop={dictation.toggle}
+              onStop={toggleDictation}
             />
           )}
         </div>
@@ -3824,6 +4190,7 @@ export function App() {
             onView={openDockView}
             actions={railActions}
             menu={{ items: appMenuItems }}
+            sidebar={{ open: sidebarOpen, onToggle: toggleSidebar }}
           >
             {dockView === 'settings' && (
               <ConfigEditor mode={cfgMode} onMode={setCfgMode} onDirtyChange={onConfigDirty} />
@@ -4010,6 +4377,24 @@ export function App() {
         />
       )}
 
+      {rowMenu && menuTab && (
+        <TabMenu
+          tab={menuTab}
+          at={rowMenu}
+          allTabs={visibleTabs}
+          grouping={tabGrouping}
+          onRename={() => askTabName(menuTab)}
+          onDismiss={() => setRowMenu(null)}
+          onPin={pinTab}
+          onRecolor={recolorTab}
+          onSplit={doSplit}
+          onPopout={popout}
+          chatOn={chatTabs}
+          onToggleChat={toggleChat}
+          onClose={closeTab}
+          onCloseMany={closeMany}
+        />
+      )}
       {sheetTabId !== null && !detached && (
         <TabSheet
           tab={visibleTabs.find((t) => t.id === sheetTabId) ?? { id: sheetTabId, kind: 'terminal' }}
@@ -4021,6 +4406,8 @@ export function App() {
           onRemoveFromGroup={removeFromGroup}
           onCloseTab={closeTab}
           onPin={pinTab}
+          chatOn={chatTabs.has(sheetTabId)}
+          onToggleChat={toggleChat}
           onDismiss={() => setSheetTabId(null)}
         />
       )}
@@ -4041,7 +4428,16 @@ export function App() {
           onSwipe={(dir) => (dir === 'right' ? leaveReview() : openDrawer())}
         />
       )}
-      {mobileActive && (activeTab.kind !== 'review' || onChooserPage) && (
+      {/* A terminal shown as chat gives the slot to the message being written, which keeps the
+          drawer's swipe too, session or not. */}
+      {chatShown && (
+        <ComposerBar
+          tabId={activeTab.id}
+          fieldRef={composerFieldRef}
+          onSwipe={(dir) => (dir === 'right' ? raiseComposer() : openDrawer())}
+        />
+      )}
+      {mobileActive && !chatShown && (activeTab.kind !== 'review' || onChooserPage) && (
         <ExtraKeysBar
           ref={barRef}
           config={extraKeys}
@@ -4059,7 +4455,7 @@ export function App() {
           onHeightChange={onBarHeight}
           onAction={(a) => {
             if (a === 'keyboard') kbd.toggle();
-            else if (a === 'dictate') dictation.toggle();
+            else if (a === 'dictate') toggleDictation();
           }}
           // Swipe LEFT→RIGHT always raises the keyboard (never toggles — "open
           // it, no matter what"); RIGHT→LEFT pulls in the drawer from the
@@ -4129,6 +4525,16 @@ export function App() {
             if (!api) showToast('Focus a terminal to insert into');
             else if (!api.paste(text)) showToast('Terminal not connected');
           }}
+        />
+      )}
+      {/* Keyed apart from the command palette, or one would open on the other's query. */}
+      {panel === 'quickOpen' && (
+        <CommandPalette
+          key="files"
+          files={projectFiles}
+          onOpenFile={openPreviewFile}
+          vimMode={settings.vimInputMode}
+          onClose={() => setPanel('none')}
         />
       )}
       {panel === 'commandPalette' && (

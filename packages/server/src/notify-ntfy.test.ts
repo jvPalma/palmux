@@ -107,6 +107,7 @@ describe('behind attention', () => {
     const attention = createAttention({
       onChange: (change) => published.push(publisher.publish(change)),
       resolvePlace: (key) => places[key] ?? { terminals: [] },
+      isCurrent: () => true,
       log: () => {},
     });
     const settled = () => Promise.all(published);
@@ -115,7 +116,7 @@ describe('behind attention', () => {
 
   it('publishes nothing while a focused window shows the terminal', async () => {
     const { attention, settled, fetch } = wired();
-    attention.setViewing(laptop, ['3'], true);
+    attention.setViewing(laptop, [{ id: '3' }], true);
     attention.setAgent('r1', PANE, 'waiting');
     await settled();
     expect(fetch).not.toHaveBeenCalled();
@@ -123,9 +124,18 @@ describe('behind attention', () => {
 
   it('publishes when the only window showing it is not looked at', async () => {
     const { attention, settled, fetch } = wired();
-    attention.setViewing(laptop, ['3'], false);
+    attention.setViewing(laptop, [{ id: '3' }], false);
     attention.setAgent('r1', PANE, 'waiting');
     await settled();
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('publishes once for the questions an agent asks before anyone has looked', async () => {
+    const { attention, settled, fetch } = wired();
+    attention.setAgent('r1', PANE, 'waiting', 'Permission: Bash', { asks: true });
+    attention.setAgent('r1', PANE, 'waiting', 'Permission: Edit', { asks: true });
+    await settled();
+    expect(attention.shownAttention('3')?.message).toBe('Permission: Edit');
     expect(fetch).toHaveBeenCalledOnce();
   });
 

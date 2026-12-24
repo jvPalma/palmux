@@ -79,6 +79,7 @@ export function authPageHtml(next: string, error = false): string {
   button { margin-top:14px; width:100%; padding:12px; border:0; border-radius:9px;
     background:#a6e3a1; color:#11111b; font:600 15px/1 system-ui; cursor:pointer; }
   .err { color:#f38ba8; font-size:13px; margin-top:12px; ${error ? '' : 'display:none;'} }
+  .agents { display:block; margin-top:18px; color:#9399b2; font-size:13px; }
 </style>
 </head>
 <body>
@@ -90,6 +91,7 @@ export function authPageHtml(next: string, error = false): string {
   <input type="hidden" name="next" value="${safeNextAttr}" />
   <button type="submit">Authenticate</button>
   <div class="err">Invalid token — try again.</div>
+  <a class="agents" href="/palmux-skill-and-mcp.txt">Agent-only instructions</a>
 </form>
 </body>
 </html>`;

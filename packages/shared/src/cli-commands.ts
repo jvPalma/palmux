@@ -14,3 +14,10 @@ export const CLI_COMMANDS = [
   'agent-hook',
 ] as const;
 export type CliCommand = (typeof CLI_COMMANDS)[number];
+
+/** What `palmux notify` can say; `none` takes the mark back. */
+export const NOTIFY_STATES = ['working', 'waiting', 'done', 'none'] as const;
+export type NotifyState = (typeof NOTIFY_STATES)[number];
+
+export const isNotifyState = (state: unknown): state is NotifyState =>
+  NOTIFY_STATES.some((known) => known === state);

@@ -1,12 +1,7 @@
 // The four `/agent` requests: what goes on the wire, and that every way one can fail comes back as a
 // reason to show rather than as an exception.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  fetchAgentSessions,
-  fetchTranscriptPage,
-  postAgentKey,
-  postAgentText,
-} from './agent-api';
+import { fetchAgentSessions, fetchTranscriptPage, postAgentKey, postAgentText } from './agent-api';
 
 const answer = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
 beforeEach(() => vi.stubGlobal('fetch', answer));
@@ -30,7 +25,8 @@ describe('the reads', () => {
   it('asks for the start of a transcript with no cursor and no file', async () => {
     answer.mockResolvedValue(json(page));
     expect(await fetchTranscriptPage(target, null)).toEqual({ ok: true, value: page });
-    expect(answer.mock.calls[0]?.[0]).toBe('/agent/transcript?tab=3&reg=r+1');
+    // The conversation too: the same Claude may be in another one by now.
+    expect(answer.mock.calls[0]?.[0]).toBe('/agent/transcript?tab=3&reg=r+1&session=c1');
   });
 
   it('hands back the cursor and the file as they were given', async () => {

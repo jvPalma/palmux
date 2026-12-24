@@ -172,6 +172,50 @@ describe('WS settings handler', () => {
   });
 });
 
+describe('WS importTheme handler', () => {
+  const answers = (client: Client) => client.frames.filter((f) => f.type === 'themeImported');
+  const importing = async (client: Client, message: object) => {
+    const before = answers(client).length;
+    client.ws.send(JSON.stringify({ type: 'importTheme', ...message }));
+    await until(() => answers(client).length > before, 'the answer');
+    return answers(client).at(-1);
+  };
+
+  it('saves the text of a file the user picked, and says so', async () => {
+    const client = await connect();
+    try {
+      const content = ['background = 101010', 'foreground = e0e0e0']
+        .concat(Array.from({ length: 16 }, (_, n) => `palette = ${n}=#0000${n.toString(16)}0`))
+        .join('\n');
+      expect(await importing(client, { source: '', content })).toEqual({
+        type: 'themeImported',
+        ok: true,
+        id: 'user:ghostty-import',
+        detail: 'Ghostty import',
+      });
+      expect(existsSync(join(configDir, 'themes', 'ghostty-import.conf'))).toBe(true);
+    } finally {
+      client.ws.close();
+    }
+  });
+
+  it('answers a failure for what cannot be imported, one that throws included', async () => {
+    const fetching = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      throw new Error('not reached');
+    });
+    const client = await connect();
+    try {
+      for (const source of ['https://gogh-co.github.io/Gogh/#50%', '{}?']) {
+        expect(await importing(client, { source })).toMatchObject({ ok: false });
+      }
+      await settled(client);
+    } finally {
+      fetching.mockRestore();
+      client.ws.close();
+    }
+  });
+});
+
 const review = (url: string) => JSON.stringify({ type: 'createTab', kind: 'review', url });
 
 describe('WS review tabs', () => {

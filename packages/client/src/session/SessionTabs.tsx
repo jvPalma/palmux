@@ -15,6 +15,7 @@
 import {
   memo,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -196,6 +197,285 @@ export const SwatchRows = ({ testidPrefix, selectedSlot, onPick }: SwatchRowsPro
   </div>
 );
 
+/** Close a context menu on any press outside it, or Escape. A menu stops its own presses. */
+const useDismiss = (onDismiss: (() => void) | null) => {
+  const dismissRef = useRef(onDismiss);
+  dismissRef.current = onDismiss;
+  const open = onDismiss !== null;
+  useEffect(() => {
+    if (!open) return;
+    const close = () => dismissRef.current?.();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('pointerdown', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+};
+
+/** What the tab menu keeps clear of the window's bottom edge. */
+const MENU_MARGIN_PX = 8;
+
+export interface TabMenuProps {
+  tab: TabMeta;
+  /** Where the pointer asked for it, in viewport coordinates. */
+  at: { x: number; y: number };
+  /** Every tab the window shows, in order: the bulk closes read it (see `SessionTabsProps`). */
+  allTabs: TabMeta[];
+  grouping?: TabGrouping | undefined;
+  /** Start renaming: where the new name is typed is the host's business. */
+  onRename: (id: string) => void;
+  onDismiss: () => void;
+  onPin?: SessionTabsProps['onPin'];
+  onRecolor: SessionTabsProps['onRecolor'];
+  onSplit?: SessionTabsProps['onSplit'];
+  onPopout?: SessionTabsProps['onPopout'];
+  onMoveToMain?: SessionTabsProps['onMoveToMain'];
+  chatOn?: SessionTabsProps['chatOn'];
+  onToggleChat?: SessionTabsProps['onToggleChat'];
+  onClose: SessionTabsProps['onClose'];
+  onCloseMany?: SessionTabsProps['onCloseMany'];
+}
+
+/**
+ * A tab's context menu, opened at the pointer by a strip's pill and by the sidebar's row.
+ *
+ * Three groups, a hairline between each: EDIT (rename), LAYOUT (chat view, split, group, colour, pop
+ * out) and CLOSE, which is always last so the one destructive item is never in the middle of the
+ * others. Every group is non-empty (rename, the swatches and close always render), so both separators
+ * always have something on each side.
+ */
+export const TabMenu = (props: TabMenuProps) => {
+  const { tab, at, allTabs, grouping, onRename, onDismiss, onPin, onRecolor, onSplit } = props;
+  const { onPopout, onMoveToMain, chatOn, onToggleChat, onClose, onCloseMany } = props;
+  const { groups, onNewGroup, onAddToGroup, onRemoveFromGroup } = grouping ?? {};
+  const joinable = (groups ?? []).filter((g) => g.id !== tab.groupId);
+  useDismiss(onDismiss);
+  // Low in the window there is less room under the pointer than the menu is tall, and what would be
+  // cut off is its end, the closes.
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [top, setTop] = useState(at.y);
+  useLayoutEffect(() => {
+    const room = window.innerHeight - (menuRef.current?.offsetHeight ?? 0) - MENU_MARGIN_PX;
+    setTop(Math.max(0, Math.min(at.y, room)));
+  }, [at.y]);
+
+  return (
+    <div
+      ref={menuRef}
+      className="tab-menu"
+      data-testid="tab-menu"
+      style={{ left: at.x, top }}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      {tab.preview && (
+        <button
+          className="tab-menu-item"
+          data-testid="menu-keep-open"
+          onClick={() => {
+            onDismiss();
+            onPin?.(tab.id);
+          }}
+        >
+          <Icon name="pin" />
+          Keep open
+        </button>
+      )}
+      <button
+        className="tab-menu-item"
+        data-testid="menu-rename"
+        onClick={() => {
+          onDismiss();
+          onRename(tab.id);
+        }}
+      >
+        <Icon name="pencil" />
+        Rename
+      </button>
+      <div className="tab-menu-sep" role="separator" data-testid="tab-menu-sep" />
+      {onToggleChat && tab.kind === 'terminal' && (
+        <button
+          className="tab-menu-item"
+          data-testid="menu-chat"
+          onClick={() => {
+            onDismiss();
+            onToggleChat(tab.id);
+          }}
+        >
+          <Icon name={chatOn?.has(tab.id) ? 'terminal' : 'comment'} />
+          {chatOn?.has(tab.id) ? 'Show terminal' : 'Show as chat'}
+        </button>
+      )}
+      {onSplit && (
+        <>
+          <button
+            className="tab-menu-item"
+            data-testid="menu-split-right"
+            onClick={() => {
+              onDismiss();
+              onSplit(tab.id, 'row');
+            }}
+          >
+            <Icon name="split" />
+            Split right
+          </button>
+          <button
+            className="tab-menu-item"
+            data-testid="menu-split-down"
+            onClick={() => {
+              onDismiss();
+              onSplit(tab.id, 'column');
+            }}
+          >
+            {/* The same glyph turned a quarter: a vertical rule between two
+                panes becomes a horizontal one between two stacked panes. */}
+            <span className="tab-menu-icon-turned">
+              <Icon name="split" />
+            </span>
+            Split down
+          </button>
+        </>
+      )}
+      {onNewGroup && (
+        <button
+          className="tab-menu-item"
+          data-testid="menu-new-group"
+          onClick={() => {
+            onDismiss();
+            onNewGroup(tab.id);
+          }}
+        >
+          <Icon name="plus" />
+          New group from this tab
+        </button>
+      )}
+      {onAddToGroup &&
+        joinable.map((g) => (
+          <button
+            key={g.id}
+            className="tab-menu-item"
+            data-testid={`menu-add-to-${g.id}`}
+            onClick={() => {
+              onDismiss();
+              onAddToGroup(tab.id, g.id);
+            }}
+          >
+            <Icon name="plus" />
+            <span className="menu-group-dot" style={{ background: tabColorValue(g.color) }} /> Add
+            to {g.name || 'group'}
+          </button>
+        ))}
+      {onRemoveFromGroup && tab.groupId && (
+        <button
+          className="tab-menu-item"
+          data-testid="menu-remove-from-group"
+          onClick={() => {
+            onDismiss();
+            onRemoveFromGroup(tab.id);
+          }}
+        >
+          <Icon name="eject" />
+          Remove from group
+        </button>
+      )}
+      <div className="tab-menu-colors">
+        <SwatchRows
+          testidPrefix="menu-color"
+          selectedSlot={resolveColorSlot(tab.color)}
+          onPick={(name) => {
+            onRecolor(tab.id, name);
+            onDismiss();
+          }}
+        />
+        <button
+          className={`tab-swatch none${!tab.color ? ' selected' : ''}`}
+          aria-label="No color"
+          data-testid="menu-color-none"
+          onClick={() => {
+            onRecolor(tab.id, '');
+            onDismiss();
+          }}
+        >
+          ∅
+        </button>
+      </div>
+      {onMoveToMain && (
+        <button
+          className="tab-menu-item"
+          data-testid="menu-move-main"
+          onClick={() => {
+            onDismiss();
+            onMoveToMain(tab.id);
+          }}
+        >
+          <Icon name="external" />
+          Move to main window
+        </button>
+      )}
+      {onPopout && (
+        <button
+          className="tab-menu-item"
+          data-testid="menu-popout"
+          onClick={() => {
+            onDismiss();
+            onPopout(tab.id);
+          }}
+        >
+          <Icon name="external" />
+          Open in new window
+        </button>
+      )}
+      <div className="tab-menu-sep" role="separator" data-testid="tab-menu-sep" />
+      <button
+        className="tab-menu-item"
+        data-testid="menu-close"
+        onClick={() => {
+          onDismiss();
+          onClose(tab.id);
+        }}
+      >
+        <Icon name="close" />
+        Close
+      </button>
+      {/* Chrome's two bulk closes. Computed from the FULL tab order, not the
+          visible entries: whether a group happens to be collapsed on this
+          device must not change which tabs "to the right" means. Rendered
+          only when they would do something — an item that closes nothing is
+          a promise the menu cannot keep. */}
+      {onCloseMany && tabsExcept(allTabs, tab.id).length > 0 && (
+        <button
+          className="tab-menu-item"
+          data-testid="menu-close-others"
+          onClick={() => {
+            onDismiss();
+            onCloseMany(tabsExcept(allTabs, tab.id).map((t) => t.id));
+          }}
+        >
+          <Icon name="close" />
+          Close other tabs
+        </button>
+      )}
+      {onCloseMany && tabsToTheRight(allTabs, tab.id).length > 0 && (
+        <button
+          className="tab-menu-item"
+          data-testid="menu-close-right"
+          onClick={() => {
+            onDismiss();
+            onCloseMany(tabsToTheRight(allTabs, tab.id).map((t) => t.id));
+          }}
+        >
+          <Icon name="close" />
+          Close tabs to the right
+        </button>
+      )}
+    </div>
+  );
+};
+
 export const SessionTabs = memo(function SessionTabs({
   paneId,
   tabs,
@@ -226,9 +506,6 @@ export const SessionTabs = memo(function SessionTabs({
     groups,
     collapsed,
     onToggleGroup,
-    onNewGroup,
-    onAddToGroup,
-    onRemoveFromGroup,
     onGroupRename,
     onGroupRecolor,
     onGroupDissolve,
@@ -307,27 +584,11 @@ export const SessionTabs = memo(function SessionTabs({
       ?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
   }, [current, tabs.length]);
 
-  // Context menus close on any outside press or Escape.
-  useEffect(() => {
-    if (!menu && !groupMenu) return;
-    const close = () => {
-      setMenu(null);
-      setGroupMenu(null);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('pointerdown', close);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('pointerdown', close);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [menu, groupMenu]);
+  // The tab menu dismisses itself; the group menu is drawn here, so its dismissal is too.
+  useDismiss(groupMenu ? () => setGroupMenu(null) : null);
 
   const startRename = (tab: TabMeta) => {
     renameCancelled.current = false;
-    setMenu(null);
     setRenaming({ id: tab.id, value: tab.name ?? '' });
   };
   const commitRename = () => {
@@ -368,9 +629,6 @@ export const SessionTabs = memo(function SessionTabs({
   };
 
   const menuTab = menu ? list.find((t) => t.id === menu.id) : undefined;
-  // The bulk closes read the window's whole order, whatever pane this strip is.
-  const bulkList = allTabs;
-  const menuGroups = (groups ?? []).filter((g) => g.id !== menuTab?.groupId);
 
   const dndTypes = (e: React.DragEvent) => Array.from(e.dataTransfer.types);
 
@@ -703,7 +961,9 @@ export const SessionTabs = memo(function SessionTabs({
         data-testid={`session-tab-${tab.id}`}
         role="tab"
         aria-selected={active}
-        title={tab.preview ? `${displayTitle(tab)} — preview (double-click to keep open)` : undefined}
+        title={
+          tab.preview ? `${displayTitle(tab)} — preview (double-click to keep open)` : undefined
+        }
         aria-label={tab.preview ? `${displayTitle(tab)}, preview` : undefined}
         draggable={!!onDrag}
         onDragStart={(e) => {
@@ -840,219 +1100,24 @@ export const SessionTabs = memo(function SessionTabs({
         <Icon name="plus" size={14} />
       </button>
 
-      {/* Three groups, a hairline between each: EDIT (rename), LAYOUT (chat view,
-          split, group, colour, pop out) and CLOSE, which is always last so the one
-          destructive item is never in the middle of the others. Every group is
-          non-empty (rename, the swatches and close always render), so both
-          separators always have something on each side. */}
       {menu && menuTab && (
-        <div
-          className="tab-menu"
-          data-testid="tab-menu"
-          style={{ left: menu.x, top: menu.y }}
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          {menuTab.preview && (
-            <button
-              className="tab-menu-item"
-              data-testid="menu-keep-open"
-              onClick={() => {
-                setMenu(null);
-                onPin?.(menuTab.id);
-              }}
-            >
-              <Icon name="pin" />
-              Keep open
-            </button>
-          )}
-          <button
-            className="tab-menu-item"
-            data-testid="menu-rename"
-            onClick={() => startRename(menuTab)}
-          >
-            <Icon name="pencil" />
-            Rename
-          </button>
-          <div className="tab-menu-sep" role="separator" data-testid="tab-menu-sep" />
-          {onToggleChat && menuTab.kind === 'terminal' && (
-            <button
-              className="tab-menu-item"
-              data-testid="menu-chat"
-              onClick={() => {
-                setMenu(null);
-                onToggleChat(menuTab.id);
-              }}
-            >
-              <Icon name={chatOn?.has(menuTab.id) ? 'terminal' : 'comment'} />
-              {chatOn?.has(menuTab.id) ? 'Show terminal' : 'Show as chat'}
-            </button>
-          )}
-          {onSplit && (
-            <>
-              <button
-                className="tab-menu-item"
-                data-testid="menu-split-right"
-                onClick={() => {
-                  setMenu(null);
-                  onSplit(menuTab.id, 'row');
-                }}
-              >
-                <Icon name="split" />
-                Split right
-              </button>
-              <button
-                className="tab-menu-item"
-                data-testid="menu-split-down"
-                onClick={() => {
-                  setMenu(null);
-                  onSplit(menuTab.id, 'column');
-                }}
-              >
-                {/* The same glyph turned a quarter: a vertical rule between two
-                    panes becomes a horizontal one between two stacked panes. */}
-                <span className="tab-menu-icon-turned">
-                  <Icon name="split" />
-                </span>
-                Split down
-              </button>
-            </>
-          )}
-          {onNewGroup && (
-            <button
-              className="tab-menu-item"
-              data-testid="menu-new-group"
-              onClick={() => {
-                setMenu(null);
-                onNewGroup(menuTab.id);
-              }}
-            >
-              <Icon name="plus" />
-              New group from this tab
-            </button>
-          )}
-          {onAddToGroup &&
-            menuGroups.map((g) => (
-              <button
-                key={g.id}
-                className="tab-menu-item"
-                data-testid={`menu-add-to-${g.id}`}
-                onClick={() => {
-                  setMenu(null);
-                  onAddToGroup(menuTab.id, g.id);
-                }}
-              >
-                <Icon name="plus" />
-                <span
-                  className="menu-group-dot"
-                  style={{ background: tabColorValue(g.color) }}
-                />{' '}
-                Add to {g.name || 'group'}
-              </button>
-            ))}
-          {onRemoveFromGroup && menuTab.groupId && (
-            <button
-              className="tab-menu-item"
-              data-testid="menu-remove-from-group"
-              onClick={() => {
-                setMenu(null);
-                onRemoveFromGroup(menuTab.id);
-              }}
-            >
-              <Icon name="eject" />
-              Remove from group
-            </button>
-          )}
-          <div className="tab-menu-colors">
-            <SwatchRows
-              testidPrefix="menu-color"
-              selectedSlot={resolveColorSlot(menuTab.color)}
-              onPick={(name) => {
-                onRecolor(menuTab.id, name);
-                setMenu(null);
-              }}
-            />
-            <button
-              className={`tab-swatch none${!menuTab.color ? ' selected' : ''}`}
-              aria-label="No color"
-              data-testid="menu-color-none"
-              onClick={() => {
-                onRecolor(menuTab.id, '');
-                setMenu(null);
-              }}
-            >
-              ∅
-            </button>
-          </div>
-          {onMoveToMain && (
-            <button
-              className="tab-menu-item"
-              data-testid="menu-move-main"
-              onClick={() => {
-                setMenu(null);
-                onMoveToMain(menuTab.id);
-              }}
-            >
-              <Icon name="external" />
-              Move to main window
-            </button>
-          )}
-          {onPopout && (
-            <button
-              className="tab-menu-item"
-              data-testid="menu-popout"
-              onClick={() => {
-                setMenu(null);
-                onPopout(menuTab.id);
-              }}
-            >
-              <Icon name="external" />
-              Open in new window
-            </button>
-          )}
-          <div className="tab-menu-sep" role="separator" data-testid="tab-menu-sep" />
-          <button
-            className="tab-menu-item"
-            data-testid="menu-close"
-            onClick={() => {
-              setMenu(null);
-              onClose(menuTab.id);
-            }}
-          >
-            <Icon name="close" />
-            Close
-          </button>
-          {/* Chrome's two bulk closes. Computed from the FULL tab order, not the
-              visible entries: whether a group happens to be collapsed on this
-              device must not change which tabs "to the right" means. Rendered
-              only when they would do something — an item that closes nothing is
-              a promise the menu cannot keep. */}
-          {onCloseMany && tabsExcept(bulkList, menuTab.id).length > 0 && (
-            <button
-              className="tab-menu-item"
-              data-testid="menu-close-others"
-              onClick={() => {
-                setMenu(null);
-                onCloseMany(tabsExcept(bulkList, menuTab.id).map((t) => t.id));
-              }}
-            >
-              <Icon name="close" />
-              Close other tabs
-            </button>
-          )}
-          {onCloseMany && tabsToTheRight(bulkList, menuTab.id).length > 0 && (
-            <button
-              className="tab-menu-item"
-              data-testid="menu-close-right"
-              onClick={() => {
-                setMenu(null);
-                onCloseMany(tabsToTheRight(bulkList, menuTab.id).map((t) => t.id));
-              }}
-            >
-              <Icon name="close" />
-              Close tabs to the right
-            </button>
-          )}
-        </div>
+        <TabMenu
+          tab={menuTab}
+          at={menu}
+          allTabs={allTabs}
+          grouping={grouping}
+          onRename={() => startRename(menuTab)}
+          onDismiss={() => setMenu(null)}
+          onPin={onPin}
+          onRecolor={onRecolor}
+          onSplit={onSplit}
+          onPopout={onPopout}
+          onMoveToMain={onMoveToMain}
+          chatOn={chatOn}
+          onToggleChat={onToggleChat}
+          onClose={onClose}
+          onCloseMany={onCloseMany}
+        />
       )}
 
       {groupMenu && (

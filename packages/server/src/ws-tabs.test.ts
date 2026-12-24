@@ -31,6 +31,10 @@ afterAll(async () => {
   else process.env['PALMUX_CONFIG_DIR'] = prevConfigDir;
 });
 
+/** The data attach of a pane that shows terminal `id`, or that creates it where there is none. */
+const terminal = (id: string, of: SessionRegistry = registry): string =>
+  `session=${id}&nonce=${of.tabs().find((t) => t.id === id)?.nonce ?? ''}`;
+
 /** Collect frames from a socket for `ms`, then close it. */
 interface Collected {
   messages: ServerMessage[];
@@ -82,7 +86,7 @@ function collect(
 
 describe('WS tab bridge', () => {
   it('acks createTab with the assigned id (tabCreated)', async () => {
-    const { messages } = await collect('session=0', 400, (ws) => {
+    const { messages } = await collect(terminal('0'), 400, (ws) => {
       ws.send(JSON.stringify({ type: 'createTab', kind: 'web', url: 'https://sb.local' }));
     });
     const ack = messages.find((m) => m.type === 'tabCreated');
@@ -91,13 +95,13 @@ describe('WS tab bridge', () => {
   });
 
   it('threads preview through createTab, updateTab and replaceTab over a socket', async () => {
-    const mk = await collect('session=0', 400, (ws) => {
+    const mk = await collect(terminal('0'), 400, (ws) => {
       ws.send(JSON.stringify({ type: 'createTab', kind: 'editor', url: '/tmp/p1.ts', preview: true }));
     });
     const a = (mk.messages.find((m) => m.type === 'tabCreated') as { id: string }).id;
     expect(registry.tabs().find((t) => t.id === a)).toMatchObject({ preview: true });
 
-    const rp = await collect('session=0', 400, (ws) => {
+    const rp = await collect(terminal('0'), 400, (ws) => {
       ws.send(JSON.stringify({ type: 'replaceTab', id: a, kind: 'review', url: 'changes:/tmp/prev' }));
     });
     const types = rp.messages.map((m) => m.type);
@@ -115,7 +119,7 @@ describe('WS tab bridge', () => {
       replaces: a,
     });
 
-    await collect('session=0', 300, (ws) => {
+    await collect(terminal('0'), 300, (ws) => {
       ws.send(JSON.stringify({ type: 'updateTab', id: n, preview: false }));
     });
     expect(registry.tabs().find((t) => t.id === n)).not.toHaveProperty('preview');
@@ -123,12 +127,12 @@ describe('WS tab bridge', () => {
 
   it('canonicalises a per-file review url and answers the holder on a repeat', async () => {
     const url = 'changes-file:%2Ftmp%2Fa%2F..%2Fpf:x.ts';
-    const first = await collect('session=0', 300, (ws) => {
+    const first = await collect(terminal('0'), 300, (ws) => {
       ws.send(JSON.stringify({ type: 'createTab', kind: 'review', url }));
     });
     const id = (first.messages.find((m) => m.type === 'tabCreated') as { id: string }).id;
     expect(registry.tabs().find((t) => t.id === id)?.url).toBe('changes-file:%2Ftmp%2Fpf:x.ts');
-    const again = await collect('session=0', 300, (ws) => {
+    const again = await collect(terminal('0'), 300, (ws) => {
       ws.send(JSON.stringify({ type: 'createTab', kind: 'review', url }));
     });
     expect(again.messages.find((m) => m.type === 'tabCreated')).toEqual({ type: 'tabCreated', id });
@@ -140,7 +144,7 @@ describe('WS tab bridge', () => {
   });
 
   it('does NOT ack a rejected createTab (web without a valid url)', async () => {
-    const { messages } = await collect('session=0', 300, (ws) => {
+    const { messages } = await collect(terminal('0'), 300, (ws) => {
       ws.send(JSON.stringify({ type: 'createTab', kind: 'web', url: 'javascript:1' }));
     });
     expect(messages.some((m) => m.type === 'tabCreated')).toBe(false);
@@ -181,9 +185,9 @@ describe('WS tab bridge', () => {
     registry.kill(id as string);
   });
 
-  it('attaching with no kind to an unknown id spawns a terminal (URL model preserved)', async () => {
+  it('attaching with no kind and an empty nonce to an unknown id spawns a terminal', async () => {
     const { binaryCount, messages } = await collect(
-      'session=88',
+      terminal('88'),
       4000,
       undefined,
       // Wait for the shell to actually say something rather than for a fixed
@@ -215,6 +219,182 @@ describe('WS tab bridge', () => {
     expect(
       registry.ids().filter((id) => !before.includes(id) && registry.kindOf(id) === 'dashboard'),
     ).toHaveLength(1);
+  });
+});
+
+// A pane reconnects by tab id, and ids are recycled: the nonce says which terminal it had.
+describe('WS data attach that names its terminal', () => {
+  const nonceOf = (id: string) => registry.tabs().find((t) => t.id === id)?.nonce;
+  const opened: WebSocket[] = [];
+  afterEach(() => {
+    for (const ws of opened.splice(0)) ws.terminate();
+  });
+
+  /** A socket, with the type of every frame it got ('bytes' for a binary one) and its close. */
+  const dial = async (query: string) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?${query}`);
+    opened.push(ws);
+    const heard: string[] = [];
+    ws.on('message', (data, isBinary) => {
+      heard.push(isBinary ? 'bytes' : (JSON.parse(data.toString()) as ServerMessage).type);
+    });
+    ws.on('close', () => heard.push('closed'));
+    const has = (what: string) =>
+      vi.waitFor(() => expect(heard).toContain(what), { timeout: 4000, interval: 5 });
+    return { ws, heard, has };
+  };
+
+  /** A terminal that a pane showed and that is closed now, by what the pane knows of it. */
+  const closedTerminal = async (id: string): Promise<string> => {
+    const pane = await dial(terminal(id));
+    await pane.has('snapshot');
+    const nonce = nonceOf(id)!;
+    registry.kill(id);
+    await pane.has('closed');
+    expect(registry.has(id)).toBe(false);
+    return `session=${id}&nonce=${nonce}`;
+  };
+
+  it.each([
+    ['before', false],
+    ['after', true],
+  ])(
+    'starts no shell for a closed terminal when its socket opens %s that of the app',
+    async (_name, appFirst) => {
+      const query = await closedTerminal('60');
+      const before = registry.ids();
+      if (appFirst) await (await dial('control=1')).has('sessions');
+      const pane = await dial(query);
+      await pane.has('closed');
+      if (!appFirst) await (await dial('control=1')).has('sessions');
+      expect(pane.heard).toEqual(['closed']);
+      expect(registry.ids()).toEqual(before);
+    },
+  );
+
+  it('leaves the terminal that has the id now to the pane that shows it', async () => {
+    const query = await closedTerminal('61');
+    const holder = await dial(terminal('61'));
+    await holder.has('snapshot');
+    const late = await dial(query);
+    await late.has('closed');
+    expect(late.heard).toEqual(['closed']);
+    expect(holder.heard).not.toContain('detached');
+    expect(holder.ws.readyState).toBe(WebSocket.OPEN);
+    registry.kill('61');
+  });
+
+  it('gives it nothing of another kind of tab that has the id now', async () => {
+    const query = await closedTerminal('0');
+    expect(registry.createTab({ kind: 'dashboard' })).toBe('0');
+    const late = await dial(query);
+    await late.has('closed');
+    expect(late.heard).toEqual(['closed']);
+    registry.kill('0');
+  });
+
+  it('attaches the pane of the terminal that is still there', async () => {
+    const first = await dial('session=62&nonce=');
+    await first.has('snapshot');
+    const again = await dial(`session=62&nonce=${nonceOf('62')}`);
+    await again.has('snapshot');
+    await first.has('detached');
+    registry.kill('62');
+  });
+
+  // Two windows may pick the same free id, and the pane that created one may retry before it heard
+  // which terminal it got. Neither may take what has the id by now, and a pane that is only closed
+  // reads the nonce from the list and comes back with it.
+  it('starts a terminal for the pane that creates it, and tells the next one the id is taken', async () => {
+    const holder = await dial('session=63&kind=terminal&nonce=');
+    await holder.has('snapshot');
+    const nonce = nonceOf('63');
+    const late = await dial('session=63&kind=terminal&nonce=');
+    await late.has('closed');
+    expect(late.heard).toEqual(['idTaken', 'closed']);
+    expect(holder.heard).not.toContain('detached');
+    expect(holder.ws.readyState).toBe(WebSocket.OPEN);
+    expect(nonceOf('63')).toBe(nonce);
+    registry.kill('63');
+  });
+
+  it('tells it so where a tab that is no terminal has the id', async () => {
+    const id = registry.createTab({ kind: 'dashboard' })!;
+    const late = await dial(`session=${id}&kind=terminal&nonce=`);
+    await late.has('closed');
+    expect(late.heard).toEqual(['idTaken', 'closed']);
+    expect(registry.kindOf(id)).toBe('dashboard');
+    registry.kill(id);
+  });
+
+  it('gives an id that two windows ask for at once to one of them', async () => {
+    const query = 'session=65&kind=terminal&nonce=';
+    const panes = await Promise.all([dial(query), dial(query)]);
+    const heard = () => panes.map((pane) => pane.heard);
+    await vi.waitFor(() => expect(heard()).toContainEqual(['idTaken', 'closed']), 4000);
+    const winner = panes.find((pane) => !pane.heard.includes('idTaken'))!;
+    await winner.has('snapshot');
+    expect(winner.heard).not.toContain('detached');
+    expect(winner.ws.readyState).toBe(WebSocket.OPEN);
+    registry.kill('65');
+  });
+
+  // A window loaded before panes named their terminal says nothing of it until it is reloaded. It
+  // keeps its terminals over a restart of the server, and can neither start a shell where its own
+  // is gone nor take a terminal from the pane that shows it: the id may be another's by now.
+  describe('with no nonce at all', () => {
+    it('attaches to a terminal that nobody shows', async () => {
+      const first = await dial(terminal('64'));
+      await first.has('snapshot');
+      first.ws.close();
+      await vi.waitFor(() => expect(registry.get('64').emptySince()).not.toBeNull());
+      const pane = await dial('session=64');
+      await pane.has('snapshot');
+      pane.ws.send(JSON.stringify({ type: 'ping' }));
+      await pane.has('pong');
+      registry.kill('64');
+    });
+
+    it('starts no shell under an id that names none, and is told its own ended', async () => {
+      const before = registry.ids();
+      const pane = await dial('session=66&kind=terminal&client=old');
+      await pane.has('closed');
+      expect(pane.heard).toEqual(['exit', 'closed']);
+      expect(registry.ids()).toEqual(before);
+    });
+
+    it.each(['', '&client=another'])(
+      'leaves the terminal to the pane that shows it when it attaches with "%s"',
+      async (client) => {
+        const holder = await dial(`${terminal('67')}&client=one`);
+        await holder.has('snapshot');
+        const pane = await dial(`session=67&kind=terminal${client}`);
+        await pane.has('closed');
+        expect(pane.heard).toEqual(['detached', 'closed']);
+        expect(holder.heard).not.toContain('detached');
+        expect(holder.ws.readyState).toBe(WebSocket.OPEN);
+        registry.kill('67');
+      },
+    );
+
+    // A reconnect that was slow on its way can arrive after the one that took its place. Closed without
+    // a word, the pane tries again, and gets the terminal once its connection from before has ended.
+    it('leaves its own pane the connection it has, and gets the terminal after that one', async () => {
+      const again = 'session=68&kind=terminal&client=one';
+      const first = await dial(`${terminal('68')}&client=one`);
+      await first.has('snapshot');
+      const early = await dial(again);
+      await early.has('closed');
+      expect(early.heard).toEqual(['closed']);
+      const before = first.heard.length;
+      first.ws.send(Buffer.from('echo still-here\r'));
+      await vi.waitFor(() => expect(first.heard.slice(before)).toContain('bytes'), 4000);
+      expect(first.heard).not.toContain('closed');
+      first.ws.close();
+      await vi.waitFor(() => expect(registry.get('68').emptySince()).not.toBeNull());
+      await (await dial(again)).has('snapshot');
+      registry.kill('68');
+    });
   });
 });
 
@@ -554,7 +734,7 @@ describe('WS detached windows', () => {
     expect(ownerOf(id)).toBe(W); // an invalid id leased nothing, so it released nothing
 
     // A data attach with a bad window claims nothing either.
-    const data = await connect('session=41&window=main');
+    const data = await connect(`${terminal('41', wregistry)}&window=main`);
     expect(wregistry.kindOf('41')).toBe('terminal');
     expect(ownerOf('41')).toBeUndefined();
     data.ws.close();
@@ -568,7 +748,18 @@ describe('WS detached windows', () => {
       follow: { type: 'reorderTabs', ids: [] },
       short: false,
     },
+    {
+      name: 'a window that is looked at again after windowClosing gets the full grace',
+      follow: { type: 'viewing', tabs: [], visible: true },
+      short: false,
+    },
     { name: 'a ping after windowClosing does not', follow: { type: 'ping' }, short: true },
+    {
+      // The page is hidden as it unloads, after its `pagehide`.
+      name: 'a window that is hidden after windowClosing does not',
+      follow: { type: 'viewing', tabs: [], visible: false },
+      short: true,
+    },
   ])('$name', async ({ follow, short }) => {
     const id = newTab();
     const W = 'wtestcancel1';
@@ -621,7 +812,7 @@ describe('WS detached windows', () => {
     const W = 'wtestattach1';
     const watcher = await connect('control=1');
     const mark = watcher.messages.length;
-    const data = await connect(`session=42&window=${W}`);
+    const data = await connect(`${terminal('42', wregistry)}&window=${W}`);
     await watcher.until((m) => m.type === 'sessions' && m.tabs.some((t) => t.id === '42'), mark);
     const listing = watcher.messages
       .slice(mark)
@@ -640,22 +831,22 @@ describe('WS detached windows', () => {
   it('evicts the socket of a window that no longer holds the tab as moved, and a rival in the holding window as a takeover', async () => {
     const W = 'wtestevict01';
     const holder = await connect(`control=1&window=${W}`);
-    const main = await connect('session=47');
+    const main = await connect(terminal('47', wregistry));
     holder.send({ type: 'moveToWindow', ids: ['47'], window: W });
     await holder.until(listsOwner('47', W));
-    const det = await connect(`session=47&window=${W}`);
+    const det = await connect(`${terminal('47', wregistry)}&window=${W}`);
     expect(await main.until((m) => m.type === 'detached')).toEqual({
       type: 'detached',
       moved: true,
     });
     // A second attach from the window that holds the tab is a rival: the plain takeover.
-    const rival = await connect(`session=47&window=${W}`);
+    const rival = await connect(`${terminal('47', wregistry)}&window=${W}`);
     expect(await det.until((m) => m.type === 'detached')).toEqual({ type: 'detached' });
     // And back: once the tab is the main window's again, its attach evicts the detached one as moved.
     const back = holder.messages.length;
     holder.send({ type: 'moveToWindow', ids: ['47'], window: null });
     await holder.until(listsOwner('47', undefined), back);
-    await connect('session=47');
+    await connect(terminal('47', wregistry));
     expect(await rival.until((m) => m.type === 'detached')).toEqual({
       type: 'detached',
       moved: true,
@@ -663,9 +854,9 @@ describe('WS detached windows', () => {
   });
 
   it('a data attach with window to a LIVE terminal claims nothing', async () => {
-    const first = await connect('session=43');
+    const first = await connect(terminal('43', wregistry));
     expect(ownerOf('43')).toBeUndefined();
-    const second = await connect('session=43&window=wtestlive002');
+    const second = await connect(`${terminal('43', wregistry)}&window=wtestlive002`);
     expect(ownerOf('43')).toBeUndefined();
     first.ws.close();
     second.ws.close();
@@ -692,7 +883,7 @@ describe('WS detached windows', () => {
     const watcher = await connect('control=1');
     const mark = watcher.messages.length;
     const t0 = performance.now();
-    await connect(`session=44&window=${W}`);
+    await connect(`${terminal('44', wregistry)}&window=${W}`);
     await watcher.until(listsOwner('44', W), mark);
     const held = watcher.messages.length;
     await watcher.until(listsOwner('44', undefined), held);
@@ -719,7 +910,7 @@ describe('WS detached windows', () => {
     const W = 'wtestattach3';
     const watcher = await connect('control=1');
     const mark = watcher.messages.length;
-    await connect(`session=45&window=${W}`);
+    await connect(`${terminal('45', wregistry)}&window=${W}`);
     await watcher.until(listsOwner('45', W), mark);
     await sleep(GRACE / 4);
     await connect(`control=1&window=${W}`);

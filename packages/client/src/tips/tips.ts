@@ -20,7 +20,7 @@ export const TIPS: Tip[] = [
     category: 'Mobile',
     title: 'Sessions drawer',
     description:
-      'A bar with the drawer swipe is always there on mobile, whatever the tab is — the extra-keys bar, or the review bar while a review is open — because it is how you reach everything else. Swipe RIGHT→LEFT across it to pull the drawer in from the right edge. It covers about three quarters of the screen and leaves a dimmed strip on the left: tap the strip to get back to the terminal. Choosing a tab, opening a file and every footer action close the drawer too, and with a keyboard, Escape closes it while focus is inside. The drawer is laid out for your thumb. Upload, Download, Dictate and Images sit at the bottom and your tabs above them. At the very top is one row: a four-icon switcher (Sessions, Explorer, Source Control, Dictation) with the Settings gear at its right end, the control you need least. All of it opens as drawer views, never a modal stacked over the terminal. From the session list, + New tab opens the chooser in place of the list (‹ New tab goes back); a tmux session, a URL or a note all start from there.',
+      'A bar with the drawer swipe is always there on mobile, whatever the tab is — the extra-keys bar, the review bar while a review is open, or the message bar while a terminal is shown as a chat — because it is how you reach everything else. Swipe RIGHT→LEFT across it to pull the drawer in from the right edge. It covers about three quarters of the screen and leaves a dimmed strip on the left: tap the strip to get back to the terminal. Choosing a tab, opening a file and every footer action close the drawer too, and with a keyboard, Escape closes it while focus is inside. The drawer is laid out for your thumb. Upload, Download, Dictate and Images sit at the bottom and your tabs above them. At the very top is one row: a four-icon switcher (Sessions, Explorer, Source Control, Dictation) with the Settings gear at its right end, the control you need least. All of it opens as drawer views, never a modal stacked over the terminal. From the session list, + New tab opens the chooser in place of the list (‹ New tab goes back); a tmux session, a URL or a note all start from there.',
   },
   {
     category: 'Mobile',
@@ -188,7 +188,7 @@ export const TIPS: Tip[] = [
     category: 'Tabs',
     title: 'Rename & color',
     description:
-      "Double-click a tab to rename it (empty = automatic title). Right-click for the menu: rename, a color from the theme's own 16 ANSI colors (8 normal + 8 bright — the same palette your shell shows), or close. The active tab fills solid with its color; inactive tabs show a faint tint. On mobile, long-press a drawer row and let go without moving for the same sheet. Names and colors sync to every device.",
+      "Double-click a tab to rename it (empty = automatic title). Right-click for the menu: rename, one of fifteen colors taken from the theme, or close. The color is a bar on the tab's left edge, dimmer on the tabs you are not on. On mobile, long-press a drawer row and let go without moving for the same sheet. Names and colors sync to every device.",
   },
   {
     category: 'Tabs',
@@ -230,7 +230,7 @@ export const TIPS: Tip[] = [
     category: 'Tabs',
     title: 'Group tabs',
     description:
-      "Right-click a tab → New group from this tab (or Add to <group>) to cluster related tabs behind a group button. Grouped tabs are always kept next to each other, and the group's colored line runs under the button and every member. The group button lights up solid whenever you are on one of its tabs. A group has its OWN name and color independent of each tab's. Grow a group by dragging a tab onto the middle of a member; drag a member fully out to leave. Drag the group button to move the whole block. Shared across devices, survives restarts.",
+      "Right-click a tab → New group from this tab (or Add to <group>) to cluster related tabs behind a group button. Grouped tabs are always kept next to each other, and one frame in the group's color runs around the button and every member. A group has its OWN name and color independent of each tab's. Grow a group by dragging a tab onto the middle of a member; drag a member fully out to leave. Drag the group button to move the whole block. Shared across devices, survives restarts.",
   },
   {
     category: 'Tabs',
@@ -248,7 +248,7 @@ export const TIPS: Tip[] = [
     category: 'Tabs',
     title: 'Markdown viewer',
     description:
-      'Press + → 📖 Open markdown… and paste an absolute path (/home/user/notes/readme.md) to read it rendered, or leave it empty to browse — configure markdownRoots in config.json for a click-through file tree. Relative links between docs open in the same pane; ⟳ re-reads; 📂 returns to the browser. Read-only (use an editor tab to write).',
+      'Press + → 📖 Open markdown… and paste an absolute path (/home/user/notes/readme.md) to read it rendered, or leave it empty to browse — configure markdownRoots in config.json for a click-through file tree. Relative links between docs open in the same pane; ⟳ re-reads; 📂 returns to the browser. This tab is read-only: to write, open the file from the Explorer.',
   },
   {
     category: 'Tabs',
@@ -266,7 +266,7 @@ export const TIPS: Tip[] = [
     category: 'Tabs',
     title: 'Import any theme',
     description:
-      'Settings → Import theme takes whatever gogh-co.github.io/Gogh gives you — paste the install command straight off its Copy button and palmux reads the theme name out of it (it never runs the command). A bare name ("Tokyo Night"), a gallery link, a GitHub file URL, or any URL to a colour scheme all work too. It downloads, saves and selects it immediately — no restart. The picked theme skins the WHOLE app, and also drives your shell prompt, tmux bar and git diffs through ~/.config/palmux/theme.sh.',
+      'Settings → Theme → Import takes whatever gogh-co.github.io/Gogh gives you — paste the install command straight off its Copy button and palmux reads the theme name out of it (it never runs the command). A bare name ("Tokyo Night"), a gallery link, a GitHub file URL, or any URL to a colour scheme all work too, and so does a Ghostty theme: give its URL, or paste the whole file. It downloads, saves and selects it immediately — no restart. The picked theme skins the WHOLE app, and also drives your shell prompt, tmux bar and git diffs through ~/.config/palmux/theme.sh.',
   },
   {
     category: 'Tabs',
@@ -280,7 +280,7 @@ export const TIPS: Tip[] = [
     category: 'Terminal',
     title: 'Workspaces',
     description:
-      'Each terminal tab is a separate shell. Press + → New terminal for another; shells survive closed browser tabs, and reopening palmux puts you back on the tab that window was last on. Close a tab (✕ on the strip, a left swipe on a drawer row on mobile) to kill its shell for good.',
+      'Each terminal tab is a separate shell. Press + → New terminal for another; shells survive closed browser tabs, and server restarts where the PTY host runs, and reopening palmux puts you back on the tab that window was last on. Close a tab (✕ on the strip, a left swipe on a drawer row on mobile) to kill its shell for good.',
   },
   {
     category: 'Terminal',
@@ -303,7 +303,7 @@ export const TIPS: Tip[] = [
     category: 'Terminal',
     title: 'Images in the terminal',
     description:
-      'Real pixels, not blocks: palmux speaks SIXEL and the iTerm2 inline-image protocol. Use timg -ps or chafa -f sixel (most tools pick the protocol from a hard-coded list of terminal names, not from what the terminal says it can do, so tell them). Inside tmux it just works, but ONLY for a tmux client that attached after this landed — tmux asks once, at attach: run tmux detach then re-attach if you get a "SIXEL IMAGE" placeholder box instead of the picture. Animation and video are not worth it — every frame crosses the network as raw pixels. Settings → Inline images turns it off.',
+      'Real pixels, not blocks: palmux speaks Kitty graphics, SIXEL and the iTerm2 inline-image protocol. Images: chafa -f kitty or timg -ps (most tools pick the protocol from a hard-coded list of terminal names, not from what the terminal says it can do, so tell them). Inside tmux, Kitty graphics need set -g allow-passthrough on in ~/.tmux.conf and the command chafa -f kitty --passthrough tmux. SIXEL needs nothing, but tmux asks for it once, at attach: run tmux detach then re-attach if you get a "SIXEL IMAGE" placeholder box instead of the picture. Animation and video are not worth it — every frame crosses the network as raw pixels. Settings → Inline images turns it off.',
   },
   {
     category: 'Terminal',
@@ -317,7 +317,7 @@ export const TIPS: Tip[] = [
     category: 'Settings',
     title: 'Themes & fonts',
     description:
-      'Pick a color theme, font, size, cursor style, and scrollback depth in Settings — the theme skins the WHOLE app (topbar, tabs, panels), not just the terminal, and includes light themes. Tab colors follow the theme too, so a "blue" tab is that theme\'s blue. They follow you across browsers.',
+      'Pick a color theme, font, size, cursor style, and scrollback depth in Settings — the theme skins the WHOLE app (tabs, panels, menus), not just the terminal, and includes light themes. Tab colors follow the theme too, so a "blue" tab is that theme\'s blue. They follow you across browsers.',
   },
 
   // ── Keyboard (live shortcuts — rebind in Settings → Keybindings) ─────────────
@@ -472,12 +472,64 @@ export const TIPS: Tip[] = [
     category: 'Side panel',
     title: 'Browse and edit files',
     description:
-      'Files opens a tree starting at your home directory; click a folder to expand, a file to open it in the main area. A .md file offers Read (rendered) and Edit; anything else opens straight in Edit. The toggle keeps unsaved text either way. Saving writes back to that exact file on Ctrl+S, after ~2s idle, or when the page is hidden — it never CREATES a file, so a wrong path is refused rather than scattering new ones, and a refused save says why instead of claiming "saved".',
+      'Files opens a tree starting at your home directory; click a folder to expand, a file to open it in the main area. A .md or .html file offers Read and Edit; any other text file opens straight in Edit. The toggle keeps unsaved text either way. Saving writes back to that exact file on Ctrl+S, after ~2s idle, or when the page is hidden — it never CREATES a file, so a wrong path is refused rather than scattering new ones, and a refused save says why instead of claiming "saved".',
   },
   {
     category: 'Settings',
     title: 'While dictation records',
     description:
       'A toast floats at the bottom of the terminal with a live level meter, the elapsed time, and Stop. It takes no focus — keep typing into the shell while it records. A flat meter means the microphone is not picking anything up. If transcription then fails, the recording is still kept: the toast says so and offers Open history, where you can play it back or retry the transcription.',
+  },
+
+  {
+    category: 'Agents',
+    title: 'See which agent needs you',
+    description:
+      'A mark on a terminal tab says what runs in it: yellow is waiting for an answer, green is done, and the accent colour is a bell. Looking at the terminal clears the mark. Run palmux hooks install once for Claude Code to report by itself; any other program can run palmux notify waiting, or done. Set notify.ntfy in config.json to get a push on your phone when nobody is looking at that terminal.',
+  },
+  {
+    category: 'Agents',
+    title: 'A terminal as a chat',
+    description:
+      'Shows a terminal that runs Claude Code as a conversation: messages, tool calls, and a field to write in. It is the same session, so what you send is typed into the terminal, and the same key brings the terminal back. It is also in the tab menu as Show as chat, and on a phone in the menu of a long-pressed row. Enter sends and Shift+Enter starts a new line. Sending needs palmux hooks install; without it a session can only be read.',
+    action: 'toggleChat',
+  },
+  {
+    category: 'Agents',
+    title: 'Teach an agent to use palmux',
+    description:
+      'Give an agent the address of your palmux with /palmux-skill-and-mcp.txt at the end, or run palmux skill for the same text. claude mcp add palmux -- palmux mcp gives Claude Code tools to open a file or a page in your window, send you a file, read your review comments and raise a mark on its tab.',
+  },
+  {
+    category: 'Side panel',
+    title: 'Edit Markdown as you read it',
+    description:
+      'Read on a .md file is an editor too: click into the formatted text and type. It saves like Edit, and the parts you did not touch keep their exact source. A ```mermaid block is drawn as a diagram; click it to edit its source. A file with something formatted editing would change (front matter, for one) opens in Edit and says so.',
+  },
+  {
+    category: 'Side panel',
+    title: 'Read an HTML report',
+    description:
+      'Read on a .html file runs the page in a closed frame: its own scripts and styles work, and nothing is loaded from the network, so a report that needs a script or a font from another address shows without it.',
+  },
+  {
+    category: 'Tabs',
+    title: 'See a web page at phone width',
+    description:
+      'The phone button in the header of a web tab narrows the page to 390px, so you can check a mobile layout from the desktop. Press it again for the full width. This device remembers it for each tab.',
+  },
+  {
+    category: 'Tabs',
+    title: 'The sidebar',
+    description:
+      'Shows or hides the list of all your tabs down the left edge, whatever pane they are in, with a count of the terminals that are waiting or done; click a count to go to the first one. Drag a row to reorder it or to move it in or out of a group. Desktop-only, and this device remembers whether it is open.',
+    action: 'toggleSidebar',
+  },
+  {
+    category: 'Keyboard',
+    title: 'Go to a file',
+    description:
+      'Finds a file by name in the active Source Control project: type a few letters, Enter opens it. Files git ignores are not listed.',
+    action: 'quickOpen',
   },
 ];

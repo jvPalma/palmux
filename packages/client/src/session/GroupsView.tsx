@@ -20,6 +20,8 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode, RefObject } from 'react';
 import type { CliGoto, CliResultEntry, TabMeta, WebAppLink } from '@palmux/shared';
+import { ChatView } from '../agent/ChatView';
+import { firstFile } from '../terminal/pasteFile';
 import { TerminalPane, type MobileGestures, type TakeSpawnTmux } from '../terminal/TerminalPane';
 import { PaneHost } from '../panes/PaneHost';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
@@ -92,6 +94,19 @@ interface GroupsViewProps {
   terminalGestures: MobileGestures;
   /** The detached window this is, handed to every terminal for its data socket. Null/absent: the main window. */
   window?: string | null | undefined;
+  /** A terminal's end card is up over it, or gone again (see `TerminalPane`). */
+  onTerminalEndCard?: ((id: string, shown: boolean) => void) | undefined;
+  /** Which terminal the pane of tab `id` is attached to, or none (see `TerminalPane`). */
+  onTerminalAttached?: ((id: string, nonce: string | null) => void) | undefined;
+  /** The server would not create terminal `id` for this window (see `TerminalPane`). */
+  onIdTaken?: ((id: string) => void) | undefined;
+  /** Whether `id` was picked here for a terminal that is still to be created. What the list has under
+   *  it is then another window's, which a pane told its nonce would attach to and take over. */
+  creates?: ((id: string) => boolean) | undefined;
+  /** Ids of the terminals shown as their agent's chat. */
+  chatOn?: ReadonlySet<string> | undefined;
+  /** Swap a terminal between the chat and the terminal: the chat's own way back. */
+  onToggleChat?: ((id: string) => void) | undefined;
   // ── PaneHost deps ──
   tabs: TabMeta[];
   webApps: WebAppLink[];
@@ -147,6 +162,12 @@ export const GroupsView = (props: GroupsViewProps) => {
     takeSpawnTmux,
     terminalGestures,
     window: windowId,
+    onTerminalEndCard,
+    onTerminalAttached,
+    onIdTaken,
+    creates,
+    chatOn,
+    onToggleChat,
     tabs,
     webApps,
     quickLinks,
@@ -280,9 +301,55 @@ export const GroupsView = (props: GroupsViewProps) => {
                 onFocusRequest={onFocusRequest}
                 takeSpawnTmux={takeSpawnTmux}
                 window={windowId ?? undefined}
+                nonce={
+                  creates?.(active.id) ? undefined : tabs.find((t) => t.id === active.id)?.nonce
+                }
+                onIdTaken={onIdTaken}
+                onEndCard={onTerminalEndCard}
+                onAttached={onTerminalAttached}
+                chatOn={chatOn?.has(active.id) ?? false}
                 gestures={terminalGestures}
               />
             </ErrorBoundary>
+          );
+        })}
+
+      {/* A terminal shown as its agent's chat: a box over the pane's body, and the terminal stays
+          mounted and attached under it (it hides itself, see `chatOn`). The boundary is inside the
+          box, so a chat that cannot be drawn costs this pane's body and nothing else. */}
+      {!chooserPage &&
+        panes.map((leaf) => {
+          const active = activeRef(leaf);
+          const rect = rects.get(leaf.id);
+          if (active?.kind !== 'terminal' || !rect || !chatOn?.has(active.id)) return null;
+          return (
+            <div
+              key={active.id}
+              data-terminal-tab={active.id}
+              style={{ position: 'absolute', ...rectCss(rect, strips) }}
+              onPointerDownCapture={(e) => {
+                if (e.button === 0) onFocusLeaf(leaf.id);
+              }}
+              // A file, as on the terminal it covers: left to the browser, the drop would open the file
+              // in place of the app.
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes('Files')) e.preventDefault();
+              }}
+              onDrop={(e) => {
+                const file = firstFile(e.dataTransfer);
+                if (!file) return;
+                e.preventDefault();
+                registry.apiFor(leaf.id)?.pasteImage(file);
+              }}
+            >
+              <ErrorBoundary label="Chat">
+                <ChatView
+                  tabId={active.id}
+                  visible
+                  onOpenTerminal={() => onToggleChat?.(active.id)}
+                />
+              </ErrorBoundary>
+            </div>
           );
         })}
 

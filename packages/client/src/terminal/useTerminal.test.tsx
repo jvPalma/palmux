@@ -7,8 +7,9 @@
 
 import type { Ref } from 'react';
 import { act, cleanup, render } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { Terminal } from '@xterm/xterm';
+import { loadImageModule } from './image-module';
 import { useTerminal, type UseTerminalResult } from './useTerminal';
 import { DEFAULTS, type ClientSettings } from '../settings/settings';
 import { allProfiles, getProfile, hex, registerDynamicThemes } from '../settings/themes';
@@ -33,6 +34,7 @@ const [A, B] = (() => {
   return [a, b] as const;
 })();
 
+beforeAll(loadImageModule);
 afterEach(() => {
   cleanup();
   latest = null;

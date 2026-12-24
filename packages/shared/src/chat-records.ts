@@ -44,7 +44,11 @@ export interface AgentSessionList {
   sessions: AgentSessionInfo[];
 }
 
-/** `GET /agent/transcript?tab=&reg=&cursor=&file=`; the first request sends neither of the last two. */
+/**
+ * `GET /agent/transcript?tab=&reg=&session=&cursor=&file=`; the first request sends neither of the
+ * last two. `session` is the conversation the records are for (`AgentSessionInfo.id`): the `reg` is
+ * kept when Claude goes on to another one, and the answer is then `conversation changed`.
+ */
 export interface TranscriptPage {
   records: ChatRecord[];
   /** Opaque: the `cursor` of the next request. */

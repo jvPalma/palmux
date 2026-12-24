@@ -41,13 +41,49 @@ vi.mock('./PdfView', () => ({
 }));
 // What the editor would hand the header when the file changed under an edit.
 const conflict = vi.hoisted(() => ({ reload: vi.fn(), overwrite: vi.fn(), pending: false }));
+// The buffer it hands over once it holds the text, and the formatted view that takes it.
+const buffer = vi.hoisted(() => ({ model: () => null }));
+const formatted = vi.hoisted(() => ({ loads: 0, fails: false }));
+vi.mock('./RichMarkdownEditor', () => {
+  formatted.loads += 1;
+  return {
+    RichMarkdownEditor: ({
+      api,
+      path,
+      visible,
+      focused,
+      onKeeps,
+    }: {
+      api: unknown;
+      path: string;
+      visible: boolean;
+      focused: boolean;
+      onKeeps: (keeps: boolean) => void;
+    }) => {
+      if (formatted.fails) throw new Error('the view broke');
+      return (
+        <div
+          data-testid="mock-rich"
+          data-path={path}
+          data-visible={String(visible)}
+          data-focused={String(focused)}
+          data-given={String(api === buffer)}
+        >
+          <button data-testid="mock-keeps" onClick={() => onKeeps(true)} />
+          <button data-testid="mock-refuses" onClick={() => onKeeps(false)} />
+        </div>
+      );
+    },
+  };
+});
 vi.mock('./EditorPane', () => ({
   EditorPane: ({
     active,
     onUnreadable,
     onConflict,
     onSaveError,
-    shown,
+    onApi,
+    watching,
     fileEtags,
   }: {
     active: boolean;
@@ -56,12 +92,13 @@ vi.mock('./EditorPane', () => ({
       c: { reload: () => void; overwrite: () => void; pending: boolean } | null,
     ) => void;
     onSaveError?: (message: string | null) => void;
-    shown?: boolean;
+    onApi?: (api: unknown) => void;
+    watching?: boolean;
     fileEtags?: boolean;
   }) => (
     <div
       data-testid={active ? 'mock-editor' : 'mock-editor-hidden'}
-      data-shown={String(shown)}
+      data-watching={String(watching)}
       data-etags={String(fileEtags)}
     >
       <button data-testid="mock-unreadable" onClick={() => onUnreadable?.('binary file')} />
@@ -72,6 +109,7 @@ vi.mock('./EditorPane', () => ({
       />
       <button data-testid="mock-conflict-clear" onClick={() => onConflict?.(null)} />
       <button data-testid="mock-save-error" onClick={() => onSaveError?.('HTTP 500')} />
+      <button data-testid="mock-loaded" onClick={() => onApi?.(buffer)} />
     </div>
   ),
 }));
@@ -99,6 +137,7 @@ beforeEach(() => {
   pdfMounts.mockReset();
   conflict.reload.mockReset();
   conflict.overwrite.mockReset();
+  formatted.fails = false;
   resetEditorGoto();
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -345,6 +384,91 @@ describe('other files', () => {
   });
 });
 
+// Read on a markdown file is the formatted editor over the source editor's buffer. The read-only
+// viewer stands in until that is there, and stays if it cannot be.
+describe('the formatted view of a markdown file', () => {
+  const pane = (props: Partial<Parameters<typeof FilePane>[0]> = {}) => (
+    <FilePane path="/docs/a.md" mode="read" onMode={() => {}} {...props} />
+  );
+  const loaded = () => fireEvent.click(screen.getByTestId('mock-loaded'));
+
+  it('is not fetched for a tab nobody has looked at, or one that only showed Edit', async () => {
+    const { rerender } = render(pane({ shown: false }));
+    loaded();
+    rerender(pane({ mode: 'edit' }));
+    await act(async () => {});
+    expect(formatted.loads).toBe(0);
+    expect(screen.queryByTestId('mock-rich')).toBeNull();
+    rerender(pane());
+    expect((await screen.findByTestId('mock-rich')).dataset['given']).toBe('true');
+    expect(formatted.loads).toBe(1);
+  });
+
+  it('takes the place of the read-only viewer once it has the text, not before', async () => {
+    render(pane({ focused: true }));
+    expect(screen.getByTestId('mock-markdown')).toBeTruthy();
+    loaded();
+    const rich = await screen.findByTestId('mock-rich');
+    expect(screen.getByTestId('mock-markdown')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('mock-keeps'));
+    expect(screen.queryByTestId('mock-markdown')).toBeNull();
+    expect(rich.dataset['visible']).toBe('true');
+    expect(rich.dataset['focused']).toBe('true');
+    // An edit is made here now, so whether it is saved is said here too.
+    expect(screen.getByTestId('file-pane-save-state').textContent).toContain('saved');
+    expect(screen.queryByTestId('file-pane-note')).toBeNull();
+  });
+
+  it('leaves the read-only viewer and the editor in place when it breaks', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    formatted.fails = true;
+    render(pane());
+    loaded();
+    await waitFor(() => expect(error).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByTestId('error-boundary')).toBeNull());
+    expect(screen.getByTestId('mock-markdown').dataset['visible']).toBe('true');
+    expect(screen.getByTestId('mock-editor-hidden')).toBeTruthy();
+    error.mockRestore();
+  });
+
+  it('opens a file it would change in Edit with a note, once', async () => {
+    const onMode = vi.fn();
+    const { rerender } = render(pane({ onMode }));
+    loaded();
+    fireEvent.click(await screen.findByTestId('mock-refuses'));
+    expect(screen.getByTestId('mock-editor')).toBeTruthy();
+    expect(screen.getByTestId('file-pane-note').textContent).toBe(
+      'Formatted editing would change this file; edit it as source',
+    );
+    // The way back to Read stays open, and a later text it would change does not close it.
+    fireEvent.click(screen.getByRole('radio', { name: 'Read' }));
+    expect(onMode).toHaveBeenCalledWith('read');
+    expect(screen.getByTestId('mock-editor-hidden')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('mock-refuses'));
+    expect(screen.getByTestId('mock-editor-hidden')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('mock-keeps'));
+    expect(screen.queryByTestId('file-pane-note')).toBeNull();
+    // Another file in the same tab starts from what the host asked for.
+    rerender(pane({ onMode, path: '/docs/b.md' }));
+    expect(screen.getByTestId('mock-editor-hidden')).toBeTruthy();
+    loaded();
+    fireEvent.click(await screen.findByTestId('mock-refuses'));
+    expect(screen.getByTestId('mock-editor')).toBeTruthy();
+  });
+
+  it('keeps the view somebody chose when the file turns out to be one it would change', async () => {
+    let mode: 'read' | 'edit' = 'edit';
+    const props = () => ({ mode, onMode: (next: 'read' | 'edit') => (mode = next) });
+    const { rerender } = render(pane(props()));
+    loaded();
+    fireEvent.click(screen.getByRole('radio', { name: 'Read' }));
+    rerender(pane(props()));
+    fireEvent.click(await screen.findByTestId('mock-refuses'));
+    expect(screen.getByTestId('mock-editor-hidden')).toBeTruthy();
+    expect(screen.getByTestId('file-pane-note')).toBeTruthy();
+  });
+});
+
 // The Read view is the markdown pane without a header of its own, so the size control that
 // pane carries standalone is FilePane's while Read is up.
 describe('the markdown size control', () => {
@@ -488,7 +612,7 @@ describe('a file that changed on disk under an edit', () => {
     expect(conflict.reload).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: 'Overwrite' }));
     expect(conflict.overwrite).toHaveBeenCalledTimes(1);
-    // The saved / unsaved state stays an Edit thing.
+    // The read-only view has nothing to save.
     fireEvent.click(screen.getByTestId('mock-conflict-clear'));
     expect(screen.queryByTestId('file-pane-conflict')).toBeNull();
     expect(screen.queryByTestId('file-pane-save-state')).toBeNull();
@@ -506,18 +630,20 @@ describe('a file that changed on disk under an edit', () => {
 
   it('tells the editor and the Read view whether to follow the disk, and when they are on screen', () => {
     const view = renderPane('/docs/a.md', { mode: 'edit', fileEtags: true, shown: true });
-    expect(screen.getByTestId('mock-editor').dataset['shown']).toBe('true');
+    expect(screen.getByTestId('mock-editor').dataset['watching']).toBe('true');
     expect(screen.getByTestId('mock-editor').dataset['etags']).toBe('true');
-    // Read is not the visible view: its document is not followed, and the editor still is.
+    // Read is not the visible view: its document is not followed.
     expect(screen.getByTestId('mock-markdown').dataset['visible']).toBe('false');
     view.rerender(<FilePane path="/docs/a.md" mode="read" onMode={() => {}} fileEtags shown />);
     expect(screen.getByTestId('mock-markdown').dataset['visible']).toBe('true');
     expect(screen.getByTestId('mock-markdown').dataset['etags']).toBe('true');
-    expect(screen.getByTestId('mock-editor-hidden').dataset['shown']).toBe('false');
+    // Read shows the editor's own buffer, so the editor goes on following the file behind it.
+    expect(screen.getByTestId('mock-editor-hidden').dataset['watching']).toBe('true');
     view.rerender(
       <FilePane path="/docs/a.md" mode="read" onMode={() => {}} fileEtags shown={false} />,
     );
     expect(screen.getByTestId('mock-markdown').dataset['visible']).toBe('false');
+    expect(screen.getByTestId('mock-editor-hidden').dataset['watching']).toBe('false');
   });
 
   it('is a plain server to an editor that is told nothing', () => {

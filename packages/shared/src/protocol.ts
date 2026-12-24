@@ -214,6 +214,16 @@ export interface SpawnFailedMessage {
 }
 
 /**
+ * Another tab, of any kind, has the id this pane was about to create a terminal under: two windows
+ * picked the same free id. A close follows. Told apart from a lost connection because the pane must
+ * not try again: by then the list names the other tab, and a terminal would be taken over. Sent on
+ * the data socket.
+ */
+export interface IdTakenMessage {
+  type: 'idTaken';
+}
+
+/**
  * Another client attached to this session and took it over. A terminal session
  * has exactly ONE active client: the newest attach wins and every earlier one
  * gets this, then a close. Distinct from `exit` — the shell is alive and well,
@@ -398,6 +408,7 @@ export type ServerMessage =
   | ExtraKeysMessage
   | ExitMessage
   | SpawnFailedMessage
+  | IdTakenMessage
   | DetachedMessage
   | DownloadMessage
   | CliOpenMessage
@@ -434,10 +445,14 @@ export interface ClientExtraKeysMessage {
   extraKeys: JsonObject;
 }
 
-/** Kill a workspace tab by id (a terminal's shell is terminated; any kind is removed). */
-export interface KillMessage {
+/**
+ * Kill a workspace tab by id (a terminal's shell is terminated; any kind is removed). `nonce` is the
+ * terminal's as the user was asked about it: where another tab has the id by now the server closes
+ * nothing and answers with the list. Without one, whatever has the id goes: a tab that is no terminal
+ * has none, and a window from before 2.0 sends none.
+ */
+export interface KillMessage extends ShownTab {
   type: 'kill';
-  id: string;
 }
 
 /** Create a tab; the server assigns the lowest free numeric id. */
@@ -549,19 +564,27 @@ export interface ImportThemeMessage {
 }
 
 /**
+ * A tab as a window shows it. `nonce` is that of the terminal its pane is attached to
+ * (`TabMeta.nonce`): the id can be another terminal's by the time the server hears of it.
+ */
+export interface ShownTab {
+  id: string;
+  nonce?: string;
+}
+
+/**
  * The tabs this window shows, one per pane, and whether someone can be looking: the document is
  * visible and has focus. The server keeps it per control socket.
  */
 export interface ViewingMessage {
   type: 'viewing';
-  ids: string[];
+  tabs: ShownTab[];
   visible: boolean;
 }
 
-/** The user pressed a key or a pointer in the pane showing tab `id`. */
-export interface InteractMessage {
+/** The user pressed a key or a pointer in the pane showing this tab. */
+export interface InteractMessage extends ShownTab {
   type: 'interact';
-  id: string;
 }
 
 /** One path's outcome in a `cliResult`. */
@@ -634,10 +657,11 @@ function parseTabAttention(v: unknown): TabAttention | null {
   return { state: v['state'], ...copyStrings(v, ['message']) };
 }
 
+const isNonce = (v: unknown): v is string => typeof v === 'string' && NONCE_RE.test(v);
+
 function parseTabMeta(v: unknown): TabMeta | null {
   if (!isRecord(v) || typeof v['id'] !== 'string' || !isTabKind(v['kind'])) return null;
   const attention = parseTabAttention(v['attention']);
-  const nonce = v['nonce'];
   return {
     id: v['id'],
     kind: v['kind'],
@@ -649,7 +673,7 @@ function parseTabMeta(v: unknown): TabMeta | null {
     ...(v['preview'] === true ? { preview: true as const } : {}),
     ...(typeof v['replaces'] === 'string' ? { replaces: v['replaces'] } : {}),
     ...(attention ? { attention } : {}),
-    ...(typeof nonce === 'string' && NONCE_RE.test(nonce) ? { nonce } : {}),
+    ...(isNonce(v['nonce']) ? { nonce: v['nonce'] } : {}),
   };
 }
 
@@ -680,6 +704,19 @@ function parseTabIdList(v: unknown): string[] | null {
   if (v === undefined) return null;
   if (!Array.isArray(v) || v.length > 1000 || !v.every(isTabId)) return null;
   return v as string[];
+}
+
+/** Null for a bad nonce as well: a tab without one is another claim. */
+function parseShownTab(v: unknown): ShownTab | null {
+  if (!isRecord(v) || !isTabId(v['id'])) return null;
+  if (v['nonce'] === undefined) return { id: v['id'] };
+  return isNonce(v['nonce']) ? { id: v['id'], nonce: v['nonce'] } : null;
+}
+
+function parseShownTabs(v: unknown): ShownTab[] | null {
+  if (!Array.isArray(v) || v.length > 1000) return null;
+  const tabs = v.flatMap((item) => parseShownTab(item) ?? []);
+  return tabs.length === v.length ? tabs : null;
 }
 
 /** Validate one wire ColorProfile (id/name/fg/bg + 16 numeric ansi colors). */
@@ -771,6 +808,8 @@ export function parseServerMessage(data: string): ServerMessage | null {
       return typeof raw['error'] === 'string' && raw['error'] !== ''
         ? { type: 'spawnFailed', error: raw['error'].slice(0, SPAWN_ERROR_MAX) }
         : null;
+    case 'idTaken':
+      return { type: 'idTaken' };
     case 'detached':
       return raw['moved'] === true ? { type: 'detached', moved: true } : { type: 'detached' };
     case 'download': {
@@ -907,8 +946,10 @@ export function parseClientMessage(data: string): ClientMessage | null {
         : null;
     case 'ping':
       return { type: 'ping' };
-    case 'kill':
-      return typeof raw['id'] === 'string' ? { type: 'kill', id: raw['id'] } : null;
+    case 'kill': {
+      const tab = parseShownTab(raw);
+      return tab && { type: 'kill', ...tab };
+    }
     case 'importTheme':
       return typeof raw['source'] === 'string'
         ? {
@@ -918,13 +959,15 @@ export function parseClientMessage(data: string): ClientMessage | null {
           }
         : null;
     case 'viewing': {
-      const ids = parseTabIdList(raw['ids']);
-      return ids !== null && typeof raw['visible'] === 'boolean'
-        ? { type: 'viewing', ids, visible: raw['visible'] }
+      const tabs = parseShownTabs(raw['tabs']);
+      return tabs !== null && typeof raw['visible'] === 'boolean'
+        ? { type: 'viewing', tabs, visible: raw['visible'] }
         : null;
     }
-    case 'interact':
-      return isTabId(raw['id']) ? { type: 'interact', id: raw['id'] } : null;
+    case 'interact': {
+      const tab = parseShownTab(raw);
+      return tab && { type: 'interact', ...tab };
+    }
     case 'createTab':
       if (!isTabKind(raw['kind'])) return null;
       return {

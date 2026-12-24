@@ -370,8 +370,8 @@ class HostClient implements PtyHostClient {
   private readonly outcome: Promise<Outcome>;
   private settle!: (outcome: Outcome) => void;
   private phase: 'welcome' | 'replay' | 'live' | 'leaving' = 'welcome';
-  /** Nothing more is read from this connection. */
-  private dropped = false;
+  /** The connection is over, and everybody who waits on it knows. */
+  private ended = false;
   private detached = false;
   private superseded = false;
   private leaveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -425,8 +425,10 @@ class HostClient implements PtyHostClient {
       void this.outcome.then((outcome) => {
         clearTimeout(timer);
         this.progress = () => {};
-        // The read that carried `ready` may have gone on to say that another server has the host.
-        done(this.superseded ? 'superseded' : outcome);
+        // The read that carried `ready` may have gone on to say that another server has the host,
+        // or to break the protocol.
+        if (this.superseded) done('superseded');
+        else done(outcome === 'ready' && this.ended ? 'failed' : outcome);
       });
     });
   }
@@ -540,12 +542,15 @@ class HostClient implements PtyHostClient {
     return session;
   }
 
+  /** Reads nothing more. The loss is told now, because the read may just have answered a rename. */
   private drop(): void {
-    this.dropped = true;
     this.socket.destroy();
+    this.closed();
   }
 
   private closed(): void {
+    if (this.ended) return;
+    this.ended = true;
     clearTimeout(this.leaveTimer);
     for (const rename of this.renames.values()) {
       rename.done({ ok: false, error: 'connection lost' });
@@ -572,7 +577,7 @@ class HostClient implements PtyHostClient {
       return;
     }
     for (const frame of frames) {
-      if (this.dropped || this.phase === 'leaving') return;
+      if (this.ended || this.phase === 'leaving') return;
       this.receive(frame);
     }
   }
@@ -653,6 +658,7 @@ class HostClient implements PtyHostClient {
 
   private welcomed(welcome: Welcome): void {
     if (welcome.protocol !== PTY_HOST_PROTOCOL) {
+      console.info(`palmux: pty-host incompatible protocol=${welcome.protocol}, cold restore`);
       this.phase = 'leaving';
       this.progress(true);
       this.send(encodeControl({ type: 'shutdown' }));
@@ -757,9 +763,12 @@ function isFile(path: string): boolean {
   }
 }
 
+/** The user asked for shells that run in the server. */
+export const ptyHostOff = (): boolean => process.env['PALMUX_PTY_HOST'] === 'off';
+
 /** The host binary to start, or null when there is none. */
 export function hostBinary(): string | null {
-  if (process.env['PALMUX_PTY_HOST'] === 'off') return null;
+  if (ptyHostOff()) return null;
   const chosen = process.env['PALMUX_PTY_HOST_BIN'];
   if (chosen !== undefined) return isFile(chosen) ? chosen : null;
   const target = resolve(import.meta.dirname, '../../../native/target');
@@ -927,7 +936,7 @@ function keptThoughOff(found: Found): PtyHostConnection {
  */
 export async function connectPtyHost(options: ConnectPtyHostOptions): Promise<PtyHostConnection> {
   const { port, scrollbackBytes } = options;
-  const off = options.off ?? process.env['PALMUX_PTY_HOST'] === 'off';
+  const off = options.off ?? ptyHostOff();
   // The host and the scripts know the directory by its real path only.
   const configDir = realpathSync(options.configDir);
   const run = join(configDir, 'run', `pty-host-${port}`);
@@ -948,5 +957,11 @@ export async function connectPtyHost(options: ConnectPtyHostOptions): Promise<Pt
     console.warn(`palmux: could not start ${binary}: ${String(error)}`);
     return null;
   }
-  return findHost(paths, 100, 50, true);
+  const started = await findHost(paths, 100, 50, true);
+  if (started instanceof HostClient && started.mode.type === 'process') {
+    console.info(
+      `palmux: pty-host started pid=${started.mode.pid} sock=${paths.socket} bin=${binary}`,
+    );
+  }
+  return started;
 }

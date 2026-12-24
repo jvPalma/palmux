@@ -90,6 +90,12 @@ describe('SettingsFields', () => {
     expect(onChange).toHaveBeenCalledTimes(1);
   });
 
+  it('names every image protocol the terminal draws', () => {
+    render(<SettingsFields settings={DEFAULTS} onChange={() => {}} />);
+    const row = screen.getByTestId('set-images').closest('.srow');
+    expect(row?.textContent).toContain('SIXEL, iTerm2 and Kitty');
+  });
+
   it('still renders the Vim input mode toggle', () => {
     render(<SettingsFields settings={DEFAULTS} onChange={() => {}} />);
     const vim = screen.getByLabelText(/vim input mode/i);
@@ -2210,6 +2216,16 @@ describe('theme sub-view: Import', () => {
     render(<SettingsFields {...FULL} subView="themes" onImportTheme={onImportTheme} />);
     await userEvent.type(screen.getByTestId('set-theme-import'), 'Dracula{Enter}');
     expect(onImportTheme).toHaveBeenCalledWith('Dracula', { mode: 'fixed' });
+  });
+
+  it('hands the host the text of a pasted theme file', () => {
+    const onImportTheme = vi.fn();
+    render(<SettingsFields {...FULL} subView="themes" onImportTheme={onImportTheme} />);
+    const text = 'palette = 0=#111111\nbackground = #000000\n';
+    fireEvent.paste(screen.getByTestId('set-theme-import'), {
+      clipboardData: { getData: () => text },
+    });
+    expect(onImportTheme).toHaveBeenCalledWith('', { mode: 'fixed' }, text);
   });
 });
 

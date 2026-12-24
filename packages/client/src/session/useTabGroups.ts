@@ -45,8 +45,11 @@ interface UseTabGroupsOptions {
   fullTabsRef?: MutableRefObject<TabMeta[]>;
   dirtyRef: MutableRefObject<{ [id: string]: boolean }>;
   wsRef: MutableRefObject<WsClient | null>;
-  /** The window's one way to kill a tab: what it holds for that tab goes with the kill. */
-  sendKill: (id: string) => void;
+  /**
+   * The window's one way to kill a tab: what it holds for that tab goes with the kill. `nonce` is the
+   * terminal the user was asked about.
+   */
+  sendKill: (id: string, nonce: string | undefined) => void;
   showToast: (msg: string) => void;
 }
 
@@ -223,7 +226,7 @@ export function useTabGroups({
         `Close all ${members.length} tabs in this group?`,
       );
       if (!message || !window.confirm(message)) return;
-      for (const t of members) sendKill(t.id);
+      for (const t of members) sendKill(t.id, t.nonce);
     },
     [tabsRef, dirtyRef, sendKill],
   );

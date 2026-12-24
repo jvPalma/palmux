@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { IncomingMessage } from 'node:http';
-import { SESSION_COOKIE, isRequestAuthed, readCookie, secretEquals } from './auth';
+import { SESSION_COOKIE, authPageHtml, isRequestAuthed, readCookie, secretEquals } from './auth';
 
 const fakeReq = (cookie?: string): IncomingMessage =>
   ({ headers: cookie === undefined ? {} : { cookie } }) as IncomingMessage;
@@ -18,6 +18,14 @@ describe('secretEquals', () => {
   it('is false for a length mismatch', () => {
     expect(secretEquals('short', 'longer-value')).toBe(false);
     expect(secretEquals('x', '')).toBe(false);
+  });
+});
+
+describe('authPageHtml', () => {
+  it('shows an agent that was only given the url where its instructions are', () => {
+    expect(authPageHtml('/')).toMatch(
+      /<a [^>]*href="\/palmux-skill-and-mcp\.txt"[^>]*>Agent-only instructions<\/a>/,
+    );
   });
 });
 

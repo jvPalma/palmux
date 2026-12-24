@@ -157,6 +157,41 @@ describe('WsClient window messages', () => {
     c.destroy();
   });
 
+  // A theme named or linked travels as its source; the text of a pasted file has a field of its own.
+  it('sendImportTheme carries the text of a pasted theme file, and no content key without one', () => {
+    const c = openClient();
+    expect(c.sendImportTheme('', 'palette = 0=#111111\n')).toBe(true);
+    expect(lastSent()).toEqual({
+      type: 'importTheme',
+      source: '',
+      content: 'palette = 0=#111111\n',
+    });
+    c.sendImportTheme('Dracula');
+    expect(lastSent()).toEqual({ type: 'importTheme', source: 'Dracula' });
+    c.destroy();
+  });
+
+  it('sendViewing and sendInteract say what the user looks at and touches', () => {
+    const c = openClient();
+    const tabs = [{ id: '1', nonce: '0a1b2c3d' }, { id: '3' }];
+    expect(c.sendViewing(tabs, true)).toBe(true);
+    expect(lastSent()).toStrictEqual({ type: 'viewing', tabs, visible: true });
+    expect(c.sendInteract('1', '0a1b2c3d')).toBe(true);
+    expect(lastSent()).toStrictEqual({ type: 'interact', id: '1', nonce: '0a1b2c3d' });
+    expect(c.sendInteract('3')).toBe(true);
+    expect(lastSent()).toStrictEqual({ type: 'interact', id: '3' });
+    c.destroy();
+  });
+
+  it('sendKill names the terminal it is for, or the id alone when that is not known', () => {
+    const c = openClient();
+    expect(c.sendKill('3', '0a1b2c3d')).toBe(true);
+    expect(lastSent()).toStrictEqual({ type: 'kill', id: '3', nonce: '0a1b2c3d' });
+    expect(c.sendKill('3')).toBe(true);
+    expect(lastSent()).toStrictEqual({ type: 'kill', id: '3' });
+    c.destroy();
+  });
+
   // A frame the socket could not take must say so: `pagehide` and a move both need to know.
   it('answers false when the socket is not open', () => {
     const c = new WsClient('ws://x/ws');
@@ -196,6 +231,48 @@ describe('WsClient reconnecting', () => {
     c.destroy();
   });
 
+  // A closing handshake with a network that is gone can wait for many seconds. The connection is over
+  // for whoever listens as soon as another one takes its place, and what it says later is not the new one's.
+  it('says a connection has closed that it replaces before the browser said so, and says it once', () => {
+    const c = openClient();
+    const closed = vi.fn();
+    c.onClose(closed);
+    const old = MockWS.last!;
+    old.readyState = MockWS.CLOSING;
+    window.dispatchEvent(new Event('online'));
+    expect(MockWS.count).toBe(2);
+    expect(closed).toHaveBeenCalledTimes(1);
+    MockWS.last!.accept();
+    old.onclose?.({ code: 1006 });
+    expect(closed).toHaveBeenCalledTimes(1);
+    c.destroy();
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
+  it('makes no other when the listener it tells of the close has had enough', () => {
+    const c = openClient();
+    c.onClose(() => c.stopReconnect());
+    MockWS.last!.readyState = MockWS.CLOSING;
+    window.dispatchEvent(new Event('online'));
+    vi.advanceTimersByTime(5000);
+    expect(MockWS.count).toBe(1);
+  });
+
+  it('says a close once that the browser did report, however it reconnects', () => {
+    const c = openClient();
+    const closed = vi.fn();
+    c.onClose(closed);
+    MockWS.last!.close();
+    window.dispatchEvent(new Event('online'));
+    expect(MockWS.count).toBe(2);
+    expect(closed).toHaveBeenCalledTimes(1);
+    MockWS.last!.accept();
+    serverCloses(1012);
+    expect(MockWS.count).toBe(3);
+    expect(closed).toHaveBeenCalledTimes(2);
+    c.destroy();
+  });
+
   it.each([
     ['&tmux=my%20notes', 'a named session'],
     ['&tmux=', 'a new session'],
@@ -206,6 +283,22 @@ describe('WsClient reconnecting', () => {
     c.dropTmuxTarget();
     serverCloses(1012);
     expect(MockWS.last!.url).toBe('ws://x/ws?session=1&kind=terminal&client=k&window=wabc');
+    c.destroy();
+  });
+
+  // A terminal this window created has no nonce when its socket opens; the greeting brings it. The
+  // open socket is left alone, and the ones after it say which terminal they are for.
+  it('names the terminal on the reconnects after it learned the nonce, the latest one only', () => {
+    const c = new WsClient('ws://x/ws?session=1&kind=terminal');
+    c.connect();
+    MockWS.last!.accept();
+    c.setNonce('0a1b2c3d');
+    expect(MockWS.count).toBe(1);
+    serverCloses(1012);
+    expect(MockWS.last!.url).toBe('ws://x/ws?session=1&kind=terminal&nonce=0a1b2c3d');
+    c.setNonce('ffffffff');
+    serverCloses(1012);
+    expect(MockWS.last!.url).toBe('ws://x/ws?session=1&kind=terminal&nonce=ffffffff');
     c.destroy();
   });
 });

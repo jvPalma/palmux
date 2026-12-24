@@ -110,8 +110,8 @@ const runTmux = (bin: string, args: string[], input?: string): Promise<TmuxAnswe
 /** The options of tmux itself, before its command, that take a value. */
 const TMUX_VALUES = 'cfLST';
 
-/** The socket of the server a tmux client with this command line talks to. */
-export function tmuxSocketOf(argv: string[], env: NodeJS.ProcessEnv = process.env): string {
+/** The socket of the server a tmux client with this command line and environment talks to. */
+export function tmuxSocketOf(argv: string[], env: NodeJS.ProcessEnv): string {
   let name = 'default';
   for (let i = 1; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -213,7 +213,7 @@ export function createTmuxClients({
     if ('error' in listed) servers.delete(socket);
     else servers.set(socket, listed);
     const map = servers.get(socket);
-    const missing = expected.filter((p) => !map?.panes.some((listed) => listed.pane === p.pane));
+    const missing = expected.filter((p) => !map?.panes.some((held) => held.pane === p.pane));
     if (missing.length > 0) onGone(missing);
     if (shownKey(map) !== before) onChange();
   };

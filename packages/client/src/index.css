@@ -1051,7 +1051,7 @@ body {
    CSS, so it shows in any desktop window with a remainder, not only headless.
    Painting the viewport in the terminal's own background makes the remainder
    read as the terminal's edge, which is what `.term-wrap` documents. */
-.term-host .xterm .xterm-viewport {
+.term-host .xterm:not(.allow-transparency) .xterm-viewport {
   background-color: var(--t-term-bg, var(--t-base));
 }
 

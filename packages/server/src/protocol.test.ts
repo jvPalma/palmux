@@ -270,6 +270,11 @@ describe('parseClientMessage', () => {
     expect(parseClientMessage(encodeClientMessage(msg))).toEqual(msg);
   });
 
+  it('round-trips a kill message that names its terminal', () => {
+    const msg: ClientMessage = { type: 'kill', id: '3', nonce: '0f9a3c21' };
+    expect(parseClientMessage(encodeClientMessage(msg))).toEqual(msg);
+  });
+
   it('returns null for a kill message missing a string id', () => {
     expect(parseClientMessage(JSON.stringify({ type: 'kill' }))).toBeNull();
     expect(parseClientMessage(JSON.stringify({ type: 'kill', id: 3 }))).toBeNull();

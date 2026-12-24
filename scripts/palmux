@@ -1,8 +1,22 @@
 #!/usr/bin/env sh
-# The `palmux` command: `palmux download <path>...` and `palmux help`. Link it onto your
-# PATH (`ln -s "$PWD/scripts/palmux" ~/.local/bin/palmux`); it resolves the checkout
-# through the link, and runs the TypeScript source with the checkout's own tsx.
+# The `palmux` command; `palmux help` says what it does. Link it onto your PATH
+# (`ln -s "$PWD/scripts/palmux" ~/.local/bin/palmux`); it resolves the checkout through the link.
+#
+# It runs what `yarn build:cli` made, which starts in half the time, or the TypeScript source with
+# the checkout's own tsx when there is no build or something the build was made from is newer.
 set -eu
 REPO="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)"
-exec "${PALMUX_NODE:-node}" "$REPO/node_modules/tsx/dist/cli.mjs" \
-  "$REPO/packages/server/src/palmux-cli-main.ts" "$@"
+NODE="${PALMUX_NODE:-node}"
+SERVER="$REPO/packages/server"
+SHARED="$REPO/packages/shared"
+BUILD="$SERVER/dist/palmux-cli.mjs"
+# A search that failed has not shown that nothing is newer.
+if [ -f "$BUILD" ] &&
+  newer="$(find "$SERVER/src" "$SHARED/src" "$SERVER/package.json" "$SHARED/package.json" \
+    "$REPO/package.json" "$REPO/yarn.lock" "$REPO/scripts/build-cli.mjs" \
+    \( -name '*.ts' -o -name package.json -o -name yarn.lock -o -name build-cli.mjs \) \
+    -newer "$BUILD" -print -quit 2>/dev/null)" &&
+  [ -z "$newer" ]; then
+  exec "$NODE" "$BUILD" "$@"
+fi
+exec "$NODE" "$REPO/node_modules/tsx/dist/cli.mjs" "$SERVER/src/palmux-cli-main.ts" "$@"

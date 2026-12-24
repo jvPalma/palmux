@@ -237,6 +237,7 @@ describe('the cookie gate and unknown /scm paths', () => {
     const calls: [Method, string][] = [
       ['GET', route('/scm/repo', { path: dir })],
       ['GET', route('/scm/status', { repo: dir })],
+      ['GET', route('/scm/files', { repo: dir })],
       [
         'GET',
         route('/scm/file', { repo: dir, group: 'changes', path: 'a.txt', algorithm: 'myers' }),
@@ -294,6 +295,7 @@ describe('the write surface', () => {
       [
         'GET /scm/repo',
         'GET /scm/status',
+        'GET /scm/files',
         'GET /scm/file',
         // Comments live under the config dir's .cache/, never in the project.
         'GET /scm/comments',
@@ -378,6 +380,31 @@ describe('GET /scm/status', () => {
     const second = await statusOf(dir);
     expect(second.commentsRev).toBe(1);
     expect(second.tookMs).toBe(first.tookMs);
+  });
+});
+
+// ── GET /scm/files ────────────────────────────────────────────────────────────
+
+describe('GET /scm/files', () => {
+  it('answers the names git counts as the project, under its canonical top', async () => {
+    const dir = await makeRepo({ 'src/app.ts': 'x\n', '.gitignore': 'out\n' });
+    await put(dir, 'new.txt', 'hello\n');
+    await put(dir, 'out', 'built\n');
+    const res = await call('GET', route('/scm/files', { repo: dir }));
+    expect(res.statusCode).toBe(200);
+    const { files, ...rest } = body<{ files: string[] }>(res);
+    expect(rest).toEqual({ root: dir, truncated: false });
+    expect(files).toEqual(expect.arrayContaining(['src/app.ts', 'new.txt']));
+    expect(files).not.toContain('out');
+  });
+
+  it('refuses a repo that is not a project top, and answers what git says when it fails', async () => {
+    const dir = await makeRepo({ 'src/app.ts': 'x\n' });
+    const sub = await call('GET', route('/scm/files', { repo: join(dir, 'src') }));
+    expect(expectRefusal(sub, 400).error).toContain(dir);
+    expectRefusal(await call('GET', '/scm/files'), 400);
+    await put(dir, '.git/index', 'not an index');
+    expectRefusal(await call('GET', route('/scm/files', { repo: dir })), 500);
   });
 });
 

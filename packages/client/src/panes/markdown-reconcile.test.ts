@@ -1,0 +1,577 @@
+import { describe, expect, it } from 'vitest';
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
+import {
+  loadMarkdown,
+  MAX_BLOCKS,
+  MAX_TEXT_BYTES,
+  reconcile,
+  type MarkdownCodec,
+  type RichDocument,
+} from './markdown-reconcile';
+import { markdownCodec } from './rich-markdown-schema';
+
+const codec = markdownCodec();
+
+function load(text: string): RichDocument {
+  const loaded = loadMarkdown(codec, text);
+  if (loaded === null) throw new Error('the gate refused the document');
+  return loaded;
+}
+
+const blocksOf = (doc: ProseMirrorNode): ProseMirrorNode[] => [...doc.children];
+const docOf = (blocks: readonly ProseMirrorNode[]): ProseMirrorNode =>
+  codec.schema.topNodeType.create(null, blocks);
+
+/** The block with its text replaced and its `srcIndex` kept, as typing in it leaves it. */
+const retyped = (block: ProseMirrorNode, text: string): ProseMirrorNode =>
+  block.type.create(block.attrs, codec.schema.text(text));
+
+const paragraph = (text: string): ProseMirrorNode =>
+  codec.schema.nodes['paragraph']!.create(null, text === '' ? null : codec.schema.text(text));
+
+const README = `# palmux
+
+A **web** terminal with __bold__ and *stars*, and a [link](./docs/setup.md "Setup").
+A second line of the same paragraph.
+
+
+Two blank lines above, and trailing spaces here  
+make a hard break.
+
+Setext title
+------------
+
+* star bullet
+* another
+  with a wrapped line
+    * nested
+
+1) one
+2) two
+
+- [ ] open
+- [x] done
+
+| a | b |
+|---|:-:|
+| 1 | \`x | y\` |
+
+~~~ts
+const a = 1;
+
+const b = 2;
+~~~
+
+    indented code
+
+> quoted
+> > twice
+
+![logo](./img/logo.png)
+***
+The end, with snake_case, a [^1] note & an &mdash; entity.
+`;
+
+describe('a document that was not edited', () => {
+  it('round-trips byte for byte', () => {
+    const { doc, source } = load(README);
+    expect(reconcile(codec, source, doc)).toBe(README);
+  });
+
+  it.each([
+    ['nothing', ''],
+    ['blank lines only', '\n\n'],
+    ['no final newline', '# a\n\nb'],
+    ['blank lines at both ends', '\n\n# a\n\n\n\nb\n\n\n'],
+    ['a heading with no blank line under it', '# a\nb\n## c\nd\n'],
+  ])('round-trips %s', (_name, text) => {
+    const { doc, source } = load(text);
+    expect(reconcile(codec, source, doc)).toBe(text);
+  });
+});
+
+describe('one edited block', () => {
+  it('keeps `*` bullets and `__bold__` when another paragraph changes', () => {
+    const text = '* one\n* two\n\n__bold__ and *it*\n\nedit me\n\n+ plus\n';
+    const { doc, source } = load(text);
+    const blocks = blocksOf(doc);
+    blocks[2] = retyped(blocks[2]!, 'edited');
+    expect(reconcile(codec, source, docOf(blocks))).toBe(
+      '* one\n* two\n\n__bold__ and *it*\n\nedited\n\n+ plus\n',
+    );
+  });
+
+  it('writes a changed block in canonical markdown', () => {
+    const { doc, source } = load('* one\n* two\n\nrest\n');
+    const list = blocksOf(doc)[0]!;
+    const item = list.child(0);
+    const changed = list.type.create(list.attrs, [
+      item.type.create(item.attrs, retyped(item.child(0), 'uno')),
+      list.child(1),
+    ]);
+    expect(reconcile(codec, source, docOf([changed, doc.child(1)]))).toBe('- uno\n- two\n\nrest\n');
+  });
+
+  it('keeps every other byte: separators, the hard-wrapped lines and the final newline', () => {
+    const { doc, source } = load(README);
+    for (let at = 0; at < doc.childCount; at += 1) {
+      const blocks = blocksOf(doc);
+      const edited = blocks[at]!;
+      if (edited.type.name !== 'paragraph') continue;
+      blocks[at] = retyped(edited, 'edited');
+      const out = reconcile(codec, source, docOf(blocks));
+      const raw = source.raws[at]!;
+      expect(out).toBe(README.replace(raw, 'edited'));
+    }
+  });
+
+  it('writes no more of a blank paragraph than the file had', () => {
+    const { doc, source } = load('one\n\ntwo\n');
+    const [one, two] = blocksOf(doc);
+    expect(reconcile(codec, source, docOf([one!, paragraph(''), two!, paragraph('')]))).toBe(
+      'one\n\ntwo\n',
+    );
+  });
+
+  it('puts a new block between two others with blank lines around it', () => {
+    const { doc, source } = load('# a\nb\n');
+    const [a, b] = blocksOf(doc);
+    expect(reconcile(codec, source, docOf([a!, paragraph('new'), b!]))).toBe('# a\n\nnew\n\nb\n');
+  });
+
+  it('parts a list from the line above it when its first item is emptied', () => {
+    const { doc, source } = load('__intro__\n- a\n- b\n\n__end__\n');
+    const [intro, list, end] = blocksOf(doc);
+    const item = list!.child(0);
+    const emptied = list!.type.create(list!.attrs, [
+      item.type.create(null, paragraph('')),
+      list!.child(1),
+    ]);
+    expect(reconcile(codec, source, docOf([intro!, emptied, end!]))).toBe(
+      '__intro__\n\n- \n- b\n\n__end__\n',
+    );
+  });
+
+  it('parts a heading that became a paragraph from the line under it', () => {
+    const { doc, source } = load('# a\nb\n');
+    const [a, b] = blocksOf(doc);
+    const plain = codec.schema.nodes['paragraph']!.create({ srcIndex: 0 }, a!.content);
+    expect(reconcile(codec, source, docOf([plain, b!]))).toBe('a\n\nb\n');
+  });
+});
+
+describe('what the owner did not type inside an edited paragraph', () => {
+  const editEnd = (text: string): string | null => {
+    const { doc, source } = load(text);
+    const block = doc.child(0);
+    const next = block.copy(block.content.addToEnd(codec.schema.text(' more')));
+    return reconcile(codec, source, docOf([next]));
+  };
+
+  it.each([
+    ['a wrapped line', 'one\ntwo', 'one\ntwo more'],
+    ['a hard break', 'one  \ntwo', 'one  \ntwo more'],
+    [
+      'snake_case, a footnote and an ampersand',
+      'a snake_case [^1] R&D > x',
+      'a snake_case [^1] R&D > x more',
+    ],
+    ['a bare address', 'see https://a.example/x_y now', 'see https://a.example/x_y now more'],
+    ['a <br> at the end of a line', 'one<br>\ntwo', 'one  \ntwo more'],
+    ['an escaped star', 'a \\*literal\\* star', 'a \\*literal\\* star more'],
+    ['an image destination', '![logo](./img/logo.png) text', '![logo](./img/logo.png) text more'],
+    ['a destination with a space', '[x](<./my notes.md>) text', '[x](<./my notes.md>) text more'],
+    ['parentheses that close first', '[x](<foo)bar(.md>) text', '[x](<foo)bar(.md>) text more'],
+    ['parentheses in pairs', '[x](./a(b(c)).md) text', '[x](./a(b(c)).md) text more'],
+    ['a backslash in a destination', '[x](<a\\\\_b.md>) text', '[x](<a\\\\_b.md>) text more'],
+    ['bold over a wrapped line', '**one\ntwo** three', '**one\ntwo** three more'],
+  ])('keeps %s', (_name, text, expected) => {
+    expect(editEnd(text)).toBe(expected);
+  });
+
+  it.each([
+    '# not a heading',
+    '- not a list',
+    '1. not a list',
+    '+ plus',
+    '> not a quote',
+    '***',
+    'a **b',
+    '    not code',
+    '``` not a fence',
+    '<b>not html</b>',
+    '&amp; as typed',
+    '[a](b)',
+    'a. not a list',
+    '| a | b |',
+  ])('writes the typed text %j so that it reads back as the same text', (typed) => {
+    const { doc, source } = load('__keep__\n\nedit\n');
+    const blocks = blocksOf(doc);
+    blocks[1] = retyped(blocks[1]!, typed);
+    const out = reconcile(codec, source, docOf(blocks));
+    expect(out).toMatch(/^__keep__\n\n/);
+    const back = load(out!).doc;
+    expect(back.childCount).toBe(2);
+    expect(back.child(1).type.name).toBe('paragraph');
+    expect(back.child(1).textContent).toBe(typed.trim());
+  });
+
+  it('fences code that holds a fence with a longer one', () => {
+    const { doc, source } = load('__keep__\n\n~~~md\nx\n~~~\n');
+    const blocks = blocksOf(doc);
+    blocks[1] = retyped(blocks[1]!, '```ts\nx\n```');
+    expect(reconcile(codec, source, docOf(blocks))).toBe(
+      '__keep__\n\n````md\n```ts\nx\n```\n````\n',
+    );
+  });
+});
+
+describe('one edited cell', () => {
+  const nodeOf = (name: string, ...content: ProseMirrorNode[]) =>
+    codec.schema.nodes[name]!.create(null, content);
+  /** The document with its table's rows changed. */
+  const withRows = (
+    doc: ProseMirrorNode,
+    change: (rows: ProseMirrorNode[]) => ProseMirrorNode[],
+  ) => {
+    const table = doc.child(0);
+    return docOf([table.type.create(table.attrs, change([...table.children]))]);
+  };
+  const inCell = (cell: ProseMirrorNode, text: string) =>
+    cell.type.create(cell.attrs, paragraph(text));
+
+  it('keeps every space of the others: in code, in an address and between words', () => {
+    const { doc, source } = load(
+      '|a|b|\n|-|-|\n|x|`echo "a  b"`|\n|y|![p](<./my  img.png>)|\n|z|two  spaces|\n',
+    );
+    const edited = withRows(doc, ([head, first, ...rest]) => [
+      head!,
+      first!.type.create(null, [inCell(first!.child(0), 'edited'), first!.child(1)]),
+      ...rest,
+    ]);
+    const out = reconcile(codec, source, edited);
+    expect(out?.split('\n').map((line) => line.split(/ *\| */)[2])).toEqual([
+      'b',
+      expect.stringMatching(/^-+$/),
+      '`echo "a  b"`',
+      '![p](<./my  img.png>)',
+      'two  spaces',
+      undefined,
+    ]);
+    expect(out).toContain('| edited |');
+  });
+
+  it('may be parted by Enter behind a code span', () => {
+    const { doc, source } = load('| a |\n| --- |\n| `x` y |\n');
+    const edited = withRows(doc, ([head, row]) => {
+      const text = row!.child(0).child(0);
+      return [
+        head!,
+        nodeOf('tableRow', nodeOf('tableCell', text.cut(0, 1), text.cut(1, text.content.size))),
+      ];
+    });
+    expect(reconcile(codec, source, edited)).toBe('| a        |\n| -------- |\n| `x`<br>y |\n');
+  });
+
+  it('may be in a row added under aligned columns', () => {
+    const { doc, source } = load('| a | b |\n| :-: | --: |\n| 1 | 2 |\n');
+    const cell = (text: string) => nodeOf('tableCell', paragraph(text));
+    const out = reconcile(
+      codec,
+      source,
+      withRows(doc, (rows) => [...rows, nodeOf('tableRow', cell('3'), cell(''))]),
+    );
+    expect(out?.split('\n').at(-2)).toMatch(/^\| 3 +\| +\|$/);
+  });
+
+  it('may be in a pasted table with no header row, a header column and a merged cell', () => {
+    const { source } = load('');
+    const head = (text: string) => nodeOf('tableHeader', paragraph(text));
+    const cell = (text: string) => nodeOf('tableCell', paragraph(text));
+    const table = (...rows: ProseMirrorNode[][]) =>
+      nodeOf('table', ...rows.map((cells) => nodeOf('tableRow', ...cells)));
+    expect(
+      reconcile(codec, source, docOf([table([cell('a'), cell('b')], [cell('c'), cell('d')])])),
+    ).toBe('|     |     |\n| --- | --- |\n| a   | b   |\n| c   | d   |\n');
+    expect(
+      reconcile(codec, source, docOf([table([head('a'), head('b')], [head('c')], [cell('d')])])),
+    ).toBe('| a   | b   |\n| --- | --- |\n| c   |     |\n| d   |     |\n');
+  });
+});
+
+describe('a block still being typed', () => {
+  const node = (
+    name: string,
+    attrs: Record<string, unknown> | null,
+    ...content: ProseMirrorNode[]
+  ) => codec.schema.nodes[name]!.create(attrs, content);
+  const bold = (text: string) => codec.schema.text(text, [codec.schema.marks['bold']!.create()]);
+  const item = (...content: ProseMirrorNode[]) => node('listItem', null, ...content);
+  const task = (checked: boolean, ...content: ProseMirrorNode[]) =>
+    node('taskItem', { checked }, ...content);
+
+  it.each([
+    ['an empty heading', node('heading', { level: 2 }), '##'],
+    [
+      'a new list item',
+      node('bulletList', null, item(paragraph('a')), item(paragraph(''))),
+      '- a\n- ',
+    ],
+    [
+      'a new nested item',
+      node('bulletList', null, item(paragraph('a'), node('bulletList', null, item(paragraph(''))))),
+      '- a\n\n  - ',
+    ],
+    [
+      'a new task',
+      node('taskList', null, task(true, paragraph('a')), task(false, paragraph(''))),
+      '- [x] a\n- [ ] ',
+    ],
+    [
+      'a new numbered item',
+      node('orderedList', { start: 9 }, item(paragraph('a')), item(paragraph(''))),
+      '9. a\n10. ',
+    ],
+    [
+      'a line break behind a space in a heading',
+      node(
+        'heading',
+        { level: 2 },
+        codec.schema.text('a '),
+        node('hardBreak', null),
+        codec.schema.text('b'),
+      ),
+      '## a b',
+    ],
+    [
+      'a line break in the bold part of a heading',
+      node(
+        'heading',
+        { level: 2 },
+        bold('a'),
+        node('hardBreak', null).mark(bold('a').marks),
+        bold('b'),
+      ),
+      '## **a b**',
+    ],
+    ['an empty quote', node('blockquote', null, paragraph('')), '>'],
+    ['an empty code block', node('codeBlock', { language: 'ts' }), '```ts\n\n```'],
+    [
+      'a second paragraph in an item',
+      node(
+        'orderedList',
+        { start: 1 },
+        item(
+          paragraph('a'),
+          paragraph('b'),
+          node('codeBlock', { language: null }, codec.schema.text('c')),
+        ),
+      ),
+      '1. a\n\n   b\n   ```\n   c\n   ```',
+    ],
+    [
+      'a list item that says it is a task',
+      node('bulletList', null, item(paragraph('[ ] a'))),
+      '- \\[ ] a',
+    ],
+    [
+      'a task emptied over its numbered list',
+      node(
+        'taskList',
+        null,
+        task(false, paragraph(''), node('orderedList', { start: 3 }, item(paragraph('a')))),
+      ),
+      '- [ ] \n\n  3. a',
+    ],
+    [
+      'an address beside a character that needs an escape',
+      paragraph('*a* https://a.example/x_y'),
+      '\\*a\\* https://a.example/x_y',
+    ],
+    ['a space that does not break at the end', paragraph('a\u00a0'), 'a&nbsp;'],
+    [
+      'a bold run that ends in spaces before a wrapped line',
+      node(
+        'paragraph',
+        null,
+        codec.schema.text('a  ', [codec.schema.marks['bold']!.create()]),
+        node('softBreak', null),
+        codec.schema.text('b'),
+      ),
+      '**a**\nb',
+    ],
+  ])('writes %s so that it reads back, and leaves the rest alone', (_name, block, expected) => {
+    const { doc, source } = load('__keep__\n\n* end\n');
+    const [keep, end] = blocksOf(doc);
+    expect(reconcile(codec, source, docOf([keep!, block, end!]))).toBe(
+      `__keep__\n\n${expected}\n\n* end\n`,
+    );
+  });
+
+  it.each([
+    ['a linked picture', '[![badge](a.svg)](https://a.example) text'],
+    ['bold beside plain code', '**`a`**`(b)` text'],
+    ['a code span with a backtick', '`` a`b `` text'],
+    ['marks over code', '**the `x` rule** and [`y`](z.md) text'],
+    ['a hard break inside bold', '**one  \ntwo** text'],
+    ['two hard breaks in a row', 'one<br>  \ntwo text'],
+  ])('keeps %s', (_name, text) => {
+    const { doc, source } = load(text);
+    const block = doc.child(0);
+    const next = block.copy(block.content.addToEnd(codec.schema.text(' more')));
+    expect(reconcile(codec, source, docOf([next]))).toBe(
+      `${text} more`.replace('`` a`b ``', '``a`b``'),
+    );
+  });
+
+  it('keeps what an item holds when another item is ticked', () => {
+    const text =
+      '- [ ] one\n- [ ] two:\n  ```sh\n  run\n  ```\n  then `this`\n  - nested **bold**\n';
+    const { doc, source } = load(text);
+    const list = doc.child(0);
+    const ticked = list.type.create(list.attrs, [
+      task(true, list.child(0).child(0)),
+      list.child(1),
+    ]);
+    expect(reconcile(codec, source, docOf([ticked]))).toBe(text.replace('- [ ] one', '- [x] one'));
+  });
+});
+
+describe('two blocks that serialise the same', () => {
+  const text = '__same__\n\n**same**\n\n* end\n';
+
+  it('deleting the second keeps the first as written', () => {
+    const { doc, source } = load(text);
+    const [first, , end] = blocksOf(doc);
+    expect(reconcile(codec, source, docOf([first!, end!]))).toBe('__same__\n\n* end\n');
+  });
+
+  it('deleting the first keeps the second as written', () => {
+    const { doc, source } = load(text);
+    const [, second, end] = blocksOf(doc);
+    expect(reconcile(codec, source, docOf([second!, end!]))).toBe('**same**\n\n* end\n');
+  });
+});
+
+describe('moved, split and copied blocks', () => {
+  it('a block moved below its neighbour keeps both as written', () => {
+    const { doc, source } = load('__a__\n\n* b\n\nc\n');
+    const [a, b, c] = blocksOf(doc);
+    expect(reconcile(codec, source, docOf([b!, a!, c!]))).toBe('* b\n\n__a__\n\nc\n');
+  });
+
+  it('a block split in two is written as edited, and raw for at most one half', () => {
+    const { doc, source } = load('__one__ two\n\nend\n');
+    const [first, end] = blocksOf(doc);
+    // Both halves keep the index the block had.
+    const left = first!.copy(first!.content.cut(0, 3));
+    const right = retyped(first!, 'two');
+    expect(reconcile(codec, source, docOf([left, right, end!]))).toBe('**one**\n\ntwo\n\nend\n');
+    // Enter at the very end: the whole block, and an empty one carrying the same index.
+    expect(reconcile(codec, source, docOf([first!, first!, end!]))).toBe(
+      '__one__ two\n\n**one** two\n\nend\n',
+    );
+  });
+
+  it('two lists that end up side by side stay as written', () => {
+    const { doc, source } = load('__x__\n\n- a\n\nmiddle\n\n- b\n');
+    const [x, a, , b] = blocksOf(doc);
+    expect(reconcile(codec, source, docOf([x!, a!, b!]))).toBe('__x__\n\n- a\n\n- b\n');
+  });
+});
+
+describe('the proof', () => {
+  // Indented code under a list is a paragraph of its last item: raw, the two would run together.
+  const text = '    code\n\n__b__\n\n* a\n';
+
+  // Canonical markdown would say it, and would rewrite `__b__` and `* a`, which nobody edited.
+  it('gives no text when the pieces read as another document', () => {
+    const { doc, source } = load(text);
+    const [code, bold, list] = blocksOf(doc);
+    expect(reconcile(codec, source, docOf([bold!, list!, code!]))).toBeNull();
+    // Back where it was, it is the file again.
+    expect(reconcile(codec, source, docOf([code!, bold!, list!]))).toBe(text);
+  });
+
+  it('gives no text when an edited block does not read back', () => {
+    // No markdown lexer finds a block in this one's output.
+    const blind: MarkdownCodec = { ...codec, lex: () => [], parse: () => [] };
+    const { doc, source } = load(text);
+    const blocks = blocksOf(doc);
+    blocks[1] = retyped(blocks[1]!, 'edited');
+    expect(reconcile(blind, source, docOf(blocks))).toBeNull();
+  });
+});
+
+describe('the gate', () => {
+  it.each([
+    ['yaml front matter', '---\ntitle: x\n---\n\n# a\n'],
+    ['yaml front matter with a list', '---\ntags:\n  - a\n---\n\n# a\n'],
+    ['toml front matter', '+++\ntitle = "x"\n+++\n\n# a\n'],
+    ['yaml front matter after an empty line', '---\n\ntitle: Hello\n---\n\nBody'],
+    ['the same with an empty line before its end', '---\n\ntags:\n  - a\n\n---\n\n# a\n'],
+    ['the same with a comment first', '---\n\n# of the site\n"title": x\n...\n\n# a\n'],
+    ['toml front matter after an empty line', '+++\n\n[params]\nx = 1\n+++\n\n# a\n'],
+    ['a link definition', '[a][b]\n\n[b]: https://a.example\n'],
+    ['an html block', '<details>\n<summary>x</summary>\ny\n</details>\n\ntext\n'],
+    ['an html comment', 'a\n\n<!-- keep -->\n\nb\n'],
+    ['inline html the view would drop', 'press <kbd>a</kbd> now\n'],
+  ])('refuses %s', (_name, text) => {
+    expect(loadMarkdown(codec, text) === null).toBe(true);
+  });
+
+  it.each([
+    ['a rule that is not front matter', '---\n\n# a\n'],
+    ['a rule over a line that reads like metadata', '---\n\ntitle: Hello\n\nBody\n'],
+    ['rules around text', '---\n\n# a\n\nSee https://a.example for it\n\n---\n\n- b\n'],
+    ['rules around a list', '---\n\n- a: b\n\n---\n\nc\n'],
+    ['two rules', '---\n\n---\n'],
+    ['a placeholder in angle brackets', 'open <config> now\n'],
+    ['tasks and bullets in one list', '- [ ] a\n- b\n* [x] c\n'],
+    ['a picture alone in a list item', '- ![a](a.png)\n- b\n'],
+    ['a <br> in a table', '| a |\n|---|\n| b<br>c |\n'],
+  ])('takes %s', (_name, text) => {
+    const { doc, source } = load(text);
+    expect(reconcile(codec, source, doc)).toBe(text);
+  });
+
+  it('refuses a text over the size limit', () => {
+    const line = 'word '.repeat(20).trimEnd();
+    const lines = Math.ceil(MAX_TEXT_BYTES / (line.length + 1)) + 1;
+    const text = `${Array.from({ length: lines }, () => line).join('\n')}\n`;
+    expect(loadMarkdown(codec, text) === null).toBe(true);
+  });
+
+  it('refuses more blocks than the limit', () => {
+    const blocks = (count: number): string =>
+      `${Array.from({ length: count }, () => 'a').join('\n\n')}\n`;
+    expect(loadMarkdown(codec, blocks(MAX_BLOCKS + 1)) === null).toBe(true);
+    expect(loadMarkdown(codec, blocks(MAX_BLOCKS)) === null).toBe(false);
+  });
+});
+
+it('reconciles 4,000 blocks in under 200 ms', () => {
+  const text = `${Array.from({ length: 4000 }, (_, i) => `__block__ ${i} of *many*`).join('\n\n')}\n`;
+  const { doc, source } = load(text);
+  const blocks = blocksOf(doc);
+  blocks[2000] = retyped(blocks[2000]!, 'edited');
+  const edited = docOf(blocks);
+  const start = performance.now();
+  const out = reconcile(codec, source, edited);
+  const took = performance.now() - start;
+  expect(out).toBe(text.replace('__block__ 2000 of *many*', 'edited'));
+  expect(took).toBeLessThan(200);
+});
+
+it('writes a paragraph of 8,000 wrapped lines in under a second', () => {
+  const lines = Array.from({ length: 8000 }, (_, i) => `line ${i} of it`);
+  const { doc, source } = load(`${lines.join('\n')}\n`);
+  const [block] = blocksOf(doc);
+  const words = codec.schema.text(' and more');
+  const edited = docOf([block!.copy(block!.content.addToEnd(words))]);
+  const start = performance.now();
+  const out = reconcile(codec, source, edited);
+  const took = performance.now() - start;
+  expect(out).toBe(`${lines.join('\n')} and more\n`);
+  expect(took).toBeLessThan(1000);
+});

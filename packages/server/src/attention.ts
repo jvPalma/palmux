@@ -2,7 +2,7 @@
 // Which terminals want the owner: an agent waits, a program finished or rang.
 // Held in memory only, because after a restart it would describe the past.
 
-import type { AttentionState, TabAttention } from '@palmux/shared';
+import type { AttentionState, ShownTab, TabAttention } from '@palmux/shared';
 
 export interface Attn {
   state: AttentionState;
@@ -36,6 +36,11 @@ export interface AttentionDeps {
   onChange(change: AttentionChange): void;
   /** Where a `tab:`, `tty:` or `tmux:` place key shows now. */
   resolvePlace(placeKey: string): PlaceView;
+  /**
+   * Whether a tab a window named is still that one. A window that was offline while the id went to
+   * another terminal has not seen that terminal.
+   */
+  isCurrent(tab: ShownTab): boolean;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -62,21 +67,24 @@ interface Source {
 export function createAttention({
   onChange,
   resolvePlace,
+  isCurrent,
   now = Date.now,
   log = console.info,
 }: AttentionDeps) {
   // Keyed `term:<id>` for a terminal's own output, by the place key for
   // `palmux notify`, and `agent:<reg>` for an agent session.
   const sources = new Map<string, Source>();
-  // The ids each control socket shows, kept only while its window is visible and focused.
-  const viewing = new Map<object, ReadonlySet<string>>();
+  // The tabs each control socket shows, kept only while its window is visible and focused, and as it
+  // named them: a window can speak before the server knows its tabs, and which are current changes.
+  const viewing = new Map<object, readonly ShownTab[]>();
   // Which terminal a `tty:` place was, because a removed terminal no longer resolves.
   const ttyOwners = new Map<string, string>();
 
   const viewOf = (key: string, place: string | undefined): PlaceView =>
     place === undefined ? { terminals: [key.slice('term:'.length)] } : resolvePlace(place);
 
-  const watched = (id: string): boolean => [...viewing.values()].some((ids) => ids.has(id));
+  const watched = (id: string): boolean =>
+    [...viewing.values()].some((tabs) => tabs.some((tab) => tab.id === id && isCurrent(tab)));
 
   function set(
     key: string,
@@ -95,18 +103,20 @@ export function createAttention({
       onChange({});
       return;
     }
+    const text = message?.slice(0, MESSAGE_MAX);
     const repeat = previous?.state === state;
-    // An event counts again once the owner has seen the last one; anything else that
-    // says the same twice says nothing new.
-    if (repeat && (!event || !previous.acked)) return;
+    // Only an event says something new in the same state.
+    if (repeat && !event) return;
+    // While the last one is still to be seen, only other words do.
+    const unseen = repeat && !previous.acked;
+    if (unseen && (!text || text === previous.message)) return;
     // A bell carries no text, so it never hides a message that nobody has seen.
     if (state === 'bell' && previous?.state === 'done' && !previous.acked) return;
     const view = viewOf(key, place);
     const acked = view.terminals.some(watched);
     // A program that keeps ringing in a watched tab changes nothing anyone can see.
-    if (repeat && acked) return;
+    if (repeat && previous.acked && acked) return;
 
-    const text = message?.slice(0, MESSAGE_MAX);
     const said = text ? { message: text } : {};
     sources.set(key, {
       ...(place === undefined ? {} : { place }),
@@ -115,15 +125,17 @@ export function createAttention({
     const owner = view.terminals[0];
     if (place?.startsWith('tty:') && owner !== undefined) ttyOwners.set(place, owner);
     log(line);
+    // Other words for a state that nobody has seen yet are no second entry into it.
     onChange(
-      !acked && (state === 'waiting' || state === 'done')
+      !acked && !unseen && (state === 'waiting' || state === 'done')
         ? { entered: { source: key, state, ...said, ...view } }
         : {},
     );
   }
 
-  /** Mark as seen everything the terminals `ids` show; true when a mark went away. */
-  function acknowledge(ids: readonly string[]): boolean {
+  /** Mark as seen everything that `tabs` show; true when a mark went away. */
+  function acknowledge(tabs: readonly ShownTab[]): boolean {
+    const ids = tabs.filter(isCurrent).map((tab) => tab.id);
     let changed = false;
     if (ids.length === 0) return changed;
     for (const [key, source] of sources) {
@@ -189,22 +201,21 @@ export function createAttention({
     },
 
     /** What one control socket shows now. A closed socket reports nothing, not visible. */
-    setViewing(socket: object, ids: readonly string[], visible: boolean): void {
-      const before = viewing.get(socket);
-      const shown = new Set(visible ? ids : []);
-      if (shown.size > 0) viewing.set(socket, shown);
+    setViewing(socket: object, tabs: readonly ShownTab[], visible: boolean): void {
+      const shown = visible ? tabs : [];
+      if (shown.length > 0) viewing.set(socket, shown);
       else viewing.delete(socket);
-      if (acknowledge([...shown].filter((id) => !before?.has(id)))) onChange({});
+      if (acknowledge(shown)) onChange({});
     },
 
     /** The owner typed or pressed in the pane that shows the terminal. */
-    interact(tabId: string): void {
-      if (acknowledge([tabId])) onChange({});
+    interact(tab: ShownTab): void {
+      if (acknowledge([tab])) onChange({});
     },
 
     /** A place shows on other terminals than before, such as after a tmux `switch-client`. */
     placesChanged(): void {
-      acknowledge([...viewing.values()].flatMap((ids) => Array.from(ids)));
+      acknowledge([...viewing.values()].flat());
       onChange({});
     },
 
@@ -226,14 +237,6 @@ export function createAttention({
 
     /** The terminal's record is removed; ids and ttys are recycled, so nothing stays. */
     forgetTerminal(tabId: string): void {
-      // A window says what it shows only when that changes, so the next terminal with this id would
-      // count as watched before any window has shown it.
-      for (const [socket, ids] of viewing) {
-        if (!ids.has(tabId)) continue;
-        const left = new Set([...ids].filter((id) => id !== tabId));
-        if (left.size > 0) viewing.set(socket, left);
-        else viewing.delete(socket);
-      }
       const places = [`tab:${tabId}`];
       for (const [place, id] of ttyOwners) {
         if (id !== tabId) continue;

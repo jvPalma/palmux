@@ -14,7 +14,7 @@ The Read view of a `.md` or `.markdown` file tab SHALL be an editor showing the 
 - **THEN** the file's source shows `- [x]` on that line after the save
 
 ### Requirement: Untouched blocks keep their exact source
-Saving from the formatted view SHALL write every top-level block the owner did not change byte for byte as it was in the file, and SHALL write changed blocks in canonical markdown. If the result does not parse back to the edited document, the whole document SHALL be written in canonical form.
+Saving from the formatted view SHALL write every top-level block the owner did not change byte for byte as it was in the file, and SHALL write changed blocks in canonical markdown. If no such text parses back to the edited document, nothing SHALL be written and the header SHALL say that markdown cannot hold the edit.
 
 #### Scenario: One paragraph edited
 - **WHEN** a file uses `*` bullets and `__bold__`, and the owner edits one unrelated paragraph

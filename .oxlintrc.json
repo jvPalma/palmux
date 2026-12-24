@@ -8,7 +8,13 @@
     "pedantic": "off",
     "style": "off"
   },
-  "ignorePatterns": ["**/dist/**", "bin/**", "**/node_modules/**", "**/*.d.ts"],
+  "ignorePatterns": [
+    "**/dist/**",
+    "bin/**",
+    "**/node_modules/**",
+    "**/*.d.ts",
+    "packages/client/src/terminal/vendor/addon-image/**"
+  ],
   "rules": {
     "no-console": "off",
     "react/react-in-jsx-scope": "off",

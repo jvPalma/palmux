@@ -63,6 +63,7 @@ const terminal = {
   outputZone: () => null,
   clearLinks: () => {},
   clearOutputZone: () => {},
+  clearImages: () => {},
 };
 vi.mock('./useTerminal', () => ({ openLink: () => {}, useTerminal: () => terminal }));
 vi.mock('./useFileUpload', () => ({

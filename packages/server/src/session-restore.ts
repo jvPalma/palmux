@@ -350,6 +350,7 @@ export function memoryRestoreStore(seed: Record<string, SessionSnapshot> = {}): 
 }
 
 export interface RestoreStore {
+  /** Null without a file, and for one with nothing to restore. Throws for one that cannot be read. */
   load(id: string): SessionSnapshot | null;
   /** True when the snapshot landed. */
   save(id: string, snap: SessionSnapshot): boolean;
@@ -391,10 +392,17 @@ export function createRestoreStore(dir = restoreDir()): RestoreStore {
   const path = (id: string) => join(dir, `${id}.json`);
   return {
     load(id) {
+      let text: string;
       try {
-        return parseSnapshot(JSON.parse(readFileSync(path(id), 'utf8')));
+        text = readFileSync(path(id), 'utf8');
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
+        throw error;
+      }
+      try {
+        return parseSnapshot(JSON.parse(text));
       } catch {
-        return null; // missing or corrupt → nothing to restore
+        return null; // corrupt → nothing to restore
       }
     },
     save(id, snap) {

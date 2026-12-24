@@ -30,6 +30,7 @@ import {
 } from '@palmux/shared';
 import {
   openTranscript,
+  paneKey,
   procStat,
   unhookedSessions,
   type AgentSession,
@@ -63,7 +64,7 @@ export interface AgentRoutesOptions {
     terminal(tab: string): AgentTerminal | undefined;
   };
   agentSessions: Pick<AgentSessions, 'ofTerminal' | 'setWorking'>;
-  tmux: Pick<TmuxClients, 'pane' | 'panesOn' | 'panesNow' | 'command'>;
+  tmux: Pick<TmuxClients, 'panesOn' | 'panesNow' | 'command'>;
   /** The config's list, as the `/ws` upgrade reads it. */
   allowedOrigins: string[];
   projectsDir?: string;
@@ -180,6 +181,13 @@ async function readPage(
   return answer(String(scan + from), unread > 0);
 }
 
+const errorHandler = (error: FastifyError, req: FastifyRequest, reply: FastifyReply) => {
+  const status = error.statusCode ?? 500;
+  if (status < 500) return reply.code(status).send({ error: error.message });
+  req.log.error(error);
+  return reply.code(500).send({ error: 'agent request failed' });
+};
+
 export function registerAgentRoutes(
   app: FastifyInstance,
   {
@@ -200,9 +208,12 @@ export function registerAgentRoutes(
     async find(tab) {
       const terminal = registry.terminal(tab);
       if (!terminal) return [];
+      // Sessions can share a pane, and each has its own current one: only this terminal's counts.
+      const shown = terminal.tty === undefined ? [] : tmux.panesOn(terminal.tty);
+      const current = new Set(shown.filter((pane) => pane.current).map(paneKey));
       const hooked = registered(tab).map((session) => ({
         ...session,
-        active: 'tmux' in session.place ? tmux.pane(session.place.tmux)?.current === true : true,
+        active: !('tmux' in session.place) || current.has(session.key),
       }));
       const unhooked = await unhookedSessions(tab, terminal, {
         tmux,
@@ -359,12 +370,6 @@ export function registerAgentRoutes(
       throw new Refused(403, 'forbidden');
     }
   };
-  const errorHandler = (error: FastifyError, req: FastifyRequest, reply: FastifyReply) => {
-    const status = error.statusCode ?? 500;
-    if (status < 500) return reply.code(status).send({ error: error.message });
-    req.log.error(error);
-    return reply.code(500).send({ error: 'agent request failed' });
-  };
   const reads: RouteShorthandOptions = { errorHandler };
   // Before the body is parsed: what Fastify cannot parse it would refuse with another status.
   const writes: RouteShorthandOptions = { errorHandler, onRequest: guard };
@@ -377,13 +382,17 @@ export function registerAgentRoutes(
   app.get('/agent/transcript', reads, async (req): Promise<TranscriptPage> => {
     const tab = required(req.query, 'tab');
     const reg = required(req.query, 'reg');
-    const { cursor, file } = req.query as { cursor?: string; file?: string };
+    const query = req.query as { session?: string; cursor?: string; file?: string };
     if (!registry.terminal(tab)) throw conflict('session gone');
     const session =
       registered(tab).find((s) => s.reg === reg) ??
       (await claudeReader.find(tab)).find((s) => s.reg === reg);
     if (!session) throw notFound('unknown session');
-    const page = await claudeReader.read(session, cursor, file);
+    // The `reg` outlives a `/clear` and a `/resume`.
+    if (query.session !== undefined && query.session !== session.sessionId) {
+      throw conflict('conversation changed');
+    }
+    const page = await claudeReader.read(session, query.cursor, query.file);
     if (!page) throw notFound('no transcript');
     return page;
   });

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash, generateKeyPairSync, sign as signBytes } from 'node:crypto';
 import { DEFAULT_SELF_UPDATE, type SelfUpdateConfig } from './app-config';
 import {
@@ -54,6 +54,7 @@ interface FakeOpts {
 
 function makeDeps(opts: FakeOpts = {}) {
   const restore = vi.fn(async () => {});
+  const accept = vi.fn(async () => {});
   const deps = {
     fetchLatestRelease: vi.fn(async () =>
       opts.release === undefined ? makeRelease() : opts.release,
@@ -63,12 +64,13 @@ function makeDeps(opts: FakeOpts = {}) {
       if (url.endsWith('/sig')) return opts.signature ?? SIGNATURE;
       return BUNDLE;
     }),
-    stage: vi.fn(async () => ({ restore })),
+    stage: vi.fn(async () => ({ accept, restore })),
+    recover: vi.fn(async () => {}),
     healthCheck: vi.fn(opts.health ?? (async () => NEXT)),
     notify: vi.fn(),
     now: vi.fn(() => 0),
   } satisfies UpdateDeps;
-  return { deps, restore };
+  return { deps, accept, restore };
 }
 
 const stages = (deps: { notify: { mock: { calls: unknown[][] } } }): unknown[] =>
@@ -219,9 +221,15 @@ describe('createUpdater', () => {
   });
 
   it('stages a verified bundle and announces every stage', async () => {
-    const { deps } = makeDeps();
+    const { deps, accept } = makeDeps({
+      health: async () => {
+        expect(accept).not.toHaveBeenCalled();
+        return NEXT;
+      },
+    });
     const updater = createUpdater(makeConfig(), deps, { entry: BUNDLE_ENTRY });
     await expect(updater.checkNow()).resolves.toBe('staged');
+    expect(accept).toHaveBeenCalledTimes(1);
     expect(deps.stage).toHaveBeenCalledWith(BUNDLE, NEXT);
     expect(stages(deps)).toEqual(['downloading', 'staging', 'restarting']);
   });
@@ -239,10 +247,56 @@ describe('createUpdater', () => {
   });
 
   it('rolls back when the health-check reports the wrong version', async () => {
-    const { deps, restore } = makeDeps({ health: async () => '1.2.3' });
+    const { deps, accept, restore } = makeDeps({ health: async () => '1.2.3' });
     const updater = createUpdater(makeConfig(), deps, { entry: BUNDLE_ENTRY });
     await expect(updater.checkNow()).resolves.toBe('rolled-back');
     expect(restore).toHaveBeenCalledTimes(1);
+    expect(accept).not.toHaveBeenCalled();
+  });
+
+  // The next check would take it for a bundle that failed, and roll it back.
+  it('rolls back a bundle it cannot mark as good', async () => {
+    const { deps, accept, restore } = makeDeps();
+    accept.mockRejectedValueOnce(new Error('EROFS: read-only file system'));
+    const updater = createUpdater(makeConfig(), deps, { entry: BUNDLE_ENTRY });
+    await expect(updater.checkNow()).resolves.toBe('rolled-back');
+    expect(restore).toHaveBeenCalledTimes(1);
+  });
+
+  describe('with a rollback that fails', () => {
+    beforeEach(() => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+    });
+    afterEach(() => vi.restoreAllMocks());
+    const fault = new Error('EIO: i/o error');
+
+    it('says so, and says why in the log, as nobody reads what a scheduled check answers', async () => {
+      const { deps, restore } = makeDeps({ health: async () => '1.2.3' });
+      restore.mockRejectedValueOnce(fault);
+      const updater = createUpdater(makeConfig(), deps, { entry: BUNDLE_ENTRY });
+      await expect(updater.checkNow()).resolves.toBe('rollback-failed');
+      expect(stages(deps)).toEqual(['downloading', 'staging', 'failed']);
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining('EIO'));
+    });
+
+    it('does nothing else until it has been finished', async () => {
+      const { deps } = makeDeps();
+      deps.recover.mockRejectedValueOnce(fault);
+      const updater = createUpdater(makeConfig(), deps, { entry: BUNDLE_ENTRY });
+      await expect(updater.checkNow()).resolves.toBe('rollback-failed');
+      expect(deps.fetchLatestRelease).not.toHaveBeenCalled();
+      expect(stages(deps)).toEqual(['failed']);
+      await expect(updater.checkNow()).resolves.toBe('staged');
+    });
+
+    it('tells a swap that left no live bundle from one that changed nothing', async () => {
+      const { deps } = makeDeps();
+      deps.stage.mockRejectedValue(new Error('EXDEV: cross-device link'));
+      const updater = createUpdater(makeConfig(), deps, { entry: BUNDLE_ENTRY });
+      await expect(updater.checkNow()).resolves.toBe('error');
+      deps.recover.mockResolvedValueOnce().mockRejectedValueOnce(fault);
+      await expect(updater.checkNow()).resolves.toBe('rollback-failed');
+    });
   });
 
   it('calls onStaged once for a boot check that stages', async () => {
@@ -281,14 +335,14 @@ describe('createUpdater', () => {
     async (step) => {
       vi.useFakeTimers();
       try {
-        const { deps, restore } = makeDeps({ health: async () => '1.2.3' });
+        const { deps, accept, restore } = makeDeps({ health: async () => '1.2.3' });
         deps.now.mockImplementation(() => Date.now());
         let finish = (): void => {};
         const held = new Promise<void>((done) => {
           finish = done;
         });
         if (step === 'stage')
-          deps.stage.mockImplementationOnce(() => held.then(() => ({ restore })));
+          deps.stage.mockImplementationOnce(() => held.then(() => ({ accept, restore })));
         else deps.healthCheck.mockImplementationOnce(() => held.then(() => '1.2.3'));
         const cfg = makeConfig({ intervalHours: 1 });
         const updater = createUpdater(cfg, deps, { entry: BUNDLE_ENTRY });

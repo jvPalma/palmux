@@ -85,6 +85,11 @@ export interface UseEditorGroupsOptions {
   ready: boolean;
   /** The stored selection, when it resolved to a live tab of its kind (else null). Boot only. */
   bootSelection: string | null;
+  /**
+   * A tab this window must not open on, whatever the saved layout or the order says (else null): it is
+   * listed, and shown by nobody but the user. Boot only.
+   */
+  bootAvoid?: string | null;
   /** What this window shows. Read only while `enabled` is false, to draw the one pane. */
   sessionId: string;
   /**
@@ -192,16 +197,23 @@ const kindIn = (tabs: TabMeta[], id: string): TabKind | undefined =>
 /**
  * The layout of the first ready render: the saved one, else one pane holding every tab, either way
  * reconciled against the first list with nothing pending (a saved terminal that is gone is dropped
- * and never attached), then the boot selection and a `show` that came before the list.
+ * and never attached), then the boot selection and a `show` that came before the list. `avoid` is a
+ * tab not to open on (`bootAvoid`): the layout is made as if it were not there, and it joins after.
  */
 function bootLayout(
   tabs: TabMeta[],
   bootSelection: string | null,
+  avoid: string | null,
   show: ShowRef | null,
   key: string,
 ): PaneLayout {
   const base = readSaved(key) ?? singleLeaf(tabs.map(refOf), bootSelection);
-  let layout = reconcile(base, tabs, [], NO_PENDING);
+  let layout = reconcile(
+    base,
+    tabs.filter((t) => t.id !== avoid),
+    [],
+    NO_PENDING,
+  );
   if (!bootSelection && !show) {
     // Nothing names a tab to open on, and the one pane shows none: every saved tab died, or the
     // window was saved on the New-tab page, or there is no saved layout. A boot is not the New-tab
@@ -211,6 +223,7 @@ function bootLayout(
     const first = focused?.active === null ? firstInOrder(focused.tabs, order) : null;
     if (first) layout = activate(layout, layout.focused, first);
   }
+  if (avoid !== null) layout = reconcile(layout, tabs, [], NO_PENDING);
   // `bootSelection` names a live tab, so reconcile already put it in a pane: it only has to win.
   if (bootSelection) {
     layout = showIn(layout, { id: bootSelection, kind: kindIn(tabs, bootSelection) ?? 'terminal' });
@@ -323,7 +336,7 @@ function derive(state: State, input: DeriveInput): State {
   }
   return {
     held: {
-      layout: bootLayout(input.tabs, input.bootSelection, state.boot, key),
+      layout: bootLayout(input.tabs, input.bootSelection, input.bootAvoid ?? null, state.boot, key),
       live: false,
       active: true,
       tabs: input.tabs,

@@ -2,8 +2,9 @@
 //
 // The file pane's main area: one header carrying the path and the Read / Edit
 // segmented control, and the file itself using the whole pane. It composes the
-// two panes that already exist rather than rendering content of its own —
-// MarkdownPane for Read, EditorPane for Edit.
+// panes that already exist rather than rendering content of its own — EditorPane
+// for Edit, and for Read a markdown file's formatted editor over the same buffer
+// (RichMarkdownEditor), with the read-only MarkdownPane until that is there.
 //
 // BOTH stay mounted, stacked, with the inactive one hidden in CSS: unmounting
 // the editor on a toggle would throw away unsaved text, which is the one thing
@@ -25,7 +26,7 @@ import { Button, IconButton, Segmented } from '../ui';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
 import { Icon } from '../ui/icons';
 import { downloadLiteral } from '../terminal/download';
-import { EditorPane, type EditorConflict } from './EditorPane';
+import { EditorPane, type EditorConflict, type RichBufferApi } from './EditorPane';
 import { MarkdownPane } from './MarkdownPane';
 import { MarkdownFontStepper } from './MarkdownFontStepper';
 import { Breadcrumbs } from './Breadcrumbs';
@@ -50,6 +51,19 @@ const loadPdfView = () =>
       }),
   );
 let PdfView = loadPdfView();
+
+// The formatted markdown editor is a chunk too, fetched the first time a markdown file is shown in
+// Read, with the same second chance after a failure.
+const loadRichEditor = () =>
+  lazy(() =>
+    import('./RichMarkdownEditor')
+      .then((m) => ({ default: m.RichMarkdownEditor }))
+      .catch((error: unknown) => {
+        RichEditor = loadRichEditor();
+        throw error;
+      }),
+  );
+let RichEditor = loadRichEditor();
 
 export type FileMode = 'read' | 'edit';
 
@@ -108,6 +122,7 @@ export interface FilePaneProps {
 
 const NEEDS_NEWER_SERVER = 'this needs a newer palmux server (restart it)';
 const COULD_NOT_SHOW = 'could not show this file here';
+const EDIT_AS_SOURCE = 'Formatted editing would change this file; edit it as source';
 const PDF_FAILURE_TEXT: Record<PdfFailure, string> = {
   'not-found': 'File not found',
   password: 'this PDF is password protected',
@@ -210,6 +225,73 @@ const HtmlRead = ({
   );
 };
 
+/**
+ * The Read view of a markdown file: the formatted editor over the tab's buffer. Until it is there (its
+ * chunk, or the buffer, still loading), and if it cannot be, the read-only viewer shows the file.
+ */
+const MarkdownRead = ({
+  path,
+  tabId,
+  api,
+  visible,
+  focused,
+  fileEtags,
+  onOpenFile,
+  onKeeps,
+}: {
+  path: string;
+  tabId: string;
+  /** The buffer, once the source editor holds the text. */
+  api: RichBufferApi | null;
+  visible: boolean;
+  focused: boolean;
+  fileEtags: boolean;
+  onOpenFile: (path: string) => void;
+  onKeeps: (keeps: boolean) => void;
+}) => {
+  // PaneHost mounts every restored tab: one nobody looked at must not fetch the editor.
+  const [seen, setSeen] = useState(visible);
+  if (visible && !seen) setSeen(true);
+  const [state, setState] = useState<'waiting' | 'ready' | 'failed'>('waiting');
+  const onAnswer = useCallback(
+    (keeps: boolean) => {
+      setState('ready');
+      onKeeps(keeps);
+    },
+    [onKeeps],
+  );
+  const onError = useCallback(() => setState('failed'), []);
+  const tab = useMemo<TabMeta>(() => ({ id: path, kind: 'markdown', url: path }), [path]);
+  return (
+    <>
+      {state !== 'ready' && (
+        <MarkdownPane
+          tab={tab}
+          onChangePath={onOpenFile}
+          embedded
+          visible={visible}
+          fileEtags={fileEtags}
+        />
+      )}
+      {api !== null && seen && state !== 'failed' && (
+        <ErrorBoundary label="Formatted view" onError={onError}>
+          <Suspense fallback={null}>
+            <RichEditor
+              api={api}
+              path={path}
+              tabId={tabId}
+              visible={visible}
+              focused={focused}
+              onOpenFile={onOpenFile}
+              onKeeps={onAnswer}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+    </>
+  );
+};
+
 export const FilePane = ({
   path,
   mode,
@@ -241,6 +323,13 @@ export const FilePane = ({
   // The editor's buffer and the file on disk both changed, or a save found the file changed: the
   // two ways out, which the header offers.
   const [conflict, setConflict] = useState<EditorConflict | null>(null);
+  // The editor's buffer, and what the formatted view said of its text: whether it can be edited there.
+  // Both are kept with their path, because a tab moves from one file to another.
+  const [buffer, setBuffer] = useState<{ path: string; api: RichBufferApi } | null>(null);
+  const [formatted, setFormatted] = useState<{ path: string; keeps: boolean } | null>(null);
+  // A file that cannot be edited formatted opens in Edit, once, and only if nobody chose a view yet.
+  const [sourceFirst, setSourceFirst] = useState<string | null>(null);
+  const chosenRef = useRef<string | null>(null);
   // The path the tab was first shown with: nothing loads for a viewer before that, and a path that
   // replaces this one while the tab is hidden waits for its own first showing.
   const [shownFor, setShownFor] = useState<string | null>(shown ? path : null);
@@ -288,7 +377,8 @@ export const FilePane = ({
   const editing = !viewer && reason === null;
   // A non-markdown file has no rendered form, so Read cannot be honoured even
   // if the host asks for it.
-  const active: FileMode = readable && !viewer ? mode : 'edit';
+  const active: FileMode = readable && !viewer && sourceFirst !== path ? mode : 'edit';
+  const rich = formatted?.path === path ? formatted : null;
 
   // `palmux open file:line` parks a position for an editor. A viewer or the panel has none, so the
   // request is dropped here, for a tab opened just now and for one already open, or a stale
@@ -325,7 +415,28 @@ export const FilePane = ({
   }, [path, onToast]);
   const downloadNow = useCallback(() => void download(), [download]);
 
-  const tab = useMemo<TabMeta>(() => ({ id: path, kind: 'markdown', url: path }), [path]);
+  const onApi = useCallback(
+    (api: RichBufferApi | null) => setBuffer(api === null ? null : { path, api }),
+    [path],
+  );
+  const answeredRef = useRef<string | null>(null);
+  const onKeeps = useCallback(
+    (keeps: boolean) => {
+      const first = answeredRef.current !== path;
+      answeredRef.current = path;
+      setFormatted({ path, keeps });
+      if (first && !keeps && chosenRef.current !== path) setSourceFirst(path);
+    },
+    [path],
+  );
+  const chooseMode = useCallback(
+    (next: FileMode) => {
+      chosenRef.current = path;
+      setSourceFirst(null);
+      onMode(next);
+    },
+    [path, onMode],
+  );
 
   const onDirty = useCallback(
     (_id: string, next: boolean) => {
@@ -345,8 +456,8 @@ export const FilePane = ({
           visible={shown}
           data-testid="file-pane-path"
         />
-        {/* Read shows the disk while the buffer behind it is unsaved, and autosave stops in a
-            conflict: the way out is offered in both views. */}
+        {/* Both views edit the one buffer, and autosave stops in a conflict: the way out is offered
+            in both. */}
         {editing && conflict && (
           <>
             <span
@@ -376,7 +487,7 @@ export const FilePane = ({
             </Button>
           </>
         )}
-        {active === 'edit' && editing && !conflict && (
+        {(active === 'edit' || rich !== null) && editing && !conflict && (
           <span
             className="fp-state"
             data-tone={saveError ? 'error' : undefined}
@@ -404,7 +515,7 @@ export const FilePane = ({
           <Segmented
             label="File view"
             value={active}
-            onValueChange={onMode}
+            onValueChange={chooseMode}
             options={[
               { value: 'read', label: 'Read', disabled: !readable },
               { value: 'edit', label: 'Edit' },
@@ -424,6 +535,13 @@ export const FilePane = ({
           </IconButton>
         )}
       </div>
+
+      {/* A line of its own: beside the path and the controls a phone would show its first words. */}
+      {editing && rich?.keeps === false && (
+        <p className="rich-md-note" data-testid="file-pane-note">
+          {EDIT_AS_SOURCE}
+        </p>
+      )}
 
       <div className="fp-body">
         {reason !== null ? (
@@ -516,12 +634,16 @@ export const FilePane = ({
                     fileEtags={fileEtags}
                   />
                 ) : (
-                  <MarkdownPane
-                    tab={tab}
-                    onChangePath={onChangePath ?? NOOP_PATH}
-                    embedded
+                  <MarkdownRead
+                    key={path}
+                    path={path}
+                    tabId={tabId ?? path}
+                    api={buffer?.path === path ? buffer.api : null}
                     visible={shown && active === 'read'}
+                    focused={focused && active === 'read'}
                     fileEtags={fileEtags}
+                    onOpenFile={onChangePath ?? NOOP_PATH}
+                    onKeeps={onKeeps}
                   />
                 )}
               </div>
@@ -536,9 +658,10 @@ export const FilePane = ({
                 onSaveError={setSaveError}
                 onSaved={onSaved}
                 onUnreadable={onUnreadable}
-                shown={shown && active === 'edit'}
+                watching={shown}
                 fileEtags={fileEtags}
                 onConflict={setConflict}
+                onApi={onApi}
               />
             </div>
           </>

@@ -1,0 +1,138 @@
+/* The formatted markdown editor (RichMarkdownEditor.tsx). Its root is also .md-body, so the prose
+   looks as it does in the read-only viewer. Here is only what differs: the base size, what the
+   editing library needs of its box, and the markup it writes in another shape than the viewer's.
+   And the diagrams of both views (mermaid.ts), which load this sheet with their first one. */
+
+/* Why a file opened in Edit: under the pane's header (FilePane.tsx), once this chunk has said so. */
+.rich-md-note {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: var(--sp-1) var(--sp-3);
+  background: var(--t-mantle);
+  border-bottom: 1px solid var(--t-surface);
+  color: var(--t-subtext);
+  font-size: var(--fs-1);
+}
+
+.md-body.rich-md {
+  position: relative;
+  font-size: var(--md-font-size);
+  /* The library keeps every space it holds, so the page must show every one. */
+  white-space: break-spaces;
+  /* The caret is the mark of focus. A ring would frame the whole document. */
+  outline: none;
+}
+.rich-md [contenteditable='false'] {
+  white-space: normal;
+}
+.rich-md a {
+  cursor: pointer;
+}
+
+/* Every item and cell holds paragraphs, where the viewer has bare text in a tight one. */
+.rich-md li > p,
+.rich-md li > div > p,
+.rich-md td > p,
+.rich-md th > p {
+  margin: 0;
+}
+.rich-md li > p + p,
+.rich-md li > div > p + p,
+.rich-md td > p + p {
+  margin-top: var(--sp-2);
+}
+
+/* A task item: the library's own box and content column, set as the viewer's. */
+.rich-md ul[data-type='taskList'] {
+  list-style: none;
+  padding-left: 0.3em;
+}
+.rich-md li[data-checked] {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 0.5em;
+  align-items: baseline;
+}
+.rich-md li[data-checked] input[type='checkbox'] {
+  cursor: pointer;
+}
+
+/* A code block scrolls inside its own box, as in the viewer. */
+.rich-md pre,
+.rich-md pre code {
+  white-space: pre;
+}
+
+/* The header row is a row of the body here, so the stripes start one later than the viewer's. */
+.rich-md .tableWrapper {
+  overflow-x: auto;
+}
+.rich-md th {
+  background: var(--t-mantle);
+  font-weight: 600;
+}
+.rich-md tbody tr:nth-child(even) {
+  background: none;
+}
+.rich-md tbody tr:nth-child(odd):not(:first-child) {
+  background: color-mix(in srgb, var(--t-surface) 40%, transparent);
+}
+.rich-md .selectedCell {
+  background: color-mix(in srgb, var(--t-accent) 20%, transparent);
+}
+
+.rich-md .ProseMirror-selectednode {
+  outline: 2px solid var(--t-accent);
+}
+/* What the library puts beside a picture at a line's end so the caret has a place: no picture. */
+.rich-md img.ProseMirror-separator {
+  display: inline !important;
+  width: 0 !important;
+  height: 0 !important;
+  margin: 0 !important;
+}
+/* The caret between two blocks that hold no text. */
+.rich-md .ProseMirror-gapcursor {
+  position: absolute;
+  display: none;
+  pointer-events: none;
+}
+.rich-md .ProseMirror-gapcursor::after {
+  content: '';
+  position: absolute;
+  top: -2px;
+  display: block;
+  width: 20px;
+  border-top: 1px solid var(--t-text);
+}
+.rich-md.ProseMirror-focused .ProseMirror-gapcursor {
+  display: block;
+}
+.rich-md.ProseMirror-hideselection {
+  caret-color: transparent;
+}
+.rich-md.ProseMirror-hideselection ::selection {
+  background: transparent;
+}
+
+.md-diagram {
+  margin: 0 0 1.3em;
+  overflow-x: auto;
+}
+.md-diagram svg {
+  margin: 0 auto;
+}
+.md-diagram[role='button'] {
+  cursor: pointer;
+}
+.md-diagram[role='button']:focus-visible {
+  outline: 2px solid var(--t-accent);
+}
+/* The parser points at a column of the line above it. */
+.md-diagram-error {
+  margin: 0 0 var(--sp-2);
+  color: var(--tab-c-ansi1);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--fs-2);
+  white-space: pre-wrap;
+}

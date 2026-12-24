@@ -3,14 +3,18 @@
 // type into a file the user cannot see.
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { NO_MODS, type KeyMods } from '../mobile/key-encoder';
 import {
   focusEditor,
   focusedEditor,
+  pressEditorKey,
   registerEditor,
   resetEditorRegistry,
   unregisterEditor,
   type EditorApi,
 } from './editor-registry';
+
+const mods = (over: Partial<KeyMods> = {}): KeyMods => ({ ...NO_MODS, ...over });
 
 const api = (): EditorApi => ({ run: vi.fn(), type: vi.fn(), focus: vi.fn() });
 
@@ -76,5 +80,32 @@ describe('editor registry', () => {
     registerEditor('b', api());
     unregisterEditor('b');
     expect(focusedEditor()).toBe(a);
+  });
+});
+
+describe('a key of the bar', () => {
+  it('runs, types or marks in the editor of its tab, and gives it the keyboard back', () => {
+    const [a, b] = [api(), { ...api(), mark: vi.fn() }];
+    registerEditor('a', a);
+    registerEditor('b', b);
+    pressEditorKey('b', 'UP', mods());
+    pressEditorKey('b', '/', mods());
+    pressEditorKey('b', 'b', mods({ ctrl: true }));
+    expect([b.run, b.type, b.mark].map((fn) => vi.mocked(fn).mock.calls)).toEqual([
+      [['cursorUp']],
+      [['/']],
+      [['bold']],
+    ]);
+    expect(b.focus).toHaveBeenCalledTimes(3);
+    for (const fn of [a.run, a.type, a.focus]) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it('does nothing without a meaning, a mark or an editor there', () => {
+    const a = api();
+    registerEditor('a', a);
+    pressEditorKey('a', 'F5', mods());
+    pressEditorKey('a', 'b', mods({ ctrl: true }));
+    pressEditorKey('gone', '/', mods());
+    for (const fn of [a.run, a.type]) expect(fn).not.toHaveBeenCalled();
   });
 });

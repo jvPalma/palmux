@@ -744,7 +744,9 @@ mod tests {
         });
         assert_pending(released.as_mut()).await;
         end(&outbox);
-        let (first, second) = released.await;
+        let (first, second) = timeout(Duration::from_secs(5), released)
+            .await
+            .expect("a session stayed paused");
         assert!(first.is_ok() && second.is_ok());
         assert_eq!(outbox.try_enqueue(vec![0]), Err(EnqueueError::Closed));
         assert!(!*outbox.paused().borrow());

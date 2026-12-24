@@ -51,7 +51,7 @@ Inside tmux 3.4 or later, a SIXEL image printed in a pane whose client has the `
 - **THEN** the image is drawn, not tmux's "SIXEL IMAGE" placeholder box
 
 ### Requirement: Image memory stays bounded
-Image storage SHALL keep its per-device limits for every protocol: on a phone at most 32 MB for pending, encoded and decoded image data together, and 2048×2048 pixels per image; on a desktop the defaults. An image over the limit SHALL be dropped without affecting the text.
+Image storage SHALL keep its per-device limits for every protocol: on a phone at most 32 MB for pending, encoded and decoded image data together, and 2.4 megapixels per image; on a desktop the defaults of the pinned addon. An image over the limit SHALL be dropped without affecting the text.
 
 #### Scenario: Oversized image on a phone
 - **WHEN** a 4000×4000 image arrives on a phone

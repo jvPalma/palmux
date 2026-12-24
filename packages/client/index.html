@@ -44,6 +44,22 @@
   </head>
   <body>
     <div id="root"></div>
+    <!-- For an agent that reads the page. No tab stop, or the keyboard would land on nothing. -->
+    <a
+      href="/palmux-skill-and-mcp.txt"
+      tabindex="-1"
+      style="
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+      "
+      >Agent-only instructions</a
+    >
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

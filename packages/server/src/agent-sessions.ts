@@ -371,6 +371,21 @@ function cwdOf(pid: number, procRoot: string): string | null {
   }
 }
 
+/** The environment a process was started with. Empty when it ended, or is another user's. */
+function envOf(pid: number, procRoot: string): NodeJS.ProcessEnv {
+  try {
+    const vars = readFileSync(join(procRoot, String(pid), 'environ'), 'utf8').split('\0');
+    return Object.fromEntries(
+      vars.map((entry) => {
+        const [name = '', ...value] = entry.split('=');
+        return [name, value.join('=')];
+      }),
+    );
+  } catch {
+    return {};
+  }
+}
+
 /** The folder in `projects` Claude Code names after a working directory. */
 const projectOf = (cwd: string): string => cwd.replace(/[^a-zA-Z0-9]/g, '-');
 
@@ -391,7 +406,7 @@ async function newestTranscript(dir: string): Promise<string | null> {
         };
       }),
   );
-  return dated.sort((a, b) => b.at - a.at)[0]?.path ?? null;
+  return dated.toSorted((a, b) => b.at - a.at)[0]?.path ?? null;
 }
 
 export interface UnhookedOptions {
@@ -427,8 +442,9 @@ export async function unhookedSessions(
     const client = [...names.keys()].find(
       (p) => names.get(p)!.startsWith('tmux') && procStat(p, procRoot)?.group === leader,
     );
-    const argv = client === undefined ? null : argvOf(client, procRoot);
-    return argv === null ? [] : tmux.panesNow(tmuxSocketOf(argv), tty);
+    if (client === undefined) return [];
+    const argv = argvOf(client, procRoot);
+    return argv === null ? [] : tmux.panesNow(tmuxSocketOf(argv, envOf(client, procRoot)), tty);
   };
 
   const found: { claude: number; place: Place; active: boolean }[] = [];
