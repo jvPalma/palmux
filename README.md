@@ -567,7 +567,8 @@ turns on the on-screen affordances:
 - **File upload** — paste an image (Ctrl+Shift+V), drag **any** file onto the terminal, or use
   the ⬆ button (side rail on desktop, drawer footer on mobile). The file is saved to a temp path
   on the server and that absolute path is typed into the shell — hand it straight to a CLI (e.g.
-  Claude Code) or press Enter. Capped by `maxUploadBytes` (50 MB default).
+  Claude Code) or press Enter. If another terminal is there when the upload ends, a message shows the
+  path and nothing is typed. Capped by `maxUploadBytes` (50 MB default).
 - **File download** — the ⬇ button (side rail on desktop, drawer footer on mobile) pulls files
   OFF the server: give it an absolute path for a single file, a glob (`/home/user/notes/*.md`),
   or a directory (a leading `~/` is the server's `$HOME`) — globs and directories arrive as one `.zip` (built in-process, no extra

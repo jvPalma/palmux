@@ -550,12 +550,13 @@ export const TerminalPane = ({
       ),
     );
     wsRef.current = ws;
-    const retired = [...retiredWsRef.current];
+    const retired = retiredWsRef.current;
+    const before = [...retired];
     instance.write('', () => {
       parsedWsRef.current = ws;
-      for (const old of retired) {
+      for (const old of before) {
         old.destroy();
-        retiredWsRef.current.delete(old);
+        retired.delete(old);
       }
     });
     // Only the pane's current connection has a say: one that a later one took the place of can still
@@ -748,7 +749,7 @@ export const TerminalPane = ({
       bridge.dispose();
       if (trzszRef.current === bridge) trzszRef.current = null;
       ws.retire();
-      retiredWsRef.current.add(ws);
+      retired.add(ws);
     };
   }, [instance, sessionId, reconnectNonce, clearLinks, clearOutputZone, clearImages, windowId]);
 

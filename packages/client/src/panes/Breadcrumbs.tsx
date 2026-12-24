@@ -176,7 +176,9 @@ export const Breadcrumbs = ({
     if (typeof ResizeObserver === 'undefined') return;
     let width = el.clientWidth;
     const watch = new ResizeObserver(() => {
-      if (width === 0 && el.clientWidth > 0) toEnd();
+      // A narrower bar keeps its offset, which would push the file out of view when "saved" appears.
+      const atEnd = el.scrollLeft + width >= el.scrollWidth - 1;
+      if (el.clientWidth > 0 && (width === 0 || atEnd)) toEnd();
       width = el.clientWidth;
     });
     watch.observe(el);

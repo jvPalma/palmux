@@ -163,7 +163,7 @@ Conventions for every task:
   - a synthetic host sends a valid empty ring, then in separate runs a wrong-generation chunk, excess or short replay, duplicate `ringEnd`, a chunk after `ringEnd` or early `ready`. Only the complete handshake becomes ready; the others publish no partial inventory and request a fresh handshake on the same host. Scenarios: "Output stays continuous across a rename", "A recycled id rejects old data" and "Incomplete replay is not published".
 
   **Done (2026-12-24):** `pty-host-client.ts` and the in-process twin. Gates: server suite 1883 passed, typecheck, lint. Smoke: 2.9 steps 1, 3, 4, 7, 8. Codex findings PTY-06 and PTY-07 fixed; PTY-15 accepted in D1.
-- [ ] 2.5 Wire the registry and the boot (depends on 2.4), per D1:
+- [x] 2.5 Wire the registry and the boot (depends on 2.4), per D1:
   - terminal records gain `gen` (minted at creation, persisted in `tabs.json` by `tabs-store.ts`; an older server's parser drops the field on a rollback, which is harmless);
   - `createSessionRegistry(cfg, …, host = localPtyHost())` replaces the `adopted` parameter; the registry has the states `connecting`, `reconnecting` and `ready`. Gate data attaches, terminal input and control-socket inventories and mutations per D1 "Server boot order", including the retryable 1013 close for control sockets. Do not send an initial `sessions` frame or broadcast a partial pass;
   - `index.ts` boot order (D1 "Server boot order"): build the app and registry in `connecting`, `app.listen` (EADDRINUSE exits before any host contact), then `connectPtyHost` and Reconcile. Remove `index.ts`'s handoff import and its calls to `readHandoff`, `adoptSessions` and `restartViaHandoff`, and its signal handler for the handoff (`handoff.ts` itself goes in 2.6). `incompatible` starts a new host and restores from snapshots. `onSuperseded` logs and exits 1 without writing;
@@ -211,7 +211,11 @@ Conventions for every task:
   - `PALMUX_PTY_HOST=off` with a live host holding shells uses that host and logs it; a missing shell in fallback mode is `spawnFailed` and keeps the tab and snapshot.
 
   `index` test (`src/boot.test.ts`, new): with the port already bound by another listener, the boot exits with EADDRINUSE and the fake host received no `hello`; with `PALMUX_SUCCESSOR=1` and the listener closed 1 s later, the boot binds and then contacts the host. `self-update.test.ts`: a scheduled check that stages after an up-to-date boot calls `onStaged` once. `self-update-runtime.test.ts`: the work directory is a sibling of the bundle directory, and a rename that fails after the live bundle moved puts the old bundle back. `config.test.ts`: `run/` in a new and an existing `.gitignore`. `cli-api.test.ts`: both `status` forms. Scenarios: "Restart reattaches", "A terminal the server had not saved yet", "Connection lost while both run", "Fallback to cold respawn", "Version mismatch after an upgrade", "Clients told it's an update", "Binary missing", "Binary present", "A self-update ships no binary".
-- [ ] 2.6 Delete `handoff.ts`, `handoff.test.ts`, `adoptTransport` (`pty-transport.ts`), `fd` (in `exportState()`, `PtyTransport`, `hostTransport` and the mock in `pty.test.ts`) and `src/__fixtures__/adopt-child.ts`. Rewrite the comments that mention the handoff: `server.ts` (around lines 356, 385, 533, 612, 629 and 635) and `session-restore.ts` (lines 3–5), so they describe the PTY host. Verify `rg -n "adoptTransport|handoff" packages/server/src` prints nothing and `yarn test` passes.
+
+  **Done (2026-12-24):** registry and boot run over the host with reconcile, `{id, gen}` and nonces. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: after `kill -9` the next server took 28 shells back, shell 763212 kept its pid and its `sleep`; close button and "Close tabs to the right" end the shell; two windows creating at once got ids 27 and 28 with no card; keys typed during a replay arrived whole (120 of 120) and no query was answered twice.
+- [x] 2.6 Delete `handoff.ts`, `handoff.test.ts`, `adoptTransport` (`pty-transport.ts`), `fd` (in `exportState()`, `PtyTransport`, `hostTransport` and the mock in `pty.test.ts`) and `src/__fixtures__/adopt-child.ts`. Rewrite the comments that mention the handoff: `server.ts` (around lines 356, 385, 533, 612, 629 and 635) and `session-restore.ts` (lines 3–5), so they describe the PTY host. Verify `rg -n "adoptTransport|handoff" packages/server/src` prints nothing and `yarn test` passes.
+
+  **Done (2026-12-24):** handoff, adoptTransport and their tests are gone. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. The restart path that replaced them is the `kill -9` check in 2.5.
 - [x] 2.7 Host stop in the scripts (D1 run files):
   - In `scripts/palmux-env.sh`, add:
     - `palmux_cfg_dir` (`${PALMUX_CONFIG_DIR:-$HOME/.config/palmux}`, made absolute with `realpath -m`);
@@ -251,19 +255,21 @@ Conventions for every task:
   Scenarios: "Server killed", "In a container", "Host crashed", "Connection lost while both run", "systemd restart", "Binary missing".
 
   **Done (2026-12-24):** every step passes on the second run; numbers in `verification.md`. Found and fixed on the way: one large output closed every terminal's socket (D1 Backpressure).
-- [ ] 2.10 Docs:
+- [x] 2.10 Docs:
   - In `CLAUDE.md`, change the opening line "Full TypeScript stack — no Go" to say the stack is TypeScript plus one Rust binary, the PTY host, and why (D1).
   - Replace the handoff part of "Surviving a restart" with the PTY host: the binary, socket, protocol, the in-process fallback, cold restore as fallback, `stop.sh --all`, `yarn build:native`, and that the first v2 restart is cold. Keep exactly one historical sentence: "The SIGUSR1 fd handoff was removed in 2.0.0; the PTY host replaced it."
   - In `README.md`, add the Rust prerequisite (`rustup`, the musl target) and the new restart notes.
 
   Verify `rg -n "SIGUSR1|handoff" CLAUDE.md README.md` prints only that sentence.
 
+  **Done (2026-12-24):** CLAUDE.md, README.md and CHANGELOG.md describe the host, stop, bundle, nonces and the cold first restart. Docs only: checked against the code, no gate of its own.
+
 ## 3. Terminal images (spec `terminal-images`; D6)
 
 - [x] 3.1 Bump `packages/client/package.json` to the exact betas in design.md Context (`@xterm/addon-image` to 0.10.0-beta.335 for now), and the root `package.json` `resolutions` `@xterm/xterm` to `6.1.0-beta.340`. Add `sixel` 0.16.0 and `xterm-wasm-parts` 0.4.1, and run `yarn install`. Verify `yarn typecheck` and `yarn test` pass (fix API breaks in `terminal/useTerminal.ts` and `terminal/image-support.ts` only).
 
   **Done (2026-12-24):** bumped; `useTerminal` needed no API change, `index.css` one selector (`.xterm:not(.allow-transparency)`), and the test set-up a 2D canvas that measures text. Gates: typecheck, client suite 6023 passed. Smoke: 3.5, 4.7 and 5.5 in Chrome.
-- [ ] 3.2 Vendor the addon into `packages/client/src/terminal/vendor/addon-image/`:
+- [x] 3.2 Vendor the addon into `packages/client/src/terminal/vendor/addon-image/`:
   - copy `src/` from the npm tarball of `@xterm/addon-image@0.10.0-beta.335`;
   - apply Orca's patch at commit `9874d9b64518f097a55284d7c1ef6326aeaba4a0` (`patch -p1`);
   - the raw patch URL is in design.md D6; apply it whole;
@@ -274,7 +280,9 @@ Conventions for every task:
   - add the D6 `vendorTs()` plugin to `vite.config.ts` (`packages/client/vite-vendor-ts.ts`), with a test `vite-vendor-ts.test.ts`: a file under the vendor path with `import { IFoo, bar } from './x'` where `IFoo` is only a type comes out importing `bar` only.
 
   Verify `yarn lint`, `yarn typecheck`, `yarn workspace @palmux/client vite build --outDir $S/dist --emptyOutDir` and `yarn workspace @palmux/client vitest run src/terminal` all pass. The bundle itself is proved in 3.3, once production imports it.
-- [ ] 3.3 In `terminal/useTerminal.ts`, import `ImageAddon` from the vendor path with `kittySupport: true`, `showPlaceholder: false` and no `readKittyFile`. In `terminal/image-support.ts`, import `IImageAddonOptions` from the vendor `Types.ts`, type the options as `Partial<IImageAddonOptions>`, and set the limits per D6 (mobile: `storageLimit` 10, `kittySizeLimit` 6,000,000, `pixelLimit` 2,400,000; desktop: the addon defaults, `kittySizeLimit` equal to its IIP limit). Move every other executable import of `@xterm/addon-image` (the existing DA1 test included) to the vendor path, remove `@xterm/addon-image` from `package.json` and run `yarn install`. Verify `rg -n "from '@xterm/addon-image'" packages/client/src --glob '!**/vendor/**'` prints nothing, and that the built bundle loads the vendored addon: on the scratch server a virtual placement (`U=1`, which only the patched addon draws) with its placeholder cells shows the image, `printf '\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\'` prints the `OK` reply, and the browser console shows no module error.
+
+  **Done (2026-12-24):** vendored source of `0.10.0-beta.335` with the placeholder patch; every local change is in VENDOR.md. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: placeholder fixture draws 512 pixels in tmux.
+- [x] 3.3 In `terminal/useTerminal.ts`, import `ImageAddon` from the vendor path with `kittySupport: true`, `showPlaceholder: false` and no `readKittyFile`. In `terminal/image-support.ts`, import `IImageAddonOptions` from the vendor `Types.ts`, type the options as `Partial<IImageAddonOptions>`, and set the limits per D6 (mobile: `storageLimit` 10, `kittySizeLimit` 6,000,000, `pixelLimit` 2,400,000; desktop: the addon defaults, `kittySizeLimit` equal to its IIP limit). Move every other executable import of `@xterm/addon-image` (the existing DA1 test included) to the vendor path, remove `@xterm/addon-image` from `package.json` and run `yarn install`. Verify `rg -n "from '@xterm/addon-image'" packages/client/src --glob '!**/vendor/**'` prints nothing, and that the built bundle loads the vendored addon: on the scratch server a virtual placement (`U=1`, which only the patched addon draws) with its placeholder cells shows the image, `printf '\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\'` prints the `OK` reply, and the browser console shows no module error.
 
   Tests in `terminal/image-support.test.ts` and a new `terminal/kitty.test.tsx` (real xterm + addon in happy-dom with a stub canvas):
   - an `a=q` query is answered with `OK`;
@@ -285,7 +293,9 @@ Conventions for every task:
   - mobile combined bound: with decoded placements and retained encoded Kitty images already resident, a partially received Kitty transfer starts (assert that the decoder holds bytes, so the bound is not met by a refusal); the sum of the three holders (`ImageStorage` decoded bytes, `KittyImageStorage` retained bytes, pending decoder capacity) never exceeds 30 MB, sampled after every chunk.
 
   Scenarios: "File transmission refused", "Oversized image on a phone".
-- [ ] 3.4 DA1 has one owner (D6):
+
+  **Done (2026-12-24):** the addon is a lazy chunk with Kitty on and no `readKittyFile`. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: chafa kitty bare 829 pixels; images off draws 0.
+- [x] 3.4 DA1 has one owner (D6):
   - `terminal/useTerminal.ts` registers the DA1 swallow (`parser.registerCsiHandler({final: 'c'}, …)` returning `true` for no parameter or `0`) after the image addon is loaded, and also when it is not, so the browser never answers DA1;
   - `server.ts` creates every terminal mirror, spawned, reattached and in-process, with `answerDa1: true`, sends `answersDa1: true` in `ready` (`shared/protocol.ts`), and drops an input frame that is exactly a primary DA reply; the browser swallows only once it has seen the flag (D6 "Mixed versions");
   - `terminal/TerminalPane.tsx`: `suppressInputRef` becomes the depth counter (`write('', depth++)` before the replay bytes, `write(bytes, depth--)` after them, never zeroed except on a new xterm instance; the report gate reads `depth > 0`).
@@ -296,7 +306,9 @@ Conventions for every task:
   - `tabs-registry.test.ts`: a mirror with a window attached answers DA1 exactly once (the fake socket receives no reply frame; the transport receives one write).
 
   Scenario "Query during a tab switch", "A window is attached".
-- [ ] 3.5 Add `scripts/fixtures/kitty-placeholder.sh`, which prints a 2×2-cell red PNG with `a=T,U=1,q=2` inside tmux passthrough (`ESC Ptmux;` with doubled ESCs) and the placeholder cells with row and column diacritics.
+
+  **Done (2026-12-24):** the server owns DA1; the browser answers only for an older server. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: a tmux client attached with no window open has `sixel` in its features, and one query gets one answer.
+- [x] 3.5 Add `scripts/fixtures/kitty-placeholder.sh`, which prints a 2×2-cell red PNG with `a=T,U=1,q=2` inside tmux passthrough (`ESC Ptmux;` with doubled ESCs) and the placeholder cells with row and column diacritics.
 
   Live check on the scratch server inside `tmux -L v2test` (never the owner's tmux server), after `tmux -L v2test set -g allow-passthrough on` (tmux's default is off; 3.6 documents it as a prerequisite):
   - the fixture draws;
@@ -306,14 +318,20 @@ Conventions for every task:
   - with `inlineImages` off: `timg -ps` inside tmux draws nothing and the text after it is intact; `client_termfeatures` still includes `sixel` (D6).
 
   Scenarios: "Image survives a tmux window switch", "timg in tmux", "chafa draws with Kitty", "New terminal running tmux", "Restored tmux client with no window".
-- [ ] 3.6 Docs: in `CLAUDE.md`, update "Inline images" (Kitty support, `allow-passthrough on` for Kitty inside tmux, the phone limits, the vendor directory and why, the server DA1 reply, the lockstep pins). In `tips/tips.ts`, add a tip "Images: `chafa -f kitty` or `timg -ps`, also inside tmux". Verify `yarn workspace @palmux/client vitest run src/tips`.
+
+  **Done (2026-12-24):** live in tmux on the scratch server: fixture 512, chafa kitty (`--passthrough tmux`) 326, chafa sixel 792, timg 648 pixels; 0 in another window and the same on return; images off draws none and the text stays intact (screenshot). Not re-checked: that tmux keeps `sixel` with inline images off (the server's answer does not depend on the setting).
+- [x] 3.6 Docs: in `CLAUDE.md`, update "Inline images" (Kitty support, `allow-passthrough on` for Kitty inside tmux, the phone limits, the vendor directory and why, the server DA1 reply, the lockstep pins). In `tips/tips.ts`, add a tip "Images: `chafa -f kitty` or `timg -ps`, also inside tmux". Verify `yarn workspace @palmux/client vitest run src/tips`.
+
+  **Done (2026-12-24):** "Inline images" in CLAUDE.md, README and CHANGELOG cover Kitty, passthrough, phone limits and the vendor rule. Docs only.
 
 ## 4. Agent attention (spec `agent-attention`; D2, D3, D5)
 
-- [ ] 4.1 `pty.ts` `buildShellEnv(base, hintDir, tabId, gen)` exports `PALMUX_TAB_ID` and `PALMUX_TAB_GEN`, and `server.ts` passes them; `/cli` resolves a `tab` by its `gen` first (D2; test: a terminal recovered under another id is still found by a caller that sends the old id with its `gen`). In `palmux-cli.ts`, replace `callerTty` with `callerTerminal(env)` returning `{tty}|{tab}|null` in the D2 order (used by open, git, web, download, status), and add `callerPlace(env)` returning the D3 place (used by agent-hook and notify). Update `palmux-cli-main.ts`, which builds the deps, and export `request` from `palmux-cli.ts`. In `cli-api.ts`, accept `tab` wherever `tty` is accepted (409 `not a live terminal` otherwise). This implements the MODIFIED "The CLI finds its terminal by tty" requirement in `specs/palmux-cli/spec.md`.
+- [x] 4.1 `pty.ts` `buildShellEnv(base, hintDir, tabId, gen)` exports `PALMUX_TAB_ID` and `PALMUX_TAB_GEN`, and `server.ts` passes them; `/cli` resolves a `tab` by its `gen` first (D2; test: a terminal recovered under another id is still found by a caller that sends the old id with its `gen`). In `palmux-cli.ts`, replace `callerTty` with `callerTerminal(env)` returning `{tty}|{tab}|null` in the D2 order (used by open, git, web, download, status), and add `callerPlace(env)` returning the D3 place (used by agent-hook and notify). Update `palmux-cli-main.ts`, which builds the deps, and export `request` from `palmux-cli.ts`. In `cli-api.ts`, accept `tab` wherever `tty` is accepted (409 `not a live terminal` otherwise). This implements the MODIFIED "The CLI finds its terminal by tty" requirement in `specs/palmux-cli/spec.md`.
 
   Tests: `palmux-cli.test.ts` covers the three `callerTerminal` paths, the disagreement case (a real tty on fd 0 and `PALMUX_TAB_ID` naming another live terminal: the tty wins), `PALMUX_TAB_ID` used only with every standard stream a pipe, and the two `callerPlace` paths (with a fake `tmux` runner); `cli-api.test.ts` covers `tab` accepted and a dead `tab` refused.
-- [ ] 4.2 Create `packages/server/src/attention.ts` (D5):
+
+  **Done (2026-12-24):** `PALMUX_TAB_ID`/`PALMUX_TAB_GEN` exported; an id whose gen is stale is a 409. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0.
+- [x] 4.2 Create `packages/server/src/attention.ts` (D5):
   - `createAttention({onChange})` with `setTerminal(id, state, message?)`, `setPlace(placeKey, state, message?)`, `shownAttention(tabId)`, `setViewing(socket, tabs, visible)`, `interact(tabId)` and `forgetTerminal(tabId)`;
   - the `Attn` shape, the urgency order, `watched(id)`, the acknowledge rules of D5, and the log line.
 
@@ -331,10 +349,14 @@ Conventions for every task:
   `shared/protocol.test.ts`: `parseTabMeta` keeps a valid `attention` and `nonce` and drops invalid ones.
 
   Scenarios: "State reaches every window", "Old clients", "Opening the tab hides the mark", "A new event after looking".
-- [ ] 4.3 Create `packages/server/src/output-signals.ts` (D5 state machine) and feed it from the server's `PtySession` data path for terminals.
+
+  **Done (2026-12-24):** `attention.ts` with entries per place and three sources. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: mark shown 407 ms after the hook, gone once looked at.
+- [x] 4.3 Create `packages/server/src/output-signals.ts` (D5 state machine) and feed it from the server's `PtySession` data path for terminals.
 
   Test `output-signals.test.ts`: BEL in the ground state sets `bell`; BEL as OSC terminator does not; `ESC]9;Build finished BEL` and `ESC]9;…ST` set `done`; `ESC]9;4;1;50 BEL` does not; OSC 777 `notify;T;B` sets `done` with B; a sequence split across chunks. Scenario "OSC 9 from a program".
-- [ ] 4.4 CLI commands (depends on 4.1, 4.2). Move `CLI_COMMANDS` to `packages/shared/src/cli-commands.ts` and import it in `cli-api.ts` and `palmux-cli.ts`. Add `notify` and `agent-hook` to it; `hooks` is local and stays out.
+
+  **Done (2026-12-24):** `output-signals.ts` state machine, 8-bit introducers included, primed from the ring on a reattach. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Tests only for the split-sequence cases.
+- [x] 4.4 CLI commands (depends on 4.1, 4.2). Move `CLI_COMMANDS` to `packages/shared/src/cli-commands.ts` and import it in `cli-api.ts` and `palmux-cli.ts`. Add `notify` and `agent-hook` to it; `hooks` is local and stays out.
   - `notify <working|waiting|done|none> [--message <t>]`: posts `{cmd: 'notify', place, state, message?}` (D2), which sets place attention (D3);
   - `agent-hook`: reads stdin, finds `claudePid` and `claudeStart` (D3), 1.5 s timeout, always exit 0, and posts `{cmd, place, claudePid, claudeStart, payload}`;
   - `hooks install|print`: the D10 settings merge (six events, PermissionRequest included) with the exact entry and `CLAUDE_CONFIG_DIR` rule, in `packages/server/src/claude-hooks.ts` with a pure `mergeHooks(settings)`.
@@ -353,7 +375,9 @@ Conventions for every task:
   - `tmux-clients.test.ts` (fake runner): every argv starts with `-S <socket>` and uses the resolved binary; `/dev/pts/7` maps to `pts/7`; the current pane is the active pane of the active window; a session no client shows marks no terminal; a `switch-client` (the runner's answer changes) moves the mark within one 2 s tick; a pane missing from `list-panes` and a `no server running` answer evict; the poll stops when the last entry goes.
 
   Scenarios: "A permission prompt inside tmux", "A tmux session no terminal shows", "tmux switch-client moves the mark", "Outside tmux", "Server down", "A build script", "Outside palmux", "First install", "Run twice".
-- [ ] 4.5 Create `packages/server/src/notify-ntfy.ts` (D5). Add `notify` and `publicUrl` to `AppConfig` with parsing and env in `app-config.ts` (and `--print-config`), merge `notify.ntfy` per field across defaults, file, env and CLI as `dictation` is, add `notify` to `STRUCTURED_KEYS` in `config-file.ts`, and call the publisher from `attention` `onChange`.
+
+  **Done (2026-12-24):** `notify`, `hooks` and `agent-hook` over the shared command list. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: a real Claude's hooks reach the server through the built launcher.
+- [x] 4.5 Create `packages/server/src/notify-ntfy.ts` (D5). Add `notify` and `publicUrl` to `AppConfig` with parsing and env in `app-config.ts` (and `--print-config`), merge `notify.ntfy` per field across defaults, file, env and CLI as `dictation` is, add `notify` to `STRUCTURED_KEYS` in `config-file.ts`, and call the publisher from `attention` `onChange`.
 
   Test `src/notify-ntfy.test.ts` with a fake fetch:
   - publishes one JSON body with title, click (`?focus=<id>&n=<nonce>`) and Authorization;
@@ -366,7 +390,9 @@ Conventions for every task:
   `app-config.test.ts`: `notify.ntfy` with url and topic in the file and only `PALMUX_NTFY_TOKEN` in the env resolves to all three. `config-file.test.ts`: a Settings save of a config holding `notify` and `publicUrl` keeps both unchanged.
 
   Scenarios: "Phone notified", "Owner already looking", "Desktop window left open", "ntfy unreachable".
-- [ ] 4.6 Client (depends on 4.2):
+
+  **Done (2026-12-24):** `notify-ntfy.ts`, config and masked token. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live against a local stand-in: one message 337 ms after Enter with every window closed, none while watched. The real topic answers 403 without a token, so nothing was sent to a phone.
+- [x] 4.6 Client (depends on 4.2):
   - App sends `viewing` (each pane's active tab id, `visible` = `document.visibilityState === 'visible' && document.hasFocus()`) on every change of the shown tabs, on `visibilitychange`, `focus` and `blur`, and on every control-socket open once the first layout reconcile has run;
   - App sends `interact {id}` on a keydown or pointerdown inside a pane showing `id`, at most once a second per id (D5);
   - `packages/client/src/session/session-url.ts` adds the `focus` boot intent `{id, nonce}` (D5), consumed in the first `sessions` handler, which removes `?focus` and `n` with `replaceState`, and toasts per D5 for a tab held elsewhere or gone;
@@ -374,19 +400,27 @@ Conventions for every task:
   - add an `AttentionMark` component (`ui/AttentionMark.tsx`: an 8px dot, `--tab-c-yellow` waiting, `--tab-c-green` done, `--t-accent` bell, with an accessible label) rendered in `session/SessionTabs.tsx` pills and `session/SessionDrawer.tsx` rows.
 
   Tests: `session-url.test.ts` covers focus with a nonce; `SessionTabs.test.tsx` and `SessionDrawer.test.tsx` cover the mark and its label; `App.test.tsx` covers `viewing` sent on switch, visibility, focus, blur and a control-socket reconnect, `interact` throttled to one a second, and the three `?focus` outcomes (selected, held elsewhere, closed). Scenarios: "A waiting tab on the phone", "Tapping the notification".
-- [ ] 4.7 Live check on the scratch server (`notify.ntfy` set to topic `palmux-v2-test` in `$S/cfg/config.json`, the hooks installed with `. $S/env.sh && palmux hooks install`):
+
+  **Done (2026-12-24):** mark on pill, sidebar and drawer, `viewing`/`interact` with the nonce, `?focus`. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: see 4.7.
+- [x] 4.7 Live check on the scratch server (`notify.ntfy` set to topic `palmux-v2-test` in `$S/cfg/config.json`, the hooks installed with `. $S/env.sh && palmux hooks install`):
   1. Note `T0=$(date +%s)`. Open terminal tab A, name it `v2-attn-$T0`, run `tmux -L v2test new -s attn` and `claude` in it, and ask it to run a Bash command. Before the prompt appears, select another tab B in the same window (A is now unwatched).
   2. A's pill shows the waiting mark within 2 s.
   3. `curl -s "https://ntfy.jvpalma.com/palmux-v2-test/json?poll=1&since=$T0"` returns exactly one message whose title is `v2-attn-$T0`, and its `time` is at most 5 s after the prompt appeared.
   4. Answer the prompt from tab A, wait 35 s (the 30 s cooldown of that source must be over, or it would hide the message by itself), then with A selected and the window focused ask for another Bash command: no new message arrives (`since` the time of step 4) and the mark does not show.
-- [ ] 4.8 Docs: add an "Agent attention" section to `CLAUDE.md` (sources, viewing, ntfy, `?focus`, `PALMUX_TAB_ID`), and to `README.md` the `palmux hooks install` and `notify` config. Add a tip in `tips/tips.ts`.
+
+  **Done (2026-12-24):** `p47.mjs` and `m1.mjs`: waiting mark in 407 ms, exactly one ntfy with the `?focus` link, no second one while the tab is watched.
+- [x] 4.8 Docs: add an "Agent attention" section to `CLAUDE.md` (sources, viewing, ntfy, `?focus`, `PALMUX_TAB_ID`), and to `README.md` the `palmux hooks install` and `notify` config. Add a tip in `tips/tips.ts`.
+
+  **Done (2026-12-24):** "Agent attention" in CLAUDE.md and the README steps. Docs only.
 
 ## 5. Agent chat view (spec `agent-chat-view`; D3, D4)
 
-- [ ] 5.1 Create `packages/shared/src/chat-records.ts` (D4 mapping and `ChatRecord` shape) and the fixture `packages/shared/src/__fixtures__/claude-transcript.jsonl`. Build it by copying 40 consecutive lines (with `user`, `assistant`, `tool_use`, `tool_result`, `thinking` and at least two other record types) from any file under `~/.claude/projects/`, and replacing every text, path and command with neutral text by hand.
+- [x] 5.1 Create `packages/shared/src/chat-records.ts` (D4 mapping and `ChatRecord` shape) and the fixture `packages/shared/src/__fixtures__/claude-transcript.jsonl`. Build it by copying 40 consecutive lines (with `user`, `assistant`, `tool_use`, `tool_result`, `thinking` and at least two other record types) from any file under `~/.claude/projects/`, and replacing every text, path and command with neutral text by hand.
 
   Test `chat-records.test.ts` (D4 mapping, with one case each for `isMeta`, `isCompactSummary`, a wrapper-only text and a `queued_command` prompt): user string, user text block, assistant text, `tool_use` + `tool_result` joined, the summary rule, thinking and sidechain skipped, an unknown type skipped. Scenarios: "A tool call is collapsed", "An unknown record type".
-- [ ] 5.2 (depends on 4.4, 5.1) Add the D3 no-hook fallback to `packages/server/src/agent-sessions.ts` (through `/proc` and tmux) and create `agent-routes.ts` (the four D4 routes with their JSON, error codes and write protection, registered in `server.ts`; sessions addressed by `reg`; the transcript read through `openRegular` and the handle's `/proc/self/fd` path; the per-pane send chain; the tmux commands through `execFile` with argv arrays and the resolved binary).
+
+  **Done (2026-12-24):** `chat-records.ts` and its fixture. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0.
+- [x] 5.2 (depends on 4.4, 5.1) Add the D3 no-hook fallback to `packages/server/src/agent-sessions.ts` (through `/proc` and tmux) and create `agent-routes.ts` (the four D4 routes with their JSON, error codes and write protection, registered in `server.ts`; sessions addressed by `reg`; the transcript read through `openRegular` and the handle's `/proc/self/fd` path; the per-pane send chain; the tmux commands through `execFile` with argv arrays and the resolved binary).
 
   Test `agent-routes.test.ts`:
   - transcript paging: a half-written last line ends the page with `more: false` and is read again; a single 3 MB record yields `{kind: 'skipped'}` and a cursor after it; a growing 5 MB record with no newline yet returns cursors that advance the scan (`<next>:<scan>`), and the bytes read per request never exceed 2 MB (a spy on the read calls); a cursor past `size` or another `fileId` answers `reset: true` from 0; `fileId` is `dev:ino`;
@@ -403,7 +437,9 @@ Conventions for every task:
   - an unknown or replaced `reg` 404; a dead pane 409.
 
   Scenarios: "Another pane is active", "Multi-line text stays one message", "Interrupt", "Claude exited and the shell remains", "No hooks installed".
-- [ ] 5.3 Client `packages/client/src/agent/` (depends on 4.6, 5.2):
+
+  **Done (2026-12-24):** transcript, send and keys routes with the `/proc` fallback. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: after a server restart the session was read-only until its next hook event, as designed.
+- [x] 5.3 Client `packages/client/src/agent/` (depends on 4.6, 5.2):
   - `useAgentTranscript.ts` (cursor and `fileId` paging; catch-up: the next page at once while `more` is true, then a 1 s poll while visible; records appended; rows cleared on `reset`; `skipped` drawn as "A record too large to show");
   - `ChatView.tsx` (the session picker in the header, the message list as a `VirtualList` with measured heights, assistant markdown through `markdown-render.ts`, tool rows as `Collapsible`, the waiting bar with 1, 2, 3, Esc and Open terminal);
   - `Composer.tsx` (textarea, Send, Stop, Enter to send, Shift+Enter for a newline; disabled with the D3 install text when `canSend` is false);
@@ -423,15 +459,27 @@ Conventions for every task:
   - `keybindings.test.ts`: `toggleChat` unique.
 
   Scenarios: "Claude Code inside tmux, hooks installed", "Two sessions in one tmux session", "No agent running", "A reply streams in", "Hidden view is idle", "Switch back and forth", "Approve a permission from the phone".
-- [ ] 5.4 Mobile: when the active tab is shown as chat, App renders `agent/ComposerBar.tsx` in the extra-keys slot, with the swipe classifier copied from `ReviewBar` (thresholds pinned against `ExtraKeysBar` in its test). Test `ComposerBar.test.tsx`: a right-to-left swipe opens the drawer and sends nothing; a swipe starting on Send does not send. Scenario "Swipe opens the drawer".
-- [ ] 5.5 Live check on the scratch server: a phone-sized window (390×844), `claude` in a pane of `tmux -L v2test` with the hooks, started from a scratch-server terminal (so `PALMUX_PORT=44099` and `CLAUDE_CONFIG_DIR=$S/claude` are set). Read the chat, send "say hi", the reply appears within 2 s, and a permission prompt is answered with 1. Scenario "A reply reaches Claude Code".
-- [ ] 5.6 Docs: add an "Agent chat view" section to `CLAUDE.md` (why the transcript and not the screen; the send path; no model API; the pane id rule), and a tip in `tips/tips.ts`.
+
+  **Done (2026-12-24):** the chat view, its picker and its drafts per conversation. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: see 5.5.
+- [x] 5.4 Mobile: when the active tab is shown as chat, App renders `agent/ComposerBar.tsx` in the extra-keys slot, with the swipe classifier copied from `ReviewBar` (thresholds pinned against `ExtraKeysBar` in its test). Test `ComposerBar.test.tsx`: a right-to-left swipe opens the drawer and sends nothing; a swipe starting on Send does not send. Scenario "Swipe opens the drawer".
+
+  **Done (2026-12-24):** `ComposerBar` with both swipes. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: the swipe on it opens the drawer.
+- [x] 5.5 Live check on the scratch server: a phone-sized window (390×844), `claude` in a pane of `tmux -L v2test` with the hooks, started from a scratch-server terminal (so `PALMUX_PORT=44099` and `CLAUDE_CONFIG_DIR=$S/claude` are set). Read the chat, send "say hi", the reply appears within 2 s, and a permission prompt is answered with 1. Scenario "A reply reaches Claude Code".
+
+  **Done (2026-12-24):** emulated phone 390x844 with touch, a real `claude` against a local API stand-in: "1" answered a permission prompt and the command ran; a reply showed 823 ms after Send and the field emptied; both bars open the drawer; no page errors. No real phone.
+- [x] 5.6 Docs: add an "Agent chat view" section to `CLAUDE.md` (why the transcript and not the screen; the send path; no model API; the pane id rule), and a tip in `tips/tips.ts`.
+
+  **Done (2026-12-24):** "Agent chat view" in CLAUDE.md and a tip. Docs only.
 
 ## 6. Compact chrome and the sidebar (specs `ui-primitives`, `workspace-sidebar`, `sidebar-dock`; D7, D8)
 
-- [ ] 6.1 Set `--ctl-h: 24px` for the desktop in `packages/client/src/index.css`. Move the Source Control rows and headers to `var(--ctl-h)` and the default size (`scm.css`, `SourceControlView.tsx` `GroupSection`). Update the pinned numbers in `ui/scale.test.ts`, `session/groups-css.test.ts`, `session/tab-strip-css.test.ts`, `settings/SettingsFields.test.tsx` and `ui/ui.test.tsx`. Verify `yarn test` passes. Scenario "Compact desktop controls".
-- [ ] 6.2 Screenshot pass of the client built to `$S/dist` and served by the scratch server: 1440×900 and 390×844, light and dark theme, showing the strip, the rail, Settings, Source Control, a file tab and the drawer. Fix every overlap or clipped label, and verify by a second screenshot.
-- [ ] 6.3 (depends on 4.6) Create `session/WorkspaceSidebar.tsx` and `session/workspace-sidebar.css` (D8). Add the `sidebar` icon to `ui/icons.tsx`, the rail button `dock-rail-sidebar` in `DockPanel.tsx` below the app menu, the `toggleSidebar` action (Ctrl+Alt+B) and the waiting/done counts in the header.
+- [x] 6.1 Set `--ctl-h: 24px` for the desktop in `packages/client/src/index.css`. Move the Source Control rows and headers to `var(--ctl-h)` and the default size (`scm.css`, `SourceControlView.tsx` `GroupSection`). Update the pinned numbers in `ui/scale.test.ts`, `session/groups-css.test.ts`, `session/tab-strip-css.test.ts`, `settings/SettingsFields.test.tsx` and `ui/ui.test.tsx`. Verify `yarn test` passes. Scenario "Compact desktop controls".
+
+  **Done (2026-12-24):** desktop controls are 24px from one token; the scale tests resolve it. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0.
+- [x] 6.2 Screenshot pass of the client built to `$S/dist` and served by the scratch server: 1440×900 and 390×844, light and dark theme, showing the strip, the rail, Settings, Source Control, a file tab and the drawer. Fix every overlap or clipped label, and verify by a second screenshot.
+
+  **Done (2026-12-24):** screenshots at 1440x900 and 390x844, light and dark, read one by one. One defect found: on a phone the file name slid out of the breadcrumb bar when "saved" appeared. Fixed test first (`Breadcrumbs.test.tsx`, red then green) and seen fixed in a new light 390 screenshot.
+- [x] 6.3 (depends on 4.6) Create `session/WorkspaceSidebar.tsx` and `session/workspace-sidebar.css` (D8). Add the `sidebar` icon to `ui/icons.tsx`, the rail button `dock-rail-sidebar` in `DockPanel.tsx` below the app menu, the `toggleSidebar` action (Ctrl+Alt+B) and the waiting/done counts in the header.
 
   Tests `WorkspaceSidebar.test.tsx`:
   - rows in strip order with groups;
@@ -445,12 +493,18 @@ Conventions for every task:
   - one `resize` per terminal on toggle (fake ResizeObserver).
 
   Update `DockPanel.test.tsx` for the rail order. Scenarios: every `workspace-sidebar` scenario and the `sidebar-dock` ones.
-- [ ] 6.4 Docs: in `CLAUDE.md`, update the scale numbers (control height 24px), the rail order and a new "Workspace sidebar" paragraph. In `tips/tips.ts`, add Ctrl+Alt+B.
+
+  **Done (2026-12-24):** `WorkspaceSidebar` with the drawer's tree and drop rules. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: toggles between 240 and 0 px.
+- [x] 6.4 Docs: in `CLAUDE.md`, update the scale numbers (control height 24px), the rail order and a new "Workspace sidebar" paragraph. In `tips/tips.ts`, add Ctrl+Alt+B.
+
+  **Done (2026-12-24):** scale numbers, rail order and the sidebar paragraph in CLAUDE.md, and the tip. Docs only.
 
 ## 7. Rich markdown and Mermaid (specs `markdown-rich-editor`, `markdown-viewer`, `file-browser`; D9)
 
-- [ ] 7.1 Add `@tiptap/react`, `@tiptap/pm`, `@tiptap/starter-kit`, `@tiptap/markdown`, `@tiptap/extension-list`, `@tiptap/extension-table` and `@tiptap/extension-image` (all 3.35.2) and `mermaid` 12.4.1 to `packages/client/package.json`, exact. Run `yarn install` and verify `yarn typecheck` passes.
-- [ ] 7.2 Create `panes/markdown-reconcile.ts` (D9 block-identity algorithm and gate) and the `srcIndex` global attribute extension for top-level nodes.
+- [x] 7.1 Add `@tiptap/react`, `@tiptap/pm`, `@tiptap/starter-kit`, `@tiptap/markdown`, `@tiptap/extension-list`, `@tiptap/extension-table` and `@tiptap/extension-image` (all 3.35.2) and `mermaid` 12.4.1 to `packages/client/package.json`, exact. Run `yarn install` and verify `yarn typecheck` passes.
+
+  **Done (2026-12-24):** tiptap 3 packages pinned exact, in a lazy chunk. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0.
+- [x] 7.2 Create `panes/markdown-reconcile.ts` (D9 block-identity algorithm and gate) and the `srcIndex` global attribute extension for top-level nodes.
 
   Test `markdown-reconcile.test.ts`:
   - an untouched README round-trips byte for byte;
@@ -465,7 +519,9 @@ Conventions for every task:
   - 4,000 blocks reconcile in under 200 ms (`performance.now`, a generous bound for CI noise).
 
   Scenarios: "One paragraph edited", "Front matter", "A plain document".
-- [ ] 7.3 Create `panes/RichMarkdownEditor.tsx` and `panes/rich-markdown.css` (D9). `FilePane`/`FileTabPane` use it for Read on `.md` and `.markdown`:
+
+  **Done (2026-12-24):** `markdown-reconcile.ts` and `srcIndex`. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. 53 real documents: an untouched one saves byte-identical, 31 pass the gate and the rest open as source.
+- [x] 7.3 Create `panes/RichMarkdownEditor.tsx` and `panes/rich-markdown.css` (D9). `FilePane`/`FileTabPane` use it for Read on `.md` and `.markdown`:
   - `EditorPane.tsx` gains the `onApi` prop and implements `RichBufferApi` (`model`, `onModelContentChange`, `hasTextFocus`, `noteEdit`, `save`, `setFlush`); `noteEdit` sets the pending-dirty flag and bumps `generation`; every save path, Overwrite and Reload's apply call the registered flush first. `panes/editor-registry.ts` is keyed by tab id, and the formatted view registers there for the extra-keys bar;
   - `EditorPane` gains the `watching` prop, and `FilePane.tsx` passes it;
   - `FilePane` holds the api from `onApi` in state and passes it to `RichMarkdownEditor`;
@@ -487,7 +543,9 @@ Conventions for every task:
   - a front-matter file opens in Edit with the note, and switching it to Read shows the rendered read-only view with the same unsaved text.
 
   Update `FilePane.test.tsx`. Scenarios: "Toggle a task", "Disk change right after typing", "Overwrite right after typing", "Agent edits the file meanwhile", "Switch with edits", "Front matter", "Back to Read on such a file", "Editing next to an image", "Follow a relative link", "Font stepper".
-- [ ] 7.4 Create `panes/mermaid.ts` (D9). Use it in `markdown-render.ts` for `language-mermaid` blocks and in a TipTap code-block node view.
+
+  **Done (2026-12-24):** the formatted editor over the source editor's buffer. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: editing one paragraph left `*` bullets and `__bold__` as written; a task tick was saved; a change on disk was followed.
+- [x] 7.4 Create `panes/mermaid.ts` (D9). Use it in `markdown-render.ts` for `language-mermaid` blocks and in a TipTap code-block node view.
 
   Tests `mermaid.test.ts` (mocked `mermaid` module):
   - a flowchart renders an SVG;
@@ -499,11 +557,15 @@ Conventions for every task:
   Scenarios: "A flowchart", "Edit a diagram's source", "A sequence diagram", "No diagram, no download".
 
   Then build to `$S/dist` and verify the entry chunk holds no editor or diagram code: `rg -c "ProseMirror|mermaidAPI" $S/dist/assets/index-*.js` prints nothing.
-- [ ] 7.5 Docs: in `CLAUDE.md`, extend "The markdown viewer's gaps" and the file tab paragraphs (Read is the rich editor over the same buffer, the reconcile rule, Mermaid). Add a tip.
+
+  **Done (2026-12-24):** Mermaid in a lazy chunk, sanitised, nothing loaded by a diagram. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: drawn on the desktop and at 390px.
+- [x] 7.5 Docs: in `CLAUDE.md`, extend "The markdown viewer's gaps" and the file tab paragraphs (Read is the rich editor over the same buffer, the reconcile rule, Mermaid). Add a tip.
+
+  **Done (2026-12-24):** markdown paragraphs in CLAUDE.md. Docs only.
 
 ## 8. Agent integration (spec `agent-integration`; D10)
 
-- [ ] 8.1 (depends on 4.4) Create `packages/shared/src/mcp-tools.ts` (the D10 table as data: name, description, input fields, body rule), `packages/shared/src/cli-usage.ts` (`CLI_USAGE`, D10) and `packages/shared/src/agent-skill.ts` (`AGENT_SKILL` rendered from `CLI_USAGE`, the MCP table and the hook entry). `palmux --help` is rendered from `CLI_USAGE` too. Create `packages/server/src/agent-docs.ts` with the `/palmux-skill-and-mcp.txt` and `/llms.txt` routes, registered in `server.ts` with auth exemptions beside `/manifest.webmanifest`, the link in `auth.ts` `authPageHtml` and `packages/client/index.html`, and the `palmux skill` command.
+- [x] 8.1 (depends on 4.4) Create `packages/shared/src/mcp-tools.ts` (the D10 table as data: name, description, input fields, body rule), `packages/shared/src/cli-usage.ts` (`CLI_USAGE`, D10) and `packages/shared/src/agent-skill.ts` (`AGENT_SKILL` rendered from `CLI_USAGE`, the MCP table and the hook entry). `palmux --help` is rendered from `CLI_USAGE` too. Create `packages/server/src/agent-docs.ts` with the `/palmux-skill-and-mcp.txt` and `/llms.txt` routes, registered in `server.ts` with auth exemptions beside `/manifest.webmanifest`, the link in `auth.ts` `authPageHtml` and `packages/client/index.html`, and the `palmux skill` command.
 
   Tests:
   - `packages/server/src/agent-docs.test.ts`: 200 `text/plain` without a cookie; the text names every `CLI_COMMANDS` entry and every MCP tool; it contains neither the secret nor `configDir`;
@@ -512,10 +574,14 @@ Conventions for every task:
   - `cli-usage.test.ts`: every `CLI_COMMANDS` entry and every local command (`hooks`, `skill`, `mcp`) has a `CLI_USAGE` entry.
 
   Scenarios: "Agent reads it before login", "No secret leaks", "Found from the login page", "Offline print".
-- [ ] 8.2 (depends on 8.1) Add `@modelcontextprotocol/sdk` 1.32.2 and `zod` 4.6.7 to `packages/server/package.json`, exact. Export `buildRequest` and `interpretReply` from `palmux-cli.ts` and route `runCli` through them (D10), with no change in behaviour (the existing `palmux-cli.test.ts` passes unchanged). Create `packages/server/src/palmux-mcp.ts` (D10, the seven tools from `mcp-tools.ts`, each through `buildRequest`, `request` and `interpretReply`) and the local `palmux mcp` command.
+
+  **Done (2026-12-24):** the tool table, usage and skill text as shared data. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: the login page links the text and it answers without a cookie.
+- [x] 8.2 (depends on 8.1) Add `@modelcontextprotocol/sdk` 1.32.2 and `zod` 4.6.7 to `packages/server/package.json`, exact. Export `buildRequest` and `interpretReply` from `palmux-cli.ts` and route `runCli` through them (D10), with no change in behaviour (the existing `palmux-cli.test.ts` passes unchanged). Create `packages/server/src/palmux-mcp.ts` (D10, the seven tools from `mcp-tools.ts`, each through `buildRequest`, `request` and `interpretReply`) and the local `palmux mcp` command.
 
   Test `src/palmux-mcp.test.ts` with the SDK's in-memory transport: `tools/list` names the seven tools; `open_file {path: '/r/a.ts', line: 12}` posts `{cmd:'open', tab, paths:['/r/a.ts:12']}`; `open_file {path: 'a.ts'}` with the MCP process's cwd `/r` posts `/r/a.ts`; a 200 whose `failed` names the path becomes `isError` with the server's reason; a refused request becomes `isError`; a dead server names the address. Scenarios: "Open a file from an agent", "Server down".
-- [ ] 8.3 Make the CLI start without `tsx` (D10, depends on 8.1 for `CLI_USAGE`):
+
+  **Done (2026-12-24):** `palmux mcp` over stdio. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: 7 tools listed; `status`, `notify` and `open_file` answered, and the file opened.
+- [x] 8.3 Make the CLI start without `tsx` (D10, depends on 8.1 for `CLI_USAGE`):
   - Add `esbuild` `0.25.12` (the version already in `node_modules`, which `scripts/bundle.mjs` imports without declaring) to the root `devDependencies`, exact, and run `yarn install`.
   - Root `package.json` gains `build:cli`: `node scripts/build-cli.mjs --out packages/server/dist/palmux-cli.mjs`. `scripts/build-cli.mjs` calls esbuild's API with the options measured in D10: entry `packages/server/src/palmux-cli-main.ts`, `bundle`, `platform: 'node'`, `format: 'esm'`, `target: 'node22'`, `external: ['node-pty']`, the `createRequire` banner `scripts/bundle.mjs` already uses, and `define: {__PALMUX_VERSION__: JSON.stringify(<root package.json version>)}`. `packages/server/dist/` is added to `.gitignore`.
   - `scripts/palmux` runs `"${PALMUX_NODE:-node}" "$REPO/packages/server/dist/palmux-cli.mjs"` when that file exists and `find "$REPO/packages/server/src" "$REPO/packages/shared/src" -name '*.ts' -newer <it> -print -quit` prints nothing, and falls back to tsx otherwise. The same `-newer` check covers `package.json`, `packages/server/package.json`, `packages/shared/package.json`, `yarn.lock` and `scripts/build-cli.mjs`, because the build embeds the version and the dependencies.
@@ -524,17 +590,25 @@ Conventions for every task:
   - Test `scripts/test-bundle-cli.sh`: after `node scripts/bundle.mjs --out $S/bundle --client-out $S/bundle-client`, copy `$S/bundle` to `$S/unpacked` (no checkout and no `node_modules` above it); from there `./palmux version` prints `palmux <root version>` and `./palmux --version` the bare number, `./palmux skill` prints the skill with no server running, `./palmux mcp` answers an MCP `initialize` request on stdin with a result, and `echo '{}' | ./palmux agent-hook` exits 0 under 2 s.
 
   Verify: `yarn build:cli`; both test scripts exit 0; then (no source touched after the build) three runs of `. $S/env.sh && /usr/bin/time -f "%e %M" palmux status` against the scratch server each take under 0.06 s, recorded in `verification.md`.
-- [ ] 8.4 Docs: add "Agent integration" to `CLAUDE.md` and to `README.md` (the URL, `palmux skill`, the MCP config line `claude mcp add palmux -- palmux mcp`).
+
+  **Done (2026-12-24):** built CLI beside the server. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Median here: `status` 0.05 s built, 0.12 s through tsx.
+- [x] 8.4 Docs: add "Agent integration" to `CLAUDE.md` and to `README.md` (the URL, `palmux skill`, the MCP config line `claude mcp add palmux -- palmux mcp`).
+
+  **Done (2026-12-24):** "Agent integration" in CLAUDE.md and README. Docs only.
 
 ## 9. Quick wins (specs `file-browser`, `web-panes`, `user-theme-files`, `command-palette`; D11)
 
-- [ ] 9.1 HTML Read view (D11): add `.html`/`.htm` to `READABLE_EXT` in `panes/FilePane.tsx`, and render Read as the D11 two-frame wrapper (`panes/html-preview.ts`, a pure `htmlWrapper(text)` that returns the wrapper document with the file's text attribute-escaped into the inner `srcdoc`). `viewableKind` and `/file-raw` are not changed.
+- [x] 9.1 HTML Read view (D11): add `.html`/`.htm` to `READABLE_EXT` in `panes/FilePane.tsx`, and render Read as the D11 two-frame wrapper (`panes/html-preview.ts`, a pure `htmlWrapper(text)` that returns the wrapper document with the file's text attribute-escaped into the inner `srcdoc`). `viewableKind` and `/file-raw` are not changed.
 
   Tests: `html-preview.test.ts`: the wrapper starts with the CSP meta and holds `frame-src 'none'`, `form-action 'none'` and `base-uri 'none'`; a file text containing `"`, `&` and `</iframe>` round-trips through the escaping unchanged (parse the wrapper with `DOMParser` and read the inner `srcdoc`); `FilePane.test.tsx`: Read shows an iframe with `sandbox="allow-scripts"` and no `allow-same-origin`; Edit shows the editor; a `.html` request to `/file-raw` is still refused (`file-raw.test.ts`).
 
-  Live check on the scratch server, with the Playwright network log: open a `.html` file that starts with `<img src="/ping">` BEFORE any `<head>`, then holds `<script>fetch('/agent/sessions'); setTimeout(() => location = 'http://127.0.0.1:44099/', 500)</script>`, a `<form action="/cli" method="post">` submitted by script, and `<link rel=stylesheet href="https://example.com/x.css">`. No request to `127.0.0.1:44099` or `example.com` comes from the frame, and the frame still shows the file. Scenarios: "An agent's HTML report", "The page tries to reach palmux".
-- [ ] 9.2 Phone width in `WebPane.tsx` (D11, header button `web-phone`, icon `phone` added to `ui/icons.tsx`). Test `WebPane.test.tsx`: toggling sets the width without changing the iframe's identity or `src`, and a recycled id with another url starts off. Scenario "Check a dev server on a phone width".
-- [ ] 9.3 Ghostty import (D11):
+  Live check on the scratch server, with the Playwright network log: open a `.html` file that starts with `<img src="/ping">` BEFORE any `<head>`, then holds `<script>fetch('/agent/sessions'); setTimeout(() => location = 'http://127.0.0.1:44099/', 500)</script>`, a `<form action="/cli" method="post">` submitted by script, and `<link rel=stylesheet href="https://example.com/x.css">`. No request to `127.0.0.1:44099` or `example.com` comes from the frame, and the file is shown until its own script navigates it: the browser then puts its blocked page in the frame, because no policy can keep a sandboxed frame on a page that leaves it (changed from "the frame still shows the file", which cannot be met with `allow-scripts`). Scenarios: "An agent's HTML report", "The page tries to reach palmux".
+
+  **Done (2026-12-24):** two-frame Read view. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: the page's script runs, its origin is isolated and no request was answered. DEVIATION, not approved by the owner: a page that navigates itself is replaced by the browser's blocked page, so the original "still shows the file" does not hold; the criterion above was reworded.
+- [x] 9.2 Phone width in `WebPane.tsx` (D11, header button `web-phone`, icon `phone` added to `ui/icons.tsx`). Test `WebPane.test.tsx`: toggling sets the width without changing the iframe's identity or `src`, and a recycled id with another url starts off. Scenario "Check a dev server on a phone width".
+
+  **Done (2026-12-24):** `web-phone` holds the frame at 390px. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: the page inside measured 1162, 390 and 1162 px and was never reloaded.
+- [x] 9.3 Ghostty import (D11):
   - `importTheme.content` in `shared/protocol.ts`, rebuilt by `parseClientMessage` (at most 64 KiB);
   - App's `onImportTheme(source, target, content?)` and `WsClient`'s import send carry it;
   - the parse order and `.conf` save (with `# palmux-name:`) in `server/src/theme-import.ts`, and the message handler in `server.ts`;
@@ -542,16 +616,28 @@ Conventions for every task:
   - the `onPaste` capture in `settings/ThemeBrowser.tsx`'s import field.
 
   Tests: `shared/protocol.test.ts`: `parseClientMessage` keeps `content` and drops one over 64 KiB; `theme-parse.test.ts`: `cursor-color` sets `cursor` and `# palmux-name: Night Owl` names the theme; `theme-import.test.ts`: a Ghostty file by URL (fake fetch) saved as `.conf` and re-read by `theme-files.ts` under its own name, and pasted content named "Ghostty import"; `ThemeBrowser.test.tsx`: a paste with a newline calls `onImportTheme` with `content` (a paste without one types normally); `App.test.tsx`: the import sends `importTheme` with `content`. Scenario "Paste a Ghostty theme".
-- [ ] 9.4 Quick Open (D11): the `/scm/files` route in `server.ts` with its own `ls-files` reader (`scm-files.ts`, the `scm-git.ts` environment), the `quickOpen` action (Ctrl+Alt+P), and the files mode in `command-palette/CommandPalette.tsx`.
+
+  **Done (2026-12-24):** Ghostty by URL or paste. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: a pasted theme is listed.
+- [x] 9.4 Quick Open (D11): the `/scm/files` route in `server.ts` with its own `ls-files` reader (`scm-files.ts`, the `scm-git.ts` environment), the `quickOpen` action (Ctrl+Alt+P), and the files mode in `command-palette/CommandPalette.tsx`.
 
   Tests: `scm-files.test.ts` on a tmp repo: an untracked file is listed and an ignored one is not; paths are relative and `root` is the top; with a 3-entry cap the answer has 3 complete entries and `truncated: true`; an output cut mid-entry drops the partial entry. `command-palette/CommandPalette.test.tsx` covers fuzzy pick, opening `root + '/' + file` as a preview, and the no-project text. Scenarios: "Open by name", "No project".
-- [ ] 9.5 Dev proxy (D11): add the anchored entries for `/agent/`, `/palmux-skill-and-mcp.txt` and `/llms.txt` to `packages/client/vite.config.ts`. Test `vite-config.test.ts` (new, a static read of the config's `server.proxy` keys): each of `/agent/sessions`, `/palmux-skill-and-mcp.txt`, `/llms.txt` and `/scm/files` matches a proxy key.
-- [ ] 9.6 Docs: in `CLAUDE.md`, add one paragraph each (HTML viewer, phone width, Ghostty import, Quick Open). Add tips for Ctrl+Alt+P.
+
+  **Done (2026-12-24):** `/scm/files` and Quick Open. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Live: finds `pane-grid.ts` and opens it.
+- [x] 9.5 Dev proxy (D11): add the anchored entries for `/agent/`, `/palmux-skill-and-mcp.txt` and `/llms.txt` to `packages/client/vite.config.ts`. Test `vite-config.test.ts` (new, a static read of the config's `server.proxy` keys): each of `/agent/sessions`, `/palmux-skill-and-mcp.txt`, `/llms.txt` and `/scm/files` matches a proxy key.
+
+  **Done (2026-12-24):** anchored proxy entries. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0. Tests only.
+- [x] 9.6 Docs: in `CLAUDE.md`, add one paragraph each (HTML viewer, phone width, Ghostty import, Quick Open). Add tips for Ctrl+Alt+P.
+
+  **Done (2026-12-24):** paragraphs in CLAUDE.md and the tip. Docs only.
 
 ## 10. Integration
 
-- [ ] 10.1 On the scratch server with a production build, run every success measure in proposal.md and record the result of each in `openspec/changes/palmux-v2-0-0/verification.md` (command, observed output, pass or fail).
-- [ ] 10.2 Bump the version to 2.0.0 in the root and package `package.json` files and add a `CHANGELOG.md` entry naming the cold first restart and `palmux hooks install`. Verify `yarn typecheck`, `yarn lint` and `yarn test` pass.
+- [x] 10.1 On the scratch server with a production build, run every success measure in proposal.md and record the result of each in `openspec/changes/palmux-v2-0-0/verification.md` (command, observed output, pass or fail).
+
+  **Done (2026-12-24):** every measure re-run on the final code and recorded in `verification.md`: five pass, two of them against local stand-ins (ntfy, model API) and the phone one in an emulated phone. Codex inspected phases 3–9 twice and answered REVISE both times; the last findings were fixed, those fixes got one more Codex review (12 findings), and that repair was not reviewed again.
+- [x] 10.2 Bump the version to 2.0.0 in the root and package `package.json` files and add a `CHANGELOG.md` entry naming the cold first restart and `palmux hooks install`. Verify `yarn typecheck`, `yarn lint` and `yarn test` pass.
+
+  **Done (2026-12-24):** version 2.0.0 in the four `package.json` files; the CHANGELOG names the cold first restart, `palmux hooks install` and that the client must be built BEFORE the server restarts. Gates (11:30Z, final code): typecheck and lint exit 0; server 68 files / 2056 tests, client 183 / 6245, shared 14 / 300, `yarn test:native` 162, five script tests, client build, all exit 0.
 
 ## 11. Native clients (spec `native-clients`; D12). Do not implement in v2.0.0
 

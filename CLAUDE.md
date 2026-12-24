@@ -350,16 +350,23 @@ reconnects to `2` can meet a terminal created after its own had closed. Every te
 minted by the server, kept in `tabs.json` and in the snapshot, and with the id the PTY host's name for the
 shell), published as `TabMeta.nonce`. A pane's data socket carries `&nonce=` in three forms. A VALUE must be
 the live record's, so a reconnect never starts a shell under an id whose terminal is gone. EMPTY means "this
-attach creates the terminal": where the id already names one the server sends `idTaken` on that socket and
+attach creates the terminal": where any tab has the id by now, a web or an editor tab included, the server sends `idTaken` on that socket and
 closes it, and evicts nobody; the pane stops reconnecting and calls `onIdTaken(id)`, and App gives the
 terminal this window wanted a free id, with the same pane, tmux target or command, and focus, and leaves
 the other window's tab alone. MISSING is a window from before 2.0, which cannot say that the id is still its
-terminal: it may attach only to a listed terminal that no other pane shows. Where the id names none it gets
-`exit`, and no shell starts; where another pane shows it, it gets `detached` and evicts nobody. A pane learns
+terminal: it may attach only to a terminal that RUNS and that nobody shows. Where none runs, a dormant one
+included, it gets `exit` and no shell starts; where another pane shows it, it gets `detached`. It evicts nobody,
+not even its own older socket: it is then closed without a word and tries again until that one has ended.
+`kill` carries the nonce too, read BEFORE the user is asked: where another tab has the id by the answer, nothing
+closes and that client gets the list again. An editor or a web tab has no nonce and is closed by id. What is
+typed while a shell starts is held on the server, in order, up to 64 KB (`EARLY_INPUT_MAX`; from the first frame
+that does not fit, all of the rest is refused), written once the shell runs, and dropped if the start fails. A pane learns
 the nonce from the tab list in its own greeting, the only one sent after its attach was taken, and puts it in
 the url its later reconnects use (`WsClient.setNonce`). A list that then names another terminal under the id
 ends the pane with a card, "This tab is another terminal now." and **Open it**, instead of a reconnect that
-would take somebody else's shell. There are four end cards and one shows at a time, a failed start first:
+would take somebody else's shell. The greeting outranks the list: while the pane's own socket is open and not yet
+greeted the card waits for it. An id refused with `idTaken` is not offered again until the next `sessions` list,
+or a stale list would hand it out in a loop. There are four end cards and one shows at a time, a failed start first:
 "Could not start the shell: <error>" (`spawnFailed`; the tab and what it was running stay, and Reconnect
 tries again), "This tab is another terminal now.", "Opened somewhere else." and "Session ended.".
 **Terminal input hygiene**: `terminal/mouse-frames.ts` gates SGR mouse reports in
@@ -1489,7 +1496,9 @@ are the source editor's and mean the same in both views. `EditorPane` therefore 
   would reformat a file on the first key. Every top-level block carries the index of the block it came from
   (`srcIndex`: an index and never the text, because `__same__` and `**same**` read alike), and only an edited block is
   rewritten, whole, in one canonical style. Checked on 53 real documents: an untouched one saves byte-identical.
-- **A document a formatted edit could damage is not editable there.** Over 600 KB or 5,000 blocks, front matter,
+- **A document a formatted edit could damage is not editable there.** Over 600 KB (the file's bytes, line ends and
+  byte order mark included) or 5,000 blocks, front matter (also with a blank line after its opening fence, where a `---`
+  needs a key to follow, or it is a rule),
   HTML the schema has no place for, link definitions, mixed line endings, or any block that does not read back as
   itself: the file opens in Edit, once, with the note "Formatted editing would change this file; edit it as source",
   and Read is the read-only viewer over the buffer. 31 of the same 53 documents pass; the rest open as source.
@@ -3122,7 +3131,8 @@ transcript too), `claude-hooks.ts` and `tmux-clients.ts`; the client half is `ui
 `TabMeta.attention { state, message? }`, in memory only, and it shows on the pill, the sidebar row and the drawer
 row; colour never carries it alone, the label names the state and the message.
 - **Three sources, each with an entry of its own, so none overwrites another.** What the terminal PRINTS (a BEL,
-  OSC 9 that is not `9;4` progress, OSC 777 `notify`; read by the headless mirror's own parser, never on a replay);
+  OSC 9 that is not `9;4` progress, OSC 777 `notify`; read by `output-signals.ts`, 8-bit introducers included; for a shell taken over from the host it first reads
+  the ring, silently, so it knows whether the output stops inside a sequence);
   `palmux notify <working|waiting|done|none>`; and Claude Code's HOOKS. A tab shows its most urgent entry: waiting,
   done, bell, working. A bell never hides a done nobody has seen.
 - **An entry belongs to a PLACE, not to a tab**: a tmux pane (`tmux:<socket>:<pane>`), a palmux terminal or a tty. An
@@ -3138,13 +3148,16 @@ row; colour never carries it alone, the label names the state and the message.
   (`viewing`), and a key typed in one is `interact`. Either acknowledges the entries of that tab. Both carry the
   nonce the pane's own data socket was greeted with (`onAttached`), never one read from a tab list, and the
   server ignores an entry whose nonce is not the live terminal's: without it a window still drawing a closed
-  terminal acknowledged the one that got its id. A pane under an end card shows no terminal and is left out.
+  terminal acknowledged the one that got its id. The pane's nonce is forgotten when its socket drops, is refused or
+  is abandoned, or the terminal ends in a card, so a disconnected pane does not count as looking. `interact` goes out
+  only for a terminal `viewing` names, so a press on an end card is no look.
 - **ntfy is the one channel out**, and only for a waiting or done nobody is looking at: config `notify.ntfy { url,
   topic, token? }`, `PALMUX_NTFY_URL` / `_TOPIC` / `_TOKEN`. The token belongs in the ignored `env` file and
   `--print-config` masks it. One notification per source every 30 s, 5 s for the request. A new message in a
   state nobody has seen yet replaces the one shown and sends no second notification. A failed request is not retried, and a failure is logged at
   most once a minute without the token. With `publicUrl` set, a tap opens `<publicUrl>/?focus=<id>&n=<nonce>`: the
-  terminal is selected when the nonce still matches, else a toast says it has closed or is in another window.
+  terminal is selected when the nonce still matches, else a toast says it has closed or is in another window. A window
+  opened by the link of a closed terminal never selects the tab that has its id now, not as its remembered tab either.
 - **`PALMUX_TAB_ID` and `PALMUX_TAB_GEN`** are exported to every shell. They are the LAST way to find the
 caller, after
   tmux's client tty and the command's own fds: a hook has no tty, but inside tmux the variables are the tmux
@@ -3180,7 +3193,9 @@ answer. Which tabs are chats is per device (`localStorage['palmux-chat-tabs']`).
   in this terminal", and in the picker until the text is gone. Until the first session list after the chat opens there
   is no conversation to write to, so the field, Send and Stop wait for it. A paste goes into the message on screen.
   Uploads and dictation go to the message of the chat they were started in, settled as the upload or the recording
-  begins, whatever is on screen when they arrive. On a phone
+  begins, whatever is on screen when they arrive; a conversation that has left the terminal by then is offered in the
+  picker again. After a send, the sent text leaves the field only when every edit made meanwhile began after it
+  (`noteEdit`); otherwise all of the field stays. On a phone
   `agent/ComposerBar.tsx` takes the extra-keys bar's slot with both of its swipes, and the terminal under the chat
   keeps its height, so nothing refits. **Known limits:** the terminal search chord opens the hidden terminal's bar,
   and a collapsed group's chip shows no mark for its members.
@@ -3517,8 +3532,10 @@ user-facing interaction.
   both). **The SAME tab reconnecting keeps its screen** until the new connection has something to draw: the
   reset is queued when the replay arrives (an empty snapshot says the shell is new, and blanks the screen), so
   an attach that is slow or fails never leaves an empty pane. **The report gate is the same counter**: what
-  xterm sends while the depth is above 0 is dropped, and a key pressed while the replay still waits in the queue
-  goes through. Live output
+  xterm reports while the depth is above 0 is dropped, and keys and pastes go through. xterm tells the two apart
+  itself: its internal `coreService.onUserInput` fires right before the `onData` of what the user did, never for an
+  answer to a query (`useTerminal`'s `byUser`). It fires for a mouse report as well, so one that begins with
+  `CSI <` is dropped by its form. Live output
   is untouched. Pinned against the `@xterm/xterm` 6.1 beta and addon-clipboard 0.3 beta with the real
   parser and addon (a bump re-runs them). **Known limit, unfixed:** `PtySession.snapshot()` appends mode-restore
   CSIs after the ring, so a client that attaches while a program is in the middle of printing an OSC 52 gets
@@ -3573,7 +3590,8 @@ user-facing interaction.
   `SelectFileDialog.acceptsType`, and any list containing an `image/` type re-adds the camera.
   POSTs to
   `/upload`, which saves to `<tmpdir>/palmux-clip-<hex>-<safename>` and returns the path; the client types it
-  into the PTY (no newline). **The raw-body parser must be the ONLY one in that scope**: `'*'` is a
+  into the PTY (no newline), and only into the terminal the upload was started for, id AND nonce: with another one
+  there the file stays on the server and a toast shows its path. **The raw-body parser must be the ONLY one in that scope**: `'*'` is a
   FALLBACK, not a catch-all, so Fastify's built-in `application/json` and `text/plain` parsers won
   over it and handed the route an object/string instead of a Buffer — every `.json`/`.txt`/`.md`
   upload answered `empty body` while the same bytes labelled `application/octet-stream` saved fine.
@@ -3665,7 +3683,8 @@ user-facing interaction.
   the source, hashes, licences and how to move. The ones to know: a chunk may carry no payload, and each chunk may
   be padded (chafa 1.14 does both, and nothing was drawn); an image keeps no second, rescaled canvas; a refused
   transmit-and-display draws nothing, where it drew the older image of that id; an image sent with no id gets one
-  above 32 bits, so it never replaces one a program named. It imports xterm's internals: `vite.config.ts` points `common/`
+  above 32 bits, so it never replaces one a program named; every placement is kept by image id AND placement id, so
+  showing one again moves it and a delete takes the one it names. It imports xterm's internals: `vite.config.ts` points `common/`
   and `browser/` at `node_modules/@xterm/xterm/src/`, and `vite-vendor-ts.ts` compiles both trees. So the
   version is LOCKSTEP: the vendored addon is good for the `@xterm/xterm` beta the root `resolutions` pins
   (`6.1.0-beta.340`, the only xterm entry there; the other addons are exact pins in the client's

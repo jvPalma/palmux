@@ -176,6 +176,16 @@ describe('the bar', () => {
     client.mockImplementation(() => 200);
     for (const notify of observers) notify();
     expect(bar.scrollLeft).toBe(480);
+    // "saved" appears beside the bar and takes some of its width: the end stays in view...
+    bar.scrollLeft = 280; // where a browser clamps the end to
+    client.mockImplementation(() => 120);
+    for (const notify of observers) notify();
+    expect(bar.scrollLeft).toBe(480);
+    // ...and a place the reader scrolled to is left alone.
+    bar.scrollLeft = 100;
+    client.mockImplementation(() => 90);
+    for (const notify of observers) notify();
+    expect(bar.scrollLeft).toBe(100);
     width.mockRestore();
     client.mockRestore();
     vi.unstubAllGlobals();

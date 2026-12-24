@@ -68,9 +68,12 @@ session, a desktop sidebar, Kitty images, and a markdown editor you type into as
 ### Fixed
 
 - **A reconnect no longer lands in another terminal.** When a terminal has closed and a new one took its
-  number, the pane says "This tab is another terminal now." and offers to open it. A window still on 1.4 never
-  starts a shell under a closed terminal's number and never takes a terminal another window shows.
+  number, the pane says "This tab is another terminal now." and offers to open it.
 - **Two windows that create a terminal at the same moment** each get one of their own.
+- **Closing a tab closes the terminal you were asked about**, never a new one that took its number.
+- **A window still on 1.4** only reconnects to a running terminal that no window shows. Reload it.
+- **What you type while a shell starts** reaches it, up to 64 KB.
+- **An uploaded file's path is typed only into the terminal you chose.** Otherwise a message shows the path.
 - **A tab switch no longer shows an image of the terminal you left.**
 - **A slow reconnect keeps the last screen** until the new one is there.
 - **An interrupted update no longer leaves palmux without a bundle.** The previous one goes back on the
@@ -82,6 +85,10 @@ session, a desktop sidebar, Kitty images, and a markdown editor you type into as
 
 ### Upgrade notes
 
+- **Build the client before you restart the server** (`yarn build`). The 1.4 client cannot open a terminal on
+  a 2.0 server that has just started: each one says "Session ended." and a reload does not help until the new
+  client is built. A service that runs from a checkout starts the new server after a crash too, so do not leave
+  the checkout updated and the client old.
 - **The first restart into 2.0.0 is a cold start.** A 1.4 server owns its shells, so they end with it.
   Terminals come back in their folder with their command typed again. `tmux` sessions reattach; a shell
   that was not in `tmux` loses what it was running, so choose the moment. Later restarts keep the shells.
