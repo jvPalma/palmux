@@ -529,6 +529,8 @@ Planned, not built here: the spec and the design are the change `palmux-native-c
 - **Log lines (`console.info`, one per event):**
   - `palmux: pty-host started pid=<n> sock=<path> bin=<path>`
   - `palmux: pty-host binary not found, PTYs run in-process (shells end with the server)`
+  - `palmux: pty-host did not start (see <configDir>/pty-host.log), PTYs run in-process (shells end with the server)`
+  - `palmux: removed group and other write access from <dir>, the pty-host refuses it`
   - `palmux: pty-host attached protocol=<n> sessions=<n>`
   - `palmux: pty-host incompatible protocol=<n>, cold restore`
   - `palmux: pty-host gone, cold restore`

@@ -27,6 +27,10 @@ A document over 600 KB, one with more than 5,000 top-level blocks, or one that a
 - **WHEN** the owner opens a file that starts with a `---` front matter block the formatted view drops
 - **THEN** it opens in Edit and the note reads "Formatted editing would change this file; edit it as source"
 
+#### Scenario: A list the view cannot hold
+- **WHEN** the owner opens a file with a numbered list of `[ ]` boxes, or any block whose code, boxes, links or table text the formatted view would drop
+- **THEN** it opens in Edit with that note, and nothing is removed from the file
+
 #### Scenario: Back to Read on such a file
 - **WHEN** the owner switches a file that opened in Edit for that reason to Read
 - **THEN** Read shows the document rendered and read-only, with the same unsaved text as Edit

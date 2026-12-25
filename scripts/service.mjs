@@ -7,9 +7,10 @@
 //   yarn service:install     build, (re)generate the unit from THIS checkout +
 //                            THIS node, enable at boot (linger), start
 //   yarn service:update      rebuild the client + the bin/ bundle, restart the
-//                            service (the restart is a COLD start — terminals
-//                            are rebuilt from their restore snapshots, not
-//                            handed off). The bundle is rebuilt here because
+//                            service. The shells run on in the PTY host;
+//                            without its binary the restart is a COLD start,
+//                            and terminals are rebuilt from their restore
+//                            snapshots. The bundle is rebuilt here because
 //                            the unit runs from source: nothing else in the
 //                            update path would ever refresh bin/, so the
 //                            self-contained runtime silently rots one deploy
@@ -64,10 +65,15 @@ RestartSec=2
 # restore typed \`tmux attach\` into three terminals against a server that was
 # still being reassembled.
 #
-# Nothing leaks by leaving the cgroup alone: palmux's shells hold pty masters
-# that this process owns, so they get SIGHUP and die when it exits, crash
-# included. The tmux server holds none of our fds, which is exactly why it must
-# be allowed to outlive us — it is the thing the sessions live in.
+# The same setting leaves the PTY host alive, which owns palmux's shells, so
+# they run on across a restart too.
+#
+# Nothing leaks by leaving the cgroup alone: the host exits 60 s after its last
+# shell when no server is connected. Where its binary is missing the shells run
+# in this process, which then owns their pty masters, so they get SIGHUP and die
+# when it exits, crash included. The tmux server holds none of our fds, which is
+# exactly why it must be allowed to outlive us — it is the thing the sessions
+# live in.
 KillMode=process
 
 [Install]

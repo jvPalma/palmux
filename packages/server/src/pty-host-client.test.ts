@@ -12,6 +12,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -1008,15 +1009,113 @@ describe('without a host', () => {
     await expect(connectPtyHost(host.options({ binary: () => null }))).resolves.toBeNull();
   });
 
-  it('resolves null when what it starts never answers', async () => {
+  it('names the log of what it starts when that never answers', async () => {
     const host = hostFixture();
     const spawnHost = vi.fn();
     fakeClock();
     const result = await onFakeClock(
       connectPtyHost(host.options({ binary: () => '/bin/true', spawnHost })),
     );
-    expect(result).toBeNull();
+    const logPath = join(realpathSync(host.dir), 'pty-host.log');
+    expect(result).toEqual({ notStarted: { logPath } });
     expect(spawnHost).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not call a binary that could not be run a missing one', async () => {
+    const host = hostFixture();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const spawnHost = vi.fn(() => {
+      throw new Error('no log');
+    });
+    const result = await connectPtyHost(host.options({ binary: () => '/bin/true', spawnHost }));
+    const logPath = join(realpathSync(host.dir), 'pty-host.log');
+    expect(result).toEqual({ notStarted: { logPath } });
+    expect(warn.mock.calls).toEqual([['palmux: could not start /bin/true: Error: no log']]);
+  });
+
+  hostIt(
+    'runs shells itself beside a binary that refuses to start, and says where it says why',
+    async () => {
+      vi.stubEnv('PALMUX_PTY_HOST', '');
+      const host = hostFixture();
+      mkdirSync(join(host.dir, 'run'));
+      chmodSync(join(host.dir, 'run'), 0o755);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const registry = createSessionRegistry(
+        DEFAULT_APP_CONFIG,
+        memoryTabsStore(),
+        memoryGroupsStore(),
+        null,
+        memoryRestoreStore(),
+        createHintStore(makeDir()),
+      );
+      linkPtyHost({
+        registry,
+        connect: () => connectPtyHost(host.options()),
+        onSuperseded: () => {},
+      });
+      await vi.waitFor(() => expect(registry.hostMode()).toEqual({ type: 'in-process' }), 10_000);
+      const logPath = join(realpathSync(host.dir), 'pty-host.log');
+      expect(warn.mock.calls).toEqual([
+        [
+          `palmux: pty-host did not start (see ${logPath}), PTYs run in-process (shells end with the server)`,
+        ],
+      ]);
+      expect(readFileSync(logPath, 'utf8')).toContain('run directory must be owned by this user');
+    },
+    15_000,
+  );
+});
+
+const modeOf = (dir: string): number => statSync(dir).mode & 0o7777;
+
+describe('a config directory others may write to', () => {
+  hostIt('loses only those bits before a host is started, through a link too', async () => {
+    const host = hostFixture();
+    chmodSync(host.dir, 0o1777);
+    const link = join(makeDir(), 'linked');
+    symlinkSync(host.dir, link);
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const client = await host.connect({ configDir: link });
+    expect(client.mode.type).toBe('process');
+    expect(modeOf(host.dir)).toBe(0o1755);
+    const said = info.mock.calls.map(([line]) => String(line));
+    expect(said.filter((line) => line.includes('write access'))).toEqual([
+      `palmux: removed group and other write access from ${realpathSync(host.dir)}, the pty-host refuses it`,
+    ]);
+  });
+
+  it('is left as it is when no host is started', async () => {
+    const host = hostFixture();
+    chmodSync(host.dir, 0o775);
+    const spawnHost = vi.fn();
+    await connectPtyHost(host.options({ off: true, spawnHost }));
+    await connectPtyHost(host.options({ binary: () => null, spawnHost }));
+    expect(modeOf(host.dir)).toBe(0o775);
+  });
+
+  it('is reported when it cannot be changed, and the host is tried all the same', async () => {
+    const host = hostFixture();
+    chmodSync(host.dir, 0o775);
+    vi.resetModules();
+    vi.doMock('node:fs', async (original) => ({
+      ...(await original<typeof import('node:fs')>()),
+      chmodSync: () => {
+        throw new Error('read-only file system');
+      },
+    }));
+    const fresh = await import('./pty-host-client');
+    vi.doUnmock('node:fs');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const spawnHost = vi.fn();
+    fakeClock();
+    await onFakeClock(fresh.connectPtyHost(host.options({ binary: () => '/bin/true', spawnHost })));
+    expect(spawnHost).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls).toEqual([
+      [
+        `palmux: could not remove group and other write access from ${realpathSync(host.dir)}: Error: read-only file system`,
+      ],
+    ]);
   });
 });
 

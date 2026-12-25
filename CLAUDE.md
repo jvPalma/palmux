@@ -351,7 +351,7 @@ reconnects to `2` can meet a terminal created after its own had closed. Every te
 **The window that asks for a terminal mints it**, as it makes the tab, so the terminal has its name before the server
 hears of it. A pane's data socket says one of three things. `&new=<nonce>` asks for that terminal: `registry.place`
 answers the one that has the nonce, under whatever id, else makes it under the id the window picked, else under the
-lowest free one where any tab or a closing shell has that. So nothing is refused, two windows that pick one id get a
+lowest free one where any tab has that, or, with the PTY host, a closing shell. So nothing is refused, two windows that pick one id get a
 terminal each, and a request sent again after a lost connection finds the terminal it made. The nonces of the last
 1,000 closed or ended terminals are kept in memory, and asking for one of those answers `exit`. `&nonce=<value>` must
 be the live record's, so a reconnect never starts a shell under an id whose terminal is gone. Neither is a window from
@@ -373,7 +373,8 @@ A reconnect is resolved by its nonce, since the id a pane has can be from an old
 keeps its connection (`attachKey`), so what is typed meanwhile is not lost. A request sent again for a terminal that
 another window shows by now gets `opened` and `detached`, and takes it from nobody.
 **Known limits:** a close confirmed while the control connection is down is not sent: a toast says "Not connected — try
-again" and the tab stays (sending it later was built and taken out: with a detached window's reclaim it showed one tab in
+again" and the tab stays; one confirmed while the server still reads its shells' state is lost without a word, and the
+tab stays too (sending it later was built and taken out: with a detached window's reclaim it showed one tab in
 two windows). An attach by a nonce the server does not know gets `exit`, and `kill` finds its terminal by the nonce. The list of gone nonces ends with the server, so a terminal that was made and closed before a restart can
 be made once more, and only where its first connection never got an answer. A new terminal that ended while the control
 connection was down keeps its tab, with a card, until a reload.
@@ -478,7 +479,7 @@ selection on the first ready render. `window-selection.ts` still answers the BOO
 focus stands (the guess would override a valid one). Its private `isKind` omitted `review`, so a
 window on a review always reloaded onto the first tab; it uses the shared `isTabKind` now.
 **`pending` keeps a terminal this window created alive until the server lists it.** A terminal
-exists on the server only once its pane attaches, and the client picks its id (`nextFreeId`,
+exists on the server only once its connection has asked for it, and the client picks the id it would like (`nextFreeId`,
 excluding every id in the list AND in the layout). The layout holds that id in `pending`, so a
 broadcast that lacks it (the title debounce, an empty list that landed before the attach) does not
 drop the pane that is about to create it; an id leaves `pending` the first time a broadcast lists
@@ -519,14 +520,14 @@ the main window's panes). The mobile
 layer neither reads nor writes the key: `useEditorGroups(false)` returns one virtual pane holding
 every tab with `active = sessionId`, whose id is the held layout's focused pane (else `p0`) so its
 terminal keeps its key when the layer flips, and an `active` that names no tab is appended as a
-terminal, which is the spawn-on-attach fallback a phone creating a terminal relies on. Turning the
+terminal, which a phone creating a terminal relies on. Turning the
 mobile layer off restores the saved layout and shows the window's selection in it; if the saved
 focused pane does not hold that tab it moves panes like any other move, and `ws.ts` `abandon()` is
 what keeps the replaced socket's late `detached` off the pane.
 **Boot gating.** `layout` is `null` until the first `sessions` broadcast has landed and been
 reconciled (`ready`), on every path, and `GroupsView` renders nothing for `null`: no pane mounts
 before then, so a saved pane for a terminal that closed since is dropped during reconcile and never
-attaches (an attach to an unknown id spawns a shell).
+attaches (it would be told its terminal has ended).
 **Drop regions are VS Code's** (`session/GroupDropOverlay.tsx`, one per pane while a tab drag is
 on): horizontal thirds first (the left third, the right third), then vertical thirds (top,
 bottom), and the middle cell is the centre. An edge drop creates a pane on that side of the target
@@ -1513,7 +1514,7 @@ are the source editor's and mean the same in both views. `EditorPane` therefore 
   forgotten how it was written (`*` or `-`, `__bold__`, blank lines, a table's widths), so writing the whole tree back
   would reformat a file on the first key. Every top-level block carries the index of the block it came from
   (`srcIndex`: an index and never the text, because `__same__` and `**same**` read alike), and only an edited block is
-  rewritten, whole, in one canonical style. Checked on 53 real documents: an untouched one saves byte-identical.
+  rewritten, whole, in one canonical style. Checked on 895 real documents: an untouched one saves byte-identical, and one edit in each block loses nothing else.
 - **A document a formatted edit could damage is not editable there.** Over 600 KB (the file's bytes, line ends and
   byte order mark included) or 5,000 blocks, front matter
   (`hasFrontMatter`: a `---` or `+++` on the first line, YAML directives above it included, with a second one or a
@@ -1522,7 +1523,14 @@ are the source editor's and mean the same in both views. `EditorPane` therefore 
   read-only from then on),
   HTML the schema has no place for, link definitions, mixed line endings, or any block that does not read back as
   itself: the file opens in Edit, once, with the note "Formatted editing would change this file; edit it as source",
-  and Read is the read-only viewer over the buffer. 31 of the same 53 documents passed when they were counted, before the front matter rule was made plain, which refuses a few more; the rest open as source.
+  and Read is the read-only viewer over the buffer. 249 of this repository's 258 documents pass (2026-12-25).
+  **Passing means the block says what its source says, and nothing the schema dropped** (`keepsAll` in
+  `rich-markdown-schema.ts`): the source's code, task boxes, links, definitions, images, tables, html and words are
+  compared with those of the block as it would be written, and a kind of token nobody has listed refuses it. The library
+  drops what it does not know without a word: a fence indented past its list item and the boxes of `1. [ ]` were deleted
+  by the first edit in the list. So these open as source too: boxes in a numbered list, a link with no text, table text
+  past the last column, a table right under a task's line, tabs in code under a list or right behind a quote's mark, a
+  list or quote line indented by a tab narrower than four columns, and a table one long cell would make huge.
 - **Every write is read back first.** Blocks that are right alone can mean something else side by side. An edit
   that has no text which reads back as the document is NOT written: a line of its own under the header, beside a conflict or a save error, says "markdown cannot hold
   this edit; undo it or edit the file as source" (`onUnwritable`) and the buffer keeps its last good text. There is no fallback that writes the
@@ -3234,7 +3242,7 @@ which terminal this is" and offers Open terminal; a replaced one keeps its conve
   keeps its height, so nothing refits. **Known limits:** the terminal search chord opens the hidden terminal's bar,
   and a collapsed group's chip shows no mark for its members.
 
-**Agent integration.** `/palmux-skill-and-mcp.txt` (and `/llms.txt`, the same text) says how to use palmux from a
+**Agent integration.** `/palmux-skill-and-mcp.txt` (and `/llms.txt`, three lines that name it) says how to use palmux from a
 shell and over MCP. It is answered WITHOUT a login, because an agent that is given only the address has no cookie;
 it holds no fact about the machine, IP rules still apply, and the login page links to it. `palmux skill` prints it.
 `claude mcp add palmux -- palmux mcp` registers a stdio MCP server whose tools are the CLI's commands over the same
@@ -3849,7 +3857,9 @@ binary, about 1 MB. The server looks for it beside the bundle (`bin/palmux-pty-h
   each) unread loses the rest. Other reports look like typed keys and wait. A host that was already
   running keeps the behaviour it was built with until it is replaced.
 - **Without the binary the PTYs run in-process** through `node-pty`, as before 2.0, and the log says so
-  (`pty-host binary not found, PTYs run in-process (shells end with the server)`). `PALMUX_PTY_HOST=off` asks for
+  (`pty-host binary not found, PTYs run in-process (shells end with the server)`). A binary that does not start has the
+  same end and a line of its own that names `pty-host.log`. The host refuses a config directory others may write to, so
+  the server clears the group and other write bits of its own config directory before it starts one. `PALMUX_PTY_HOST=off` asks for
   that, and is ignored while a live host still holds shells. There is no `config.json` key for it. The host is
   Linux only.
 - **`scripts/stop.sh` leaves the host and its shells running**, and the next start takes them over.

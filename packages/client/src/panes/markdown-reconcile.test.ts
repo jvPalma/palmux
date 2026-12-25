@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
+import { Fragment, Slice, type Node as ProseMirrorNode } from '@tiptap/pm/model';
 import {
   lastText,
   loadMarkdown,
@@ -29,6 +29,19 @@ const retyped = (block: ProseMirrorNode, text: string): ProseMirrorNode =>
 
 const paragraph = (text: string): ProseMirrorNode =>
   codec.schema.nodes['paragraph']!.create(null, text === '' ? null : codec.schema.text(text));
+
+/** The text of the file once `!` is typed behind the first `word`. */
+function typedBehind(word: string, text: string): string | null {
+  const { doc, source } = load(text);
+  let end = -1;
+  doc.descendants((node, at) => {
+    if (end === -1 && node.isText && node.text!.includes(word)) {
+      end = at + node.text!.indexOf(word) + word.length;
+    }
+  });
+  const typed = codec.schema.text('!', doc.resolve(end).marks());
+  return reconcile(codec, source, doc.replace(end, end, new Slice(Fragment.from(typed), 0, 0)));
+}
 
 const README = `# palmux
 
@@ -186,6 +199,7 @@ describe('what the owner did not type inside an edited paragraph', () => {
     ['parentheses in pairs', '[x](./a(b(c)).md) text', '[x](./a(b(c)).md) text more'],
     ['a backslash in a destination', '[x](<a\\\\_b.md>) text', '[x](<a\\\\_b.md>) text more'],
     ['bold over a wrapped line', '**one\ntwo** three', '**one\ntwo** three more'],
+    ['the spaces of code over a wrapped line', 'a `b  c\n   d` e', 'a `b  c d` e more'],
   ])('keeps %s', (_name, text, expected) => {
     expect(editEnd(text)).toBe(expected);
   });
@@ -227,6 +241,39 @@ describe('what the owner did not type inside an edited paragraph', () => {
   });
 });
 
+describe('code under a line of a list or a quote', () => {
+  it.each([
+    [
+      'in a task, further in than its text',
+      '- [ ] Install:\n    ```sh\n    yarn install\n      --flag\n    ```\n- [ ] Run\n',
+      '- [ ] Install:\n  ```sh\n  yarn install\n    --flag\n  ```\n- [ ] Run!\n',
+    ],
+    [
+      'in a numbered item, one column in',
+      '1. One:\n\n    ~~~js title="a b"\n    x()\n    ~~~\n\n2. Run\n',
+      '1. One:\n   ```js title="a b"\n   x()\n   ```\n2. Run!\n',
+    ],
+    [
+      'behind a tab',
+      '- One:\n\t```\n\ta\n\n\tb\n\t```\n- Run\n',
+      '- One:\n  ```\n  a\n\n  b\n  ```\n- Run!\n',
+    ],
+    ['with nothing in it', '- One:\n   ```\n   ```\n- Run\n', '- One:\n  ```\n\n  ```\n- Run!\n'],
+    [
+      'in a quote',
+      '> One:\n>  ```sh\n>  a\n>  ```\n>\n> Run\n',
+      '> One:\n>\n> ```sh\n> a\n> ```\n>\n> Run!\n',
+    ],
+    [
+      'by its indent alone',
+      '- One:\n\n      a\n        b\n\n- Run\n',
+      '- One:\n  ```\n  a\n    b\n  ```\n- Run!\n',
+    ],
+  ])('stays %s', (_name, text, expected) => {
+    expect(typedBehind('Run', text)).toBe(expected);
+  });
+});
+
 describe('one edited cell', () => {
   const nodeOf = (name: string, ...content: ProseMirrorNode[]) =>
     codec.schema.nodes[name]!.create(null, content);
@@ -240,6 +287,8 @@ describe('one edited cell', () => {
   };
   const inCell = (cell: ProseMirrorNode, text: string) =>
     cell.type.create(cell.attrs, paragraph(text));
+  const typedIn = (table: ProseMirrorNode) =>
+    table.replace(4, 4, new Slice(Fragment.from(codec.schema.text('!')), 0, 0));
 
   it('keeps every space of the others: in code, in an address and between words', () => {
     const { doc, source } = load(
@@ -283,6 +332,40 @@ describe('one edited cell', () => {
       withRows(doc, (rows) => [...rows, nodeOf('tableRow', cell('3'), cell(''))]),
     );
     expect(out?.split('\n').at(-2)).toMatch(/^\| 3 +\| +\|$/);
+  });
+
+  it.each([
+    ['a heading', '# Next\n'],
+    ['a list', '- one\n- two\n'],
+  ])('keeps %s right under a table with a `|` in code', (_name, below) => {
+    const { doc, source } = load(`| a | b |\n| --- | --- |\n| 1 | \`x | y\` |\n${below}`);
+    const out = reconcile(codec, source, docOf([typedIn(doc.child(0)), ...doc.children.slice(1)]));
+    expect(out).toBe(`| a!  | b        |\n| --- | -------- |\n| 1   | \`x \\| y\` |\n${below}`);
+  });
+
+  it('is not written when a merged cell moves the ones behind it to other columns', () => {
+    const { source } = load('');
+    const cell = (text: string, span?: { colspan?: number; rowspan?: number }) =>
+      codec.schema.nodes['tableCell']!.create(span ?? null, paragraph(text));
+    const head = (text: string) => nodeOf('tableHeader', paragraph(text));
+    const write = (...rows: ProseMirrorNode[][]) =>
+      reconcile(
+        codec,
+        source,
+        docOf([nodeOf('table', ...rows.map((cells) => nodeOf('tableRow', ...cells)))]),
+      );
+    const heads = [head('h1'), head('h2'), head('h3')];
+    expect(write(heads, [cell('wide', { colspan: 2 }), cell('last')])).toBeNull();
+    expect(
+      write(heads, [cell('tall', { rowspan: 2 }), cell('x'), cell('y')], [cell('z'), cell('w')]),
+    ).toBeNull();
+    // With nothing behind it, the columns it covers are empty ones to markdown.
+    expect(write([head('h1'), head('h2')], [cell('wide', { colspan: 2 })])).toBe(
+      '| h1   | h2  |\n| ---- | --- |\n| wide |     |\n',
+    );
+    expect(
+      write([head('h1'), head('h2')], [cell('x'), cell('tall', { rowspan: 2 })], [cell('y')]),
+    ).toBe('| h1  | h2   |\n| --- | ---- |\n| x   | tall |\n| y   |      |\n');
   });
 
   it('may be in a pasted table with no header row, a header column and a merged cell', () => {
@@ -594,6 +677,30 @@ describe('the gate', () => {
     ['an html block', '<details>\n<summary>x</summary>\ny\n</details>\n\ntext\n'],
     ['an html comment', 'a\n\n<!-- keep -->\n\nb\n'],
     ['inline html the view would drop', 'press <kbd>a</kbd> now\n'],
+    ['html over several lines, whose indents would go', '<config>\n  <name>x</name>\n</config>\n'],
+    ['the tabs of code in a list', '- x\n\n  ```make\n  all:\n  \tcc a.c\n  ```\n- y\n'],
+    ['the tabs of code right behind the mark of a quote', '>```make\n>all:\n>\tcc a.c\n>```\n'],
+    ['the tabs of code in a list that reads as a quote', '1. x\n\n       >   \tfoo\n2. y\n'],
+    [
+      'a fence in a list behind a tab that is not four columns wide',
+      '- x\n  \t```sh\n  \tfoo\n  \t```\n- y\n',
+    ],
+    ['a list in a list behind a tab that is not four columns wide', '- x\n  \t- y\n'],
+    ['code in a quote behind a tab that is not four columns wide', '> \t    foo\n'],
+    ['a tab between two words of code in a list', '- x\n  ```\n  a\tb\n  ```\n'],
+    ['the boxes of a numbered list', '1. [ ] first\n2. [x] second\n'],
+    ['the boxes of a numbered list in a bullet', '- a\n  1. [ ] b\n- c\n'],
+    ['a link definition in a list', '- a\n\n  [ref]: https://a.example\n\n- b\n'],
+    ['a link definition in a quote', '> a\n>\n> [//]: # (note)\n'],
+    ['the same over a line that goes on at the margin', '> > [a]: https://a.example\nb\n'],
+    ['a link with no text', '- a [](b.md)\n- c\n'],
+    ['a table right under a task', '- [ ] a\n  | x | y |\n  | --- | --- |\n  | 1 | 2 |\n- [ ] b\n'],
+    [
+      'an address behind a letter, which is a link in brackets only',
+      'see<https://a.example> now\n',
+    ],
+    ['text past the last column of a table', '| a | b |\n| --- | --- |\n| 1 | 2 | 3 |\n'],
+    ['the same in a list', '- x\n\n  a | b\n  --- | ---\n  1 \\| 2 | 3 | `4`\n'],
   ])('refuses %s', (_name, text) => {
     expect(loadMarkdown(codec, text) === null).toBe(true);
   });
@@ -607,6 +714,21 @@ describe('the gate', () => {
     ['tasks and bullets in one list', '- [ ] a\n- b\n* [x] c\n'],
     ['a picture alone in a list item', '- ![a](a.png)\n- b\n'],
     ['a <br> in a table', '| a |\n|---|\n| b<br>c |\n'],
+    ['an empty cell past the last column', '| a | b |\n| --- | --- |\n| 1 | 2 | |\n'],
+    ['escaped pipes in a table', '| a | b |\n| --- | --- |\n| 1 \\| 2 | `3 \\| 4` |\n'],
+    ['markdown between placeholders', 'a <config>*b*</config>\n'],
+    ['an empty task', '- [ ] \n- [x] a\n'],
+    ['an empty task ticked with a capital', '- [X] \n- [x] a\n'],
+    ['code in a list that is a tab further in', '1. x\n\n\t```sh\n\tfoo\n\t```\n2. y\n'],
+    ['code of its own with a tab on one line and spaces on another', '```\n\t}\n  }\n```\n'],
+    ['blank lines of a list with a tab in them', '- x\n  \t\n- y\n'],
+    ['the tabs of code in a quote', '> ```make\n> all:\n> \tcc a.c\n> ```\n'],
+    ['marks in marks', '**a _b_ ~~c~~ [d](e.md "f")** ***g*** `h  i`\n'],
+    ['every kind of break and entity', 'a  \nb\\\nc<br>d &copy; &#35; &amp; \\* <config>\n'],
+    [
+      'addresses with and without brackets',
+      '<https://a.example> https://b.example/x_y a@b.example\n',
+    ],
   ])('takes %s', (_name, text) => {
     const { doc, source } = load(text);
     expect(reconcile(codec, source, doc)).toBe(text);
@@ -632,6 +754,12 @@ describe('the gate', () => {
 
   it('refuses a rule at the top with another one below, whatever is between them', () => {
     expect(loadMarkdown(codec, '---\n\n# a\n\n---\n\n- b\n') === null).toBe(true);
+  });
+
+  it('refuses a table that its longest cell would make a huge text once written', () => {
+    const rows = '| a | b |\n'.repeat(10_000);
+    const text = `| a | b |\n| --- | --- |\n| ${'x'.repeat(60_000)} | b |\n${rows}`;
+    expect(loadMarkdown(codec, text) === null).toBe(true);
   });
 
   it('refuses a text over the size limit', () => {

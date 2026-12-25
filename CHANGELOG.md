@@ -97,7 +97,8 @@ session, a desktop sidebar, Kitty images, and a markdown editor you type into as
 
 ### Removed
 
-- **The hand-over of shells on `SIGUSR1`.** The PTY host replaces it.
+- **The hand-over of shells on `SIGUSR1`.** The PTY host replaces it. The signal
+  is logged and ignored now.
 
 ### Upgrade notes
 
@@ -110,6 +111,8 @@ session, a desktop sidebar, Kitty images, and a markdown editor you type into as
   that was not in `tmux` loses what it was running, so choose the moment. Later restarts keep the shells.
 - **Build the PTY host before that restart**: install `rustup`, run `rustup target add
   x86_64-unknown-linux-musl`, then `yarn build:native`. Without it every restart stays a cold one.
+- **Your config directory loses its group and other write access** when the PTY host is started: the host
+  refuses a directory that others may write to.
 - **Run `palmux hooks install` once per machine** for Claude Code to report and to answer from the chat
   view. A Claude Code session that was already open may need a new start to pick the hooks up.
 - **Reload each window** after the restart (Settings → Reload app).

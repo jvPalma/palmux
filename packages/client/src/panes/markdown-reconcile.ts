@@ -16,6 +16,7 @@
 
 import { Extension } from '@tiptap/core';
 import type { Attrs, Node as ProseMirrorNode, Schema } from '@tiptap/pm/model';
+import { TableMap } from '@tiptap/pm/tables';
 
 /** Above either limit an edit would hold up typing: every save reads the whole result back. */
 export const MAX_TEXT_BYTES = 600 * 1024;
@@ -32,7 +33,7 @@ export interface MarkdownCodec {
   lex: (text: string) => readonly { type: string; raw: string }[];
   /**
    * The one node a top-level token stands for. Null when it is not exactly one, or when the token
-   * holds something the node does not (html the schema has no place for).
+   * holds something the node, written out, does not (some html, a link definition, a numbered task).
    */
   block: (token: { type: string; raw: string }) => ProseMirrorNode | null;
   /** The top-level nodes of a text. */
@@ -357,19 +358,28 @@ function shape(node: ProseMirrorNode): Shape {
 /**
  * A table as markdown has it: a row of headers and no other header, one alignment to a column, and as
  * many cells in every row. One pasted without them, or given a row that is not aligned yet, is written
- * with them and loses nothing.
+ * with them and loses nothing. A merged cell is in the first of the places it covers and the others are
+ * empty: markdown has none, so what is written behind one would be read a column too early.
  */
 function tableShape(table: ProseMirrorNode): string {
-  const rows = table.children.map((row) => row.children);
-  const columns = Array.from(
-    { length: Math.max(0, ...rows.map((row) => row.length)) },
-    (_, at) => at,
+  const { width, height, map } = TableMap.get(table);
+  const placed = new Set<number>();
+  const places = map.map((at) => {
+    // A row that is short has no cell there.
+    if (at === 0 || placed.has(at)) return undefined;
+    placed.add(at);
+    return table.nodeAt(at) ?? undefined;
+  });
+  const rows = Array.from({ length: height }, (_, at) =>
+    places.slice(at * width, (at + 1) * width),
   );
+  const columns = Array.from({ length: width }, (_, at) => at);
   const aligns = columns.map((at) => {
     const aligned = rows.find((row) => row[at]?.attrs['align']);
     return aligned?.[at]?.attrs['align'] as unknown;
   });
-  const isHeader = (cell: ProseMirrorNode) => cell.type.spec['tableRole'] === 'header_cell';
+  const isHeader = (cell: ProseMirrorNode | undefined) =>
+    cell?.type.spec['tableRole'] === 'header_cell';
   const written = rows[0]?.some(isHeader) ? rows : [[], ...rows];
   return JSON.stringify([aligns, written.map((row) => columns.map((at) => cellShape(row[at])))]);
 }

@@ -4,6 +4,7 @@
 // connected to its PTY host, and ending once. They are apart because `index.ts` runs the server
 // when it is imported.
 
+import { closeSync, readlinkSync } from 'node:fs';
 import type { FastifyInstance } from 'fastify';
 
 import { ptyHostOff, type PtyHostClient, type PtyHostConnection } from './pty-host-client';
@@ -26,6 +27,26 @@ const LAST_FLUSH_RETRIES = 5;
 const LAST_FLUSH_RETRY_MS = 200;
 
 const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+function isPtyMaster(fd: number): boolean {
+  try {
+    return readlinkSync(`/proc/self/fd/${fd}`).endsWith('/ptmx');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A 1.4 server that updates itself starts this one with its shells: their pty masters from fd 3 on,
+ * their screens in the environment, where each new shell would find those of the others. Closing
+ * the masters ends the shells, which held open would run on where nobody can reach them. For
+ * before this process opens a pty: until then every master it has is one of those.
+ */
+export function dropHandoff(): void {
+  if (process.env['PALMUX_HANDOFF'] === undefined) return;
+  delete process.env['PALMUX_HANDOFF'];
+  for (let fd = 3; isPtyMaster(fd); fd++) closeSync(fd);
+}
 
 /**
  * Takes the port, which is the lock on this server's terminals: whoever fails here has not touched
@@ -66,8 +87,9 @@ export function linkPtyHost(options: {
   let attached: number | undefined;
   let stopped = false;
 
-  const runLocally = (): void => {
-    const why = ptyHostOff() ? 'PALMUX_PTY_HOST=off' : 'pty-host binary not found';
+  const runLocally = (
+    why = ptyHostOff() ? 'PALMUX_PTY_HOST=off' : 'pty-host binary not found',
+  ): void => {
     console.warn(`palmux: ${why}, PTYs run in-process (shells end with the server)`);
     void registry.adopt(localPtyHost());
   };
@@ -125,9 +147,11 @@ export function linkPtyHost(options: {
         continue;
       }
       if (stopped) return;
-      if (found === null) {
+      if (found === null || 'notStarted' in found) {
         if (attached !== undefined) console.info('palmux: pty-host gone, cold restore');
-        return runLocally();
+        return runLocally(
+          found ? `pty-host did not start (see ${found.notStarted.logPath})` : undefined,
+        );
       }
       if ('superseded' in found) return superseded();
       if ('exited' in found) {

@@ -411,7 +411,8 @@ reconnect to them.
   terminals come back in their folder with their command typed again, and a shell that was not in
   `tmux` loses what it was running. Later restarts keep the shells.
 - **Without the host, or after a reboot, every restart is a cold one.** The log says
-  `pty-host binary not found, PTYs run in-process (shells end with the server)`.
+  `pty-host binary not found, PTYs run in-process (shells end with the server)`, or `pty-host did not start`
+  with the path of its log.
 - **To stop everything**, run `./scripts/stop.sh --all`. Plain `stop.sh` leaves the shells running for
   the next start.
 - **To go back to 1.4**, run `./scripts/stop.sh --all` first: 1.4 does not know the host, and its

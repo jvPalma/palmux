@@ -82,11 +82,19 @@ When the host is gone, or speaks a protocol version the server does not support,
 - **THEN** it restores terminals from snapshots in a new host, and the old host exits
 
 ### Requirement: Without a host binary, PTYs run in-process and palmux says so
-When no PTY host answers on its socket and no host binary exists for the platform, or `PALMUX_PTY_HOST=off` is set, the server SHALL run terminals in its own process, as palmux 1.4 did, log that shells end with the server, and `palmux status` SHALL report `pty-host  in-process`. It SHALL NOT fail to start.
+When no PTY host answers on its socket and no host binary exists for the platform, or the binary there is does not start, or `PALMUX_PTY_HOST=off` is set, the server SHALL run terminals in its own process, as palmux 1.4 did, log that shells end with the server, and `palmux status` SHALL report `pty-host  in-process`. It SHALL NOT fail to start.
 
 #### Scenario: Binary missing
 - **WHEN** the server starts, no host answers, and no `palmux-pty-host` binary is found
 - **THEN** terminals work, the log has one line saying PTYs run in-process, and `palmux status` reports it
+
+#### Scenario: Binary that does not start
+- **WHEN** a host binary exists and exits before it answers
+- **THEN** terminals work in-process, and the log says the host did not start and names `pty-host.log`
+
+#### Scenario: A config directory others may write to
+- **WHEN** the server is about to start a host and its own config directory has group or other write access
+- **THEN** it removes that access, logs it, and the host starts
 
 #### Scenario: A self-update ships no binary
 - **WHEN** a host holds shells and the server restarts from a bundle that has no `palmux-pty-host`

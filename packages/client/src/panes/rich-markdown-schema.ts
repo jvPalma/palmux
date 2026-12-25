@@ -7,6 +7,7 @@
 // back as `snake\_case`.
 
 import {
+  decodeHtmlEntities,
   flattenExtensions,
   getSchema,
   Node,
@@ -25,8 +26,22 @@ import { TaskItem, TaskList } from '@tiptap/extension-list';
 import { renderTableToMarkdown, Table, TableKit } from '@tiptap/extension-table';
 import { MarkdownManager } from '@tiptap/markdown';
 import StarterKit from '@tiptap/starter-kit';
-import { Marked, type Tokens } from 'marked';
-import { isBareLink, sameContent, SrcIndex, type MarkdownCodec } from './markdown-reconcile';
+import {
+  Marked,
+  Tokenizer,
+  type MarkedToken,
+  type Token,
+  type TokenizerObject,
+  type Tokens,
+  type TokensList,
+} from 'marked';
+import {
+  isBareLink,
+  MAX_TEXT_BYTES,
+  sameContent,
+  SrcIndex,
+  type MarkdownCodec,
+} from './markdown-reconcile';
 
 /** How the view draws the nodes that are more than their markup; the schema alone needs none. */
 export interface RichNodeViews {
@@ -54,9 +69,17 @@ const SoftBreak = Node.create({
 // The library's own tokenizers split all of the text that is left at every block, and look at every
 // paragraph for one that starts inside it (the parser ends a paragraph at a list or a table by
 // itself). A long document would take time by the square of its length on each save.
+const libraryTable = Table.config.markdownTokenizer as MarkdownTokenizer;
 const TABLE_TOKENIZER: MarkdownTokenizer = {
-  ...(Table.config.markdownTokenizer as MarkdownTokenizer),
+  ...libraryTable,
   start: () => -1,
+  tokenize(src, tokens, lexer) {
+    const table = libraryTable.tokenize(src, tokens, lexer) as Tokens.Table | undefined;
+    if (!table) return undefined;
+    // It also takes the line right under the table, which would then be in no block at all.
+    const raw = src.split('\n', table.rows.length + 2).join('\n');
+    return { ...(table as MarkdownToken), raw };
+  },
 };
 const libraryTasks = TaskList.config.markdownTokenizer as MarkdownTokenizer;
 const TASK_TOKENIZER: MarkdownTokenizer = {
@@ -88,6 +111,14 @@ const itemBlocks = (tokens: readonly MarkdownToken[], h: MarkdownParseHelpers): 
       .map((token) => (token.type === 'text' ? { ...token, type: 'paragraph' } : token)),
   );
 
+/** Code. The parser counts the blank line under an indented block of a list as one of its lines. */
+const codeOf = ({ raw = '', text = '', ...token }: { raw?: string; text?: string }): string => {
+  if ('codeBlockStyle' in token) return text.replace(/\n+$/, '');
+  // The indent of the fence is not the code's. The parser takes it off for backticks alone.
+  const indent = /^ +(?=~)/.exec(raw)?.[0].length;
+  return indent === undefined ? text : text.replace(new RegExp(`^ {1,${indent}}`, 'gm'), '');
+};
+
 const startingWithText = (blocks: JSONContent[]): JSONContent[] =>
   blocks[0]?.type === 'paragraph' ? blocks : [{ type: 'paragraph' }, ...blocks];
 
@@ -108,6 +139,33 @@ function decodeEntities(text: string): string {
   });
 }
 
+const TOKENIZER: TokenizerObject = {
+  codespan(src) {
+    const { codespan } = Tokenizer.prototype;
+    const span = codespan.call(this, src);
+    if (!span || !/\n[ \t]/.test(span.raw)) return span;
+    // What indents a wrapped line is the paragraph's, not the code's. The parser leaves it in.
+    const text = codespan.call(this, span.raw.replace(/\n[ \t]+/g, '\n'))?.text ?? span.text;
+    return { ...span, text };
+  },
+  inlineText(src) {
+    const raw = this.rules.inline.text.exec(src)?.[0];
+    if (raw === undefined) return undefined;
+    return {
+      type: 'text',
+      raw,
+      text: decodeEntities(raw),
+      escaped: this.lexer.state.inRawBlock,
+    };
+  },
+  tag(src) {
+    const raw = this.rules.inline.tag.exec(src)?.[0];
+    if (raw === undefined || !DRAWING_TAG.test(raw)) return false;
+    // The parser takes any inline token here; its types name the one it makes itself.
+    return { type: 'text', raw, text: raw, escaped: false } as unknown as Tokens.Tag;
+  },
+};
+
 /** The parser's JSON as the schema takes it: no empty texts, and a wrapped line as a soft break. */
 function toTree(node: JSONContent): JSONContent {
   const content = (node.content ?? []).flatMap((child): JSONContent[] => {
@@ -123,6 +181,183 @@ function toTree(node: JSONContent): JSONContent {
       ]);
   });
   return { ...node, content };
+}
+
+// ── What a text says ──────────────────────────────────────────────────────────
+
+const HTML_BREAK = /^<br\s*\/?>\s*$/i;
+
+type Lex = (text: string) => TokensList;
+
+/** Text past the header's last column, which a reader leaves out: under a wider header it is a cell. */
+function hasTextBesideColumns({ raw, align }: Tokens.Table, lex: Lex): boolean {
+  const rows = raw.split('\n').slice(2);
+  return rows.some((row) => {
+    // One in code or behind a backslash is no end of a cell, which the parser says better.
+    const width = row
+      .trim()
+      .replace(/^\||\|$/g, '')
+      .split('|').length;
+    if (width <= align.length) return false;
+    const [wider] = lex(`${'|a'.repeat(width)}|\n${'|-'.repeat(width)}|\n${row}`) as MarkedToken[];
+    const cells = wider?.type === 'table' ? wider.rows.flat() : [];
+    return cells.slice(align.length).some((cell) => cell.text.trim() !== '');
+  });
+}
+
+/** Every cell is written as wide as the widest of its column: one long cell makes a long table huge. */
+const isHugeWritten = ({ header, rows }: Tokens.Table): boolean => {
+  const widest = [header, ...rows].flat().reduce((max, { text }) => Math.max(max, text.length), 0);
+  return widest * rows.length > MAX_TEXT_BYTES;
+};
+
+/** The columns before it make a tab narrower than the four that the parser takes it for. */
+const NARROW_TAB = /^(?:[ >]{4}|\t)*[ >]{1,3}\t|^[ >\t]*>\t/;
+
+/** The parser reads the tabs of a list as four spaces each, in code too: whether that is seen in the text. */
+function losesTab(source: string, code: string): boolean {
+  const indents = new Map<string, number>();
+  for (const line of code.split('\n')) {
+    const text = line.replace(/^[ >]+/, '');
+    indents.set(text, Math.max(indents.get(text) ?? 0, line.length - text.length));
+  }
+  return source.split('\n').some((line) => {
+    // The code of a quote has kept its tabs.
+    if (!line.includes('\t') || indents.has(line.replace(/^[ >]+/, ''))) return false;
+    const before = /^[\s>]*/.exec(line)?.[0] ?? '';
+    const text = line.slice(before.length);
+    if (text === '') return false;
+    if (NARROW_TAB.test(before)) return true;
+    const indent = indents.get(text.replaceAll('\t', '    '));
+    if (indent === undefined) return false;
+    // A tab further out than the code is the list's.
+    const tab = before.lastIndexOf('\t');
+    return text.includes('\t') || (tab !== -1 && before.length - tab - 1 < indent);
+  });
+}
+
+/**
+ * Everything a text holds, in its order: its words with their marks, and what is not words. Two texts
+ * that differ only in how they were written have the same. Null when one holds something that this
+ * view has no place for (a link definition, or a kind of token added to the parser later).
+ */
+function meaningOf(source: string, lex: Lex): string | null {
+  const parts: string[] = [];
+  const code: string[] = [];
+  let current = '';
+  // A task with no words is text to the parser, and the view ticks it with a small letter.
+  const tokens = lex(source.replace(/\[X\](?=[ \t]*(?:\n|$))/g, '[x]'));
+  // The parser reads some quotes twice, and a definition has a token the first time only.
+  let isHeld = Object.keys(tokens.links).length === 0;
+  const endsInSpace = (): boolean => parts.at(-1) === ' ';
+  const block = (...holds: unknown[]): void => {
+    if (endsInSpace()) parts.pop();
+    parts.push(`\n${JSON.stringify(holds)}\n`);
+    current = '';
+  };
+  const word = (text: string, marks: readonly string[]): void => {
+    const all = [...new Set(marks)].sort().join();
+    if (all !== current) parts.push(`\u0001${all}\u0002`);
+    current = all;
+    parts.push(text);
+  };
+  const words = (text: string, marks: readonly string[]): void => {
+    for (const piece of text.split(/([ \t\n]+)/)) {
+      if (piece === '') continue;
+      if (piece.trim() !== '' || piece.includes('\u00a0')) word(piece, marks);
+      else if (!endsInSpace() && !parts.at(-1)?.endsWith('\n')) parts.push(' ');
+    }
+  };
+  const read = (children: readonly Token[], marks: readonly string[]): void => {
+    for (const [at, token] of (children as readonly MarkedToken[]).entries()) {
+      switch (token.type) {
+        case 'space':
+        // The item says it.
+        case 'checkbox':
+          break;
+        case 'paragraph':
+        case 'text':
+          if (token.tokens === undefined) words(decodeHtmlEntities(token.text), marks);
+          else {
+            block('paragraph');
+            read(token.tokens, marks);
+          }
+          break;
+        case 'escape':
+          words(token.text, marks);
+          break;
+        case 'html':
+          // The view has no place for how its lines are laid out.
+          if (HTML_BREAK.test(token.raw)) block('break');
+          else if (token.raw.trim().includes('\n')) isHeld = false;
+          else words(token.raw, marks);
+          break;
+        case 'br':
+          block('break');
+          break;
+        case 'strong':
+        case 'em':
+        case 'del':
+          read(token.tokens, [...marks, token.type]);
+          break;
+        case 'codespan':
+          word(token.text, [...marks, token.type]);
+          break;
+        case 'link': {
+          // Behind a letter it is a link to this parser alone, unless it is in brackets.
+          if (token.raw === token.text && /[a-z\d]$/i.test(children[at - 1]?.raw ?? '')) {
+            words(token.text, marks);
+            break;
+          }
+          const mark = JSON.stringify([token.type, token.href, token.title || null]);
+          if (token.text.trim() === '') word(mark, marks);
+          read(token.tokens, [...marks, mark]);
+          break;
+        }
+        case 'image':
+          word(JSON.stringify([token.type, token.href, token.text, token.title || null]), marks);
+          break;
+        case 'heading':
+          block(token.type, token.depth);
+          read(token.tokens, marks);
+          break;
+        case 'code':
+          code.push(codeOf(token));
+          block(token.type, token.lang || null, code.at(-1));
+          break;
+        case 'hr':
+          block(token.type);
+          break;
+        case 'blockquote':
+          block(token.type);
+          read(token.tokens, marks);
+          block('end');
+          break;
+        case 'list':
+          token.items.forEach((item, index) => {
+            const number = token.ordered ? Number(token.start) + index : null;
+            block('item', number, item.task ? item.checked === true : null);
+            read(item.tokens, marks);
+            block('end');
+          });
+          break;
+        case 'table':
+          if (isHugeWritten(token) || hasTextBesideColumns(token, lex)) isHeld = false;
+          block(token.type, token.align);
+          for (const cell of [token.header, ...token.rows].flat()) {
+            block('cell');
+            read(cell.tokens, marks);
+          }
+          break;
+        default:
+          isHeld = false;
+      }
+    }
+  };
+  read(tokens, []);
+  const isNested = tokens.some(({ type }) => type === 'list' || type === 'blockquote');
+  if (!isHeld || (isNested && losesTab(source, code.join('\n')))) return null;
+  return parts.join('').trim();
 }
 
 // ── Writing ───────────────────────────────────────────────────────────────────
@@ -365,6 +600,8 @@ const replaced = (
   // The library allows no other mark on code, and markdown does: `**the \`x\` rule**`.
   code: { excludes: '' },
   link: {
+    // It makes an address of every pasted word with a dot in it, `README.md` too.
+    addPasteRules: () => [],
     parseMarkdown: marked('link', ({ href, title }) => ({ href, title: title || null })),
     renderMarkdown: (node: JSONContent, h: MarkdownRendererHelpers, ctx: RenderContext) => {
       const text = h.renderChildren(node.content ?? []);
@@ -376,6 +613,15 @@ const replaced = (
   },
   image: views ? { addNodeView: () => views.image } : {},
   codeBlock: {
+    // The library takes a fence that is further in than the text above it for no code, and drops it.
+    parseMarkdown: (token: MarkdownToken, h: MarkdownParseHelpers) => {
+      const text = codeOf(token);
+      return h.createNode(
+        'codeBlock',
+        { language: token.lang || null },
+        text ? [h.createTextNode(text)] : [],
+      );
+    },
     renderMarkdown: (node: JSONContent) => {
       const text = (node.content ?? []).map((child) => child.text ?? '').join('');
       const fence = blockFence(text);
@@ -451,26 +697,7 @@ export function markdownCodec(schema: Schema = getSchema(richExtensions())): Mar
   const writing: Writing = { literal: false };
   // An instance of its own: every manager adds its tokenizers to the one it is given, and the shared
   // instance is the viewer's.
-  const parser = new Marked({
-    tokenizer: {
-      inlineText(src) {
-        const raw = this.rules.inline.text.exec(src)?.[0];
-        if (raw === undefined) return undefined;
-        return {
-          type: 'text',
-          raw,
-          text: decodeEntities(raw),
-          escaped: this.lexer.state.inRawBlock,
-        };
-      },
-      tag(src) {
-        const raw = this.rules.inline.tag.exec(src)?.[0];
-        if (raw === undefined || !DRAWING_TAG.test(raw)) return false;
-        // The parser takes any inline token here; its types name the one it makes itself.
-        return { type: 'text', raw, text: raw, escaped: false } as unknown as Tokens.Tag;
-      },
-    },
-  });
+  const parser = new Marked({ tokenizer: TOKENIZER });
   type ManagerOptions = NonNullable<ConstructorParameters<typeof MarkdownManager>[0]>;
   const manager = new MarkdownManager({
     // The library is built against an older major of the same package; the parts it uses are the same.
@@ -519,15 +746,34 @@ export function markdownCodec(schema: Schema = getSchema(richExtensions())): Mar
     return written.replaceAll('\u00a0', '&nbsp;');
   };
 
-  /** Html the schema has no node for is dropped or flattened when read; `<name>` stays as text. */
-  const losesHtml = (raw: string, node: ProseMirrorNode): boolean => {
-    if (!raw.includes('<')) return false;
-    let loses = false;
-    parser.walkTokens(new parser.Lexer(parser.defaults).lex(raw), (inner) => {
-      if (inner.type !== 'html' || /^<br\s*\/?>\s*$/i.test(inner.raw)) return;
-      if (!node.textContent.includes(inner.raw.trim())) loses = true;
-    });
-    return loses;
+  const serialize = (node: ProseMirrorNode): string =>
+    manager.renderNodeToMarkdown(toSource(node.toJSON() as JSONContent)).replace(/^\n+|\n+$/g, '');
+
+  // What the library's tokenizer for tasks misses is missing from its tokens too, so what a block says
+  // is asked of a parser without it. The one for tables only keeps a `|` in code from ending a cell.
+  const reader = new Marked({
+    tokenizer: TOKENIZER,
+    extensions: [
+      {
+        name: 'table',
+        level: 'block',
+        tokenizer(src) {
+          const blockTokens = (text: string) => this.lexer.blockTokens(text) as MarkdownToken[];
+          const inlineTokens = (text: string) => this.lexer.inlineTokens(text) as MarkdownToken[];
+          const table = TABLE_TOKENIZER.tokenize(src, [], { blockTokens, inlineTokens });
+          return table ? (table as Tokens.Table) : undefined;
+        },
+      },
+    ],
+  });
+  const lex: Lex = (text) => new reader.Lexer(reader.defaults).lex(text);
+
+  /** One edit in a block writes all of it anew: whether that says everything the author's text does. */
+  const keepsAll = (raw: string, node: ProseMirrorNode): boolean => {
+    const meant = meaningOf(raw, lex);
+    if (meant === null) return false;
+    const written = serialize(node);
+    return written === raw.trimEnd() || meant === meaningOf(written, lex);
   };
 
   return {
@@ -545,12 +791,9 @@ export function markdownCodec(schema: Schema = getSchema(richExtensions())): Mar
       } catch {
         return null;
       }
-      return losesHtml(token.raw, node) ? null : node;
+      return keepsAll(token.raw, node) ? node : null;
     },
     parse,
-    serialize: (node) =>
-      manager
-        .renderNodeToMarkdown(toSource(node.toJSON() as JSONContent))
-        .replace(/^\n+|\n+$/g, ''),
+    serialize,
   };
 }

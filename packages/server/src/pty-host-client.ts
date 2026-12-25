@@ -6,7 +6,15 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, existsSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { constants } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -112,7 +120,8 @@ export interface PtyHostClient {
  * inventory: the caller keeps trying, and nothing may start beside it. Its `pid` is 0 when
  * nobody can tell which process it is. `exited` is a host that is switched off and has no shell
  * left, only exits no server has processed: the caller forgets each one there, detaches, and
- * then starts its shells in-process. Null is no host.
+ * then starts its shells in-process. `notStarted` is a binary that gave no host; what it said is
+ * in `logPath`. Null is no host and none to start.
  */
 export type PtyHostConnection =
   | PtyHostClient
@@ -120,6 +129,7 @@ export type PtyHostConnection =
   | { incompatible: true }
   | { unreachable: { pid: number } }
   | { superseded: true }
+  | { notStarted: { logPath: string } }
   | null;
 
 /** `spawnHost`, `binary` and `off` default to what a server uses. */
@@ -841,6 +851,25 @@ export function spawnPtyHost(binary: string, args: string[], logPath: string): v
 }
 
 /**
+ * The host refuses a directory that others may write to, as a umask of 0002 makes it. No other bit
+ * changes: who may read it is the user's choice.
+ */
+function refuseOtherWriters(dir: string): void {
+  try {
+    const { uid, mode } = statSync(dir);
+    if (uid !== process.geteuid?.() || (mode & 0o022) === 0) return;
+    chmodSync(dir, mode & ~0o022);
+    console.info(
+      `palmux: removed group and other write access from ${dir}, the pty-host refuses it`,
+    );
+  } catch (error) {
+    console.warn(
+      `palmux: could not remove group and other write access from ${dir}: ${String(error)}`,
+    );
+  }
+}
+
+/**
  * Connections a host has not answered yet, by socket. Each new try would queue one more hello,
  * and a host that runs again takes them in any order, each taking over from the one before.
  */
@@ -951,13 +980,16 @@ export async function connectPtyHost(options: ConnectPtyHostOptions): Promise<Pt
   if (binary === null) return null;
   const args = ['--port', String(port), '--config-dir', configDir];
   args.push('--scrollback-bytes', String(scrollbackBytes));
+  const logPath = join(configDir, 'pty-host.log');
+  refuseOtherWriters(configDir);
   try {
-    (options.spawnHost ?? spawnPtyHost)(binary, args, join(configDir, 'pty-host.log'));
+    (options.spawnHost ?? spawnPtyHost)(binary, args, logPath);
   } catch (error) {
     console.warn(`palmux: could not start ${binary}: ${String(error)}`);
-    return null;
+    return { notStarted: { logPath } };
   }
   const started = await findHost(paths, 100, 50, true);
+  if (started === null) return { notStarted: { logPath } };
   if (started instanceof HostClient && started.mode.type === 'process') {
     console.info(
       `palmux: pty-host started pid=${started.mode.pid} sock=${paths.socket} bin=${binary}`,

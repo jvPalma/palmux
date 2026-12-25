@@ -1,5 +1,17 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,7 +64,8 @@ async function recordingHost(port: number) {
   return { dir, received };
 }
 
-function boot(port: number, dir: string, extra: NodeJS.ProcessEnv = {}) {
+/** `inherited` are open files of this process, the server's from fd 3 on. */
+function boot(port: number, dir: string, extra: NodeJS.ProcessEnv = {}, inherited: number[] = []) {
   const { PALMUX_PTY_HOST: _off, ...env } = process.env;
   const child: ChildProcess = spawn(
     process.execPath,
@@ -65,7 +78,7 @@ function boot(port: number, dir: string, extra: NodeJS.ProcessEnv = {}) {
         PALMUX_PTY_HOST_BIN: join(dir, 'missing'),
         ...extra,
       },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe', ...inherited],
     },
   );
   let output = '';
@@ -76,7 +89,42 @@ function boot(port: number, dir: string, extra: NodeJS.ProcessEnv = {}) {
     child.kill('SIGKILL');
     await exited;
   });
-  return { exited, output: () => output, stop: () => child.kill('SIGTERM') };
+  return {
+    exited,
+    output: () => output,
+    stop: () => child.kill('SIGTERM'),
+    signal: (name: NodeJS.Signals) => child.kill(name),
+    pid: child.pid,
+  };
+}
+
+/** A free port, and a configuration directory of its own for a server that opens shells. */
+async function serverPlace(prefix = 'pm-'): Promise<{ port: number; dir: string }> {
+  const { port, holder } = await takenPort();
+  await new Promise((done) => holder.close(done));
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ shell: '/bin/sh', auth: false }));
+  cleanups.push(async () => {
+    const pid = liveHostPid(dir, port);
+    if (!pid) return;
+    process.kill(pid, 'SIGTERM');
+    await vi.waitFor(() => expect(liveHostPid(dir, port)).toBeNull(), 5000);
+  });
+  return { port, dir };
+}
+
+/** Types `line` into terminal 0 and answers with its screen once `shown` is on it. */
+async function type(port: number, line: string, shown: RegExp): Promise<string> {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?session=0&new=0a1b2c3d`);
+  let screen = '';
+  ws.on('message', (data, isBinary) => {
+    if (isBinary) screen += String(data);
+    else if (String(data).includes('"ready"')) ws.send(Buffer.from(line));
+  });
+  await vi.waitFor(() => expect(screen).toMatch(shown), 10_000);
+  ws.close();
+  return screen;
 }
 
 it('ends without a word to the PTY host when another server has the port', async () => {
@@ -117,38 +165,16 @@ it('a successor waits for the port, and reaches for the PTY host only once it ha
 it.skipIf(!BIN)(
   'a restarted server has the same shell, with its screen',
   async () => {
-    const { port, holder } = await takenPort();
-    await new Promise((done) => holder.close(done));
     // A space, which every path in the log line may hold.
-    const dir = mkdtempSync(join(tmpdir(), 'pm -'));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    writeFileSync(join(dir, 'config.json'), JSON.stringify({ shell: '/bin/sh', auth: false }));
-    cleanups.push(async () => {
-      const pid = liveHostPid(dir, port);
-      if (!pid) return;
-      process.kill(pid, 'SIGTERM');
-      await vi.waitFor(() => expect(liveHostPid(dir, port)).toBeNull(), 5000);
-    });
+    const { port, dir } = await serverPlace('pm -');
     const listening = async () => {
       const server = boot(port, dir, { PALMUX_PTY_HOST_BIN: BIN });
       await vi.waitFor(() => expect(server.output()).toContain('palmux listening'), 10_000);
       return server;
     };
-    /** Types `line` into terminal 0 and answers with its screen once `shown` is on it. */
-    const type = async (line: string, shown: RegExp): Promise<string> => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?session=0&new=0a1b2c3d`);
-      let screen = '';
-      ws.on('message', (data, isBinary) => {
-        if (isBinary) screen += String(data);
-        else if (String(data).includes('"ready"')) ws.send(Buffer.from(line));
-      });
-      await vi.waitFor(() => expect(screen).toMatch(shown), 10_000);
-      ws.close();
-      return screen;
-    };
 
     const first = await listening();
-    const before = await type('KEPT=yes; echo "pid $$."\n', /pid \d+\./);
+    const before = await type(port, 'KEPT=yes; echo "pid $$."\n', /pid \d+\./);
     const [pid] = /pid \d+\./.exec(before)!;
     first.stop();
     expect(await first.exited).toBe(0);
@@ -157,7 +183,7 @@ it.skipIf(!BIN)(
     expect(first.output()).toContain(` sock=${socket} bin=${BIN}\n`);
     expect(first.output()).toContain('palmux: pty-host attached protocol=1 sessions=0\n');
     const second = await listening();
-    const after = await type('echo "$KEPT $$."\n', /yes \d+\./);
+    const after = await type(port, 'echo "$KEPT $$."\n', /yes \d+\./);
     expect(after).toContain(pid);
     expect(after).toContain(pid.replace('pid', 'yes'));
     expect(second.output()).toContain('palmux: pty-host attached protocol=1 sessions=1\n');
@@ -167,3 +193,46 @@ it.skipIf(!BIN)(
   },
   40_000,
 );
+
+it.skipIf(!BIN)(
+  'keeps its shells in the PTY host over a config directory its group may write to',
+  async () => {
+    const { port, dir } = await serverPlace();
+    // What a umask of 0002 makes, and the host refuses.
+    chmodSync(dir, 0o775);
+    const server = boot(port, dir, { PALMUX_PTY_HOST_BIN: BIN });
+    await vi.waitFor(() => expect(server.output()).toMatch(/pty-host attached|in-process/), 10_000);
+    expect(server.output()).toContain('palmux: pty-host attached protocol=1 sessions=0\n');
+    expect(statSync(dir).mode & 0o7777).toBe(0o755);
+    expect(server.output()).toContain(`palmux: removed group and other write access from ${dir}`);
+  },
+  20_000,
+);
+
+it('drops what a 1.4 server handed over: its terminals end, and no shell is given their screens', async () => {
+  const { port, dir } = await serverPlace();
+  const master = openSync('/dev/ptmx', 'r+');
+  const server = boot(port, dir, { PALMUX_HANDOFF: 'SCREENS' }, [master]);
+  closeSync(master);
+  await vi.waitFor(() => expect(server.output()).toContain('in-process'), 10_000);
+  const fds = `/proc/${server.pid}/fd`;
+  // Again when one was closed between the two reads.
+  await vi.waitFor(() => {
+    const open = readdirSync(fds).map((fd) => readlinkSync(join(fds, fd)));
+    expect(open.filter((path) => path.endsWith('ptmx'))).toEqual([]);
+  });
+  const screen = await type(port, 'echo "[${PALMUX_HANDOFF-none}]"\n', /\[(none|SCREENS)\]/);
+  expect(screen).toContain('[none]');
+}, 20_000);
+
+it('says that SIGUSR1 hands nothing over any more, and opens no debugger', async () => {
+  const { port, dir } = await serverPlace();
+  // A port of its own for the debugger, should one open.
+  const server = boot(port, dir, { NODE_OPTIONS: '--inspect-port=0' });
+  await vi.waitFor(() => expect(server.output()).toContain('in-process'), 10_000);
+  server.signal('SIGUSR1');
+  await vi.waitFor(() => expect(server.output()).toMatch(/SIGUSR1|Debugger/), 10_000);
+  expect(server.output()).toContain('palmux: SIGUSR1 ignored');
+  expect(server.output()).not.toContain('Debugger');
+  expect((await fetch(`http://127.0.0.1:${port}/ping`)).ok).toBe(true);
+}, 20_000);

@@ -5,7 +5,7 @@
 
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
-import { createShutdown, linkPtyHost, listen } from './boot';
+import { createShutdown, dropHandoff, linkPtyHost, listen } from './boot';
 import { connectPtyHost } from './pty-host-client';
 import { createServer, createSessionRegistry } from './server';
 import { createUpdater } from './self-update';
@@ -144,6 +144,12 @@ async function main(): Promise<void> {
   // The shells must not inherit it.
   const successor = process.env['PALMUX_SUCCESSOR'] === '1';
   delete process.env['PALMUX_SUCCESSOR'];
+  dropHandoff();
+  // Without a listener Node opens its debugger on it, and whoever still sends it wants a 1.4 server
+  // to hand its shells over.
+  process.on('SIGUSR1', () =>
+    console.log('palmux: SIGUSR1 ignored, the hand-over of shells was removed in 2.0'),
+  );
 
   const tabsStore = createTabsStore();
   const groupsStore = createGroupsStore();
