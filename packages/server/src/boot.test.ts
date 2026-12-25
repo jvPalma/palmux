@@ -134,15 +134,13 @@ it.skipIf(!BIN)(
       await vi.waitFor(() => expect(server.output()).toContain('palmux listening'), 10_000);
       return server;
     };
-    let nonce = '';
     /** Types `line` into terminal 0 and answers with its screen once `shown` is on it. */
     const type = async (line: string, shown: RegExp): Promise<string> => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?session=0&nonce=${nonce}`);
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?session=0&new=0a1b2c3d`);
       let screen = '';
       ws.on('message', (data, isBinary) => {
         if (isBinary) screen += String(data);
         else if (String(data).includes('"ready"')) ws.send(Buffer.from(line));
-        else nonce = /"nonce":"([^"]+)"/.exec(String(data))?.[1] ?? nonce;
       });
       await vi.waitFor(() => expect(screen).toMatch(shown), 10_000);
       ws.close();

@@ -23,7 +23,9 @@ describe('proxiedFrameUrl', () => {
     expect(proxiedFrameUrl('/artifacts/report.html')).toBe('/artifacts/report.html');
     expect(proxiedFrameUrl('http://localhost/')).toBe('http://localhost/');
     // A host that merely CONTAINS the word is not loopback.
-    expect(proxiedFrameUrl('https://localhost.evil.com:80/')).toBe('https://localhost.evil.com:80/');
+    expect(proxiedFrameUrl('https://localhost.evil.com:80/')).toBe(
+      'https://localhost.evil.com:80/',
+    );
   });
 
   it('rejects an out-of-range port rather than minting a bad route', () => {

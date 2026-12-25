@@ -214,22 +214,13 @@ export interface SpawnFailedMessage {
 }
 
 /**
- * Another tab, of any kind, has the id this pane was about to create a terminal under: two windows
- * picked the same free id. A close follows. Told apart from a lost connection because the pane must
- * not try again: by then the list names the other tab, and a terminal would be taken over. Sent on
- * the data socket.
- */
-export interface IdTakenMessage {
-  type: 'idTaken';
-}
-
-/**
- * The attach was accepted, and this is the terminal it is on (`TabMeta.nonce`). It is the first frame on
- * the data socket and goes out before the shell runs, so a pane that leaves or closes the tab right
- * after asking for a terminal still knows which one it made.
+ * The attach was accepted, and this is the terminal it is on (`TabMeta.nonce`) and its tab. It is the
+ * first frame on the data socket and goes out before the shell runs. A window that asked for a new
+ * terminal learns here where it is: the id it asked for can have been taken meanwhile.
  */
 export interface OpenedMessage {
   type: 'opened';
+  id: string;
   nonce: string;
 }
 
@@ -418,7 +409,6 @@ export type ServerMessage =
   | ExtraKeysMessage
   | ExitMessage
   | SpawnFailedMessage
-  | IdTakenMessage
   | OpenedMessage
   | DetachedMessage
   | DownloadMessage
@@ -819,11 +809,9 @@ export function parseServerMessage(data: string): ServerMessage | null {
       return typeof raw['error'] === 'string' && raw['error'] !== ''
         ? { type: 'spawnFailed', error: raw['error'].slice(0, SPAWN_ERROR_MAX) }
         : null;
-    case 'idTaken':
-      return { type: 'idTaken' };
     case 'opened':
-      return typeof raw['nonce'] === 'string' && raw['nonce'] !== ''
-        ? { type: 'opened', nonce: raw['nonce'] }
+      return isTabId(raw['id']) && isNonce(raw['nonce'])
+        ? { type: 'opened', id: raw['id'], nonce: raw['nonce'] }
         : null;
     case 'detached':
       return raw['moved'] === true ? { type: 'detached', moved: true } : { type: 'detached' };

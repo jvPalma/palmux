@@ -136,7 +136,9 @@ describe('Clear all comments', () => {
     await settle();
   };
   const deletes = () =>
-    vi.mocked(fetch).mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'DELETE');
+    vi
+      .mocked(fetch)
+      .mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'DELETE');
 
   it('asks naming the count and the project, then clears', async () => {
     statusEntries = [{ path: 'a.ts' }];
@@ -145,16 +147,17 @@ describe('Clear all comments', () => {
     vi.stubGlobal('confirm', confirm);
     await mount();
     await clear();
-    expect(confirm).toHaveBeenCalledWith(
-      'Delete all 2 comments in app? This cannot be undone.',
-    );
+    expect(confirm).toHaveBeenCalledWith('Delete all 2 comments in app? This cannot be undone.');
     expect(deletes()).toHaveLength(1);
   });
 
   it('clears nothing when cancelled', async () => {
     statusEntries = [{ path: 'a.ts' }];
     comments = [comment('c1', 'a.ts')];
-    vi.stubGlobal('confirm', vi.fn(() => false));
+    vi.stubGlobal(
+      'confirm',
+      vi.fn(() => false),
+    );
     await mount();
     await clear();
     expect(deletes()).toHaveLength(0);

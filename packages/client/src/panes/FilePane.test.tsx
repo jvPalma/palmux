@@ -178,7 +178,9 @@ describe('image files', () => {
     renderPane('/home/user/shot.png', { fileViewers: true });
     fireEvent.error(screen.getByTestId('file-pane-image').querySelector('img') as HTMLElement);
     expect(screen.getByTestId('file-pane-panel')).toBeTruthy();
-    expect(screen.getByTestId('file-pane-panel-reason').textContent).toBe('could not show this file here');
+    expect(screen.getByTestId('file-pane-panel-reason').textContent).toBe(
+      'could not show this file here',
+    );
     expect(screen.getByTestId('file-pane-download')).toBeTruthy();
   });
 
@@ -202,23 +204,34 @@ describe('pdf files', () => {
     expect(screen.queryByTestId('mock-editor')).toBeNull();
 
     rerender(<FilePane path="/docs/a.pdf" mode="read" onMode={() => {}} fileViewers shown />);
-    await waitFor(() => expect(screen.getByTestId('mock-pdf').getAttribute('data-path')).toBe('/docs/a.pdf'));
+    await waitFor(() =>
+      expect(screen.getByTestId('mock-pdf').getAttribute('data-path')).toBe('/docs/a.pdf'),
+    );
 
     // Hidden again, it stays: the document is kept, not reloaded on every tab switch.
-    rerender(<FilePane path="/docs/a.pdf" mode="read" onMode={() => {}} fileViewers shown={false} />);
+    rerender(
+      <FilePane path="/docs/a.pdf" mode="read" onMode={() => {}} fileViewers shown={false} />,
+    );
     expect(screen.getByTestId('mock-pdf')).toBeTruthy();
   });
 
   it('says the server needs a restart, offers no Download and makes no request without the capability', () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
-    for (const path of ['/docs/report.pdf', '/docs/report[1].pdf', '/clips/a.mp3', '/clips/a.mp4']) {
+    for (const path of [
+      '/docs/report.pdf',
+      '/docs/report[1].pdf',
+      '/clips/a.mp3',
+      '/clips/a.mp4',
+    ]) {
       const { unmount } = renderPane(path, { fileViewers: false });
       expect(screen.getByTestId('file-pane-panel-reason').textContent).toBe(
         'this needs a newer palmux server (restart it)',
       );
       expect(screen.queryByTestId('file-pane-download')).toBeNull();
-      expect(screen.getByTestId('file-pane-download-hint').textContent).toMatch(/Restart the palmux server/);
+      expect(screen.getByTestId('file-pane-download-hint').textContent).toMatch(
+        /Restart the palmux server/,
+      );
       expect(screen.queryByTestId('mock-pdf')).toBeNull();
       unmount();
     }
@@ -237,7 +250,9 @@ describe('pdf files', () => {
   it('says why a dismissed password prompt left no document', async () => {
     renderPane('/docs/a.pdf', { fileViewers: true });
     fireEvent.click(await screen.findByTestId('mock-pdf-password'));
-    expect(screen.getByTestId('file-pane-panel-reason').textContent).toBe('this PDF is password protected');
+    expect(screen.getByTestId('file-pane-panel-reason').textContent).toBe(
+      'this PDF is password protected',
+    );
   });
 
   // A preview tab moves through files: a failure belongs to the file it was reported for, and
@@ -290,7 +305,9 @@ describe('audio and video files', () => {
   it('shows the panel when the element cannot play the file', () => {
     renderPane('/clips/a.mp4', { fileViewers: true });
     fireEvent.error(screen.getByTestId('file-pane-video').querySelector('video') as HTMLElement);
-    expect(screen.getByTestId('file-pane-panel-reason').textContent).toBe('could not show this file here');
+    expect(screen.getByTestId('file-pane-panel-reason').textContent).toBe(
+      'could not show this file here',
+    );
   });
 });
 
@@ -314,7 +331,9 @@ describe('a file the editor cannot take', () => {
     renderPane('/work/a.bin', { fileViewers: true, onToast });
     fireEvent.click(screen.getByTestId('mock-unreadable'));
     fireEvent.click(screen.getByTestId('file-pane-download'));
-    await waitFor(() => expect(onToast).toHaveBeenCalledWith('Download failed — server unreachable'));
+    await waitFor(() =>
+      expect(onToast).toHaveBeenCalledWith('Download failed — server unreachable'),
+    );
   });
 
   it('gives the Download back and says so when the download itself throws', async () => {
@@ -501,6 +520,28 @@ describe('the formatted view of a markdown file', () => {
     loaded();
     fireEvent.click(await screen.findByTestId('mock-refuses'));
     expect(screen.getByTestId('mock-editor')).toBeTruthy();
+  });
+
+  it('asks again about a file the tab comes back to', async () => {
+    const { rerender } = render(pane());
+    loaded();
+    fireEvent.click(await screen.findByTestId('mock-refuses'));
+    expect(screen.getByTestId('mock-editor')).toBeTruthy();
+    // Corrected on disk while the tab shows another file.
+    rerender(pane({ path: '/docs/b.ts' }));
+    rerender(pane());
+    expect(screen.getByTestId('mock-editor-hidden')).toBeTruthy();
+    loaded();
+    fireEvent.click(await screen.findByTestId('mock-keeps'));
+    expect(screen.getByTestId('mock-editor-hidden')).toBeTruthy();
+    expect(screen.queryByTestId('file-pane-note')).toBeNull();
+    // Not corrected: in Edit with the note, as the first time.
+    rerender(pane({ path: '/docs/b.ts' }));
+    rerender(pane());
+    loaded();
+    fireEvent.click(await screen.findByTestId('mock-refuses'));
+    expect(screen.getByTestId('mock-editor')).toBeTruthy();
+    expect(screen.getByTestId('file-pane-note')).toBeTruthy();
   });
 
   it('keeps the view somebody chose when the file turns out to be one it would change', async () => {
@@ -736,7 +777,10 @@ describe('a viewer follows its file on disk', () => {
     // Nothing is drawn before the version it would draw is known.
     expect(img()?.getAttribute('src')).toBeNull();
     await tick(0);
-    expect(fetchMock).toHaveBeenCalledWith(IMG, { method: 'HEAD', signal: expect.any(AbortSignal) });
+    expect(fetchMock).toHaveBeenCalledWith(IMG, {
+      method: 'HEAD',
+      signal: expect.any(AbortSignal),
+    });
     expect(img()?.getAttribute('src')).toBe(`${IMG}&v=%22v1%22`);
     await tick(2000);
     expect(img()?.getAttribute('src')).toBe(`${IMG}&v=%22v1%22`);
@@ -801,7 +845,10 @@ describe('a viewer follows its file on disk', () => {
     renderPane('/docs/a.pdf', { fileViewers: true, fileEtags: true });
     expect(screen.queryByTestId('mock-pdf')).toBeNull();
     await tick(100); // the viewer is a lazy chunk, and fake time does not move by itself
-    expect(fetchMock).toHaveBeenCalledWith('/file-raw?path=%2Fdocs%2Fa.pdf', { method: 'HEAD', signal: expect.any(AbortSignal) });
+    expect(fetchMock).toHaveBeenCalledWith('/file-raw?path=%2Fdocs%2Fa.pdf', {
+      method: 'HEAD',
+      signal: expect.any(AbortSignal),
+    });
     expect(pdfMounts).toHaveBeenCalled();
     expect(screen.getByTestId('mock-pdf').dataset['version']).toBe('"v1"');
     etag = '"v2"';

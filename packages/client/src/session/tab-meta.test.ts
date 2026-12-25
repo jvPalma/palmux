@@ -63,7 +63,11 @@ describe('displayTitle', () => {
   describe('review tabs', () => {
     it('names a single-file review after the file and the group', () => {
       expect(
-        displayTitle({ id: '4', kind: 'review', url: fileReviewUrl('changes', '/work/p', 'src/a.ts') }),
+        displayTitle({
+          id: '4',
+          kind: 'review',
+          url: fileReviewUrl('changes', '/work/p', 'src/a.ts'),
+        }),
       ).toBe('a.ts (Changes)');
       expect(
         displayTitle({ id: '4', kind: 'review', url: fileReviewUrl('staged', '/work/p', 'b.md') }),
@@ -185,7 +189,8 @@ describe('palette', () => {
       ];
       const [max, min] = [Math.max(r, g, b), Math.min(r, g, b)];
       const d = max - min;
-      const h = max === r ? (g - b) / d + (g < b ? 6 : 0) : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+      const h =
+        max === r ? (g - b) / d + (g < b ? 6 : 0) : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
       return h * 60;
     };
     for (const p of COLOR_PROFILES) {

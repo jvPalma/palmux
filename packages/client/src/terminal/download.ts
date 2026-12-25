@@ -80,7 +80,9 @@ export async function downloadLiteral(path: string): Promise<string | null> {
   if (!res.ok) {
     // The route's own refusals are JSON `{ error }`.
     const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
-    return typeof body?.error === 'string' ? `Download failed — ${body.error}` : `Download failed (${res.status})`;
+    return typeof body?.error === 'string'
+      ? `Download failed — ${body.error}`
+      : `Download failed (${res.status})`;
   }
   // Unmarked, the answer is not the route's: an app shell, or something between the two rewrote
   // it. A restart is advised only from the missing `fileViewers` capability, which the pane reads

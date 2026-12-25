@@ -831,7 +831,9 @@ describe('tab registry — preview tabs', () => {
     expect(rev(reg, ed)).toMatchObject({ preview: true });
     expect(rev(reg, rv)).toMatchObject({ preview: true });
     for (const id of [note, web, md]) expect(rev(reg, id)).not.toHaveProperty('preview');
-    expect(rev(reg, reg.createTab({ kind: 'editor', url: '/a/c.ts' })!)).not.toHaveProperty('preview');
+    expect(rev(reg, reg.createTab({ kind: 'editor', url: '/a/c.ts' })!)).not.toHaveProperty(
+      'preview',
+    );
   });
 
   it('updateTab pins one way; link-following keeps working on a pinned editor', () => {
@@ -1442,20 +1444,15 @@ describe('tab registry — spawn over a PTY host', () => {
   });
 
   it('keeps the command a terminal was made with until a shell of it runs', async () => {
-    fakeClock();
     const restore = memoryRestoreStore();
     const host = fakeHost();
     const registry = over(host.client, { restore });
-    const { key: old } = await openStarted(registry, host, '0');
-    registry.kill('0');
     const opening = registry.open('0', { command: 'tmux attach' });
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(await opening).toEqual({ error: 'the previous shell is still closing' });
-    host.exit(old);
-    await settle();
+    const key = genOf(host);
+    host.failed(key, 'no such shell');
+    expect(await opening).toEqual({ error: 'no such shell' });
     void registry.open('0');
-    const key = genOf(host, 1);
-    expect(host.requests[1]?.restoreCommand).toBe('tmux attach');
+    expect([genOf(host, 1), host.requests[1]?.restoreCommand]).toEqual([key, 'tmux attach']);
     // The connection is lost before the answer, and the next host never heard of it.
     registry.suspend();
     const next = fakeHost();
@@ -1473,32 +1470,55 @@ describe('tab registry — spawn over a PTY host', () => {
     expect([genOf(last), last.requests[0]?.restoreCommand]).toEqual([key, 'htop']);
   });
 
-  it('keeps that command for the next server as well, until a shell has run', async () => {
+  it('keeps a terminal that has nothing but that command for the next server, until a shell has run', async () => {
+    const tabs = memoryTabsStore();
+    const first = fakeHost();
+    const opening = over(first.client, { tabs }).open('0', { command: 'tmux attach' });
+    const key = genOf(first);
+    first.failed(key, 'no such shell');
+    await opening;
+
+    const second = fakeHost();
+    const registry = over(second.client, { tabs });
+    expect(registry.tabs()).toEqual([{ id: '0', kind: 'terminal', nonce: key.gen }]);
+    void registry.open('0');
+    expect([genOf(second), second.requests[0]?.restoreCommand]).toEqual([key, 'tmux attach']);
+    second.started(key);
+    await settle();
+
+    expect(over(fakeHost().client, { tabs }).tabs()).toEqual([]);
+  });
+
+  // A server that is killed writes nothing on its way out: what the debounce holds is lost with it.
+  it('leaves nothing of it on disk once it is closed, with no host as well', async () => {
+    fakeClock();
     const dir = scratch();
-    /** A server of its own in `dir`, asked for the shell of terminal 0. */
-    const serverIn = (command?: string) => {
-      const stores = filesIn(dir);
-      const host = fakeHost();
-      const registry = over(host.client, stores);
-      const opening = registry.open('0', command ? { command } : undefined);
-      return { stores, host, registry, opening, typed: host.requests[0]!.restoreCommand };
-    };
-    const first = serverIn('tmux attach');
-    const key = genOf(first.host);
-    first.host.failed(key, 'no such shell');
-    await first.opening;
-    first.registry.updateTab('0', { name: 'work' });
-    first.stores.tabs.flush();
+    const registry = over(localPtyHost(), { ...filesIn(dir), config: { shell: '/no/such/shell' } });
+    expect(await registry.open('0', { command: 'tmux attach' })).toHaveProperty('error');
+    expect(filesIn(dir).tabs.load()).toHaveLength(1);
+    registry.kill('0');
+    expect(filesIn(dir).tabs.load()).toEqual([]);
+  });
 
-    const second = serverIn();
-    expect([genOf(second.host), second.typed]).toEqual([key, 'tmux attach']);
-    second.host.started(key);
-    await second.opening;
-    second.stores.tabs.flush();
-    expect(tabsIn(dir)).toEqual([terminal('0', key.gen, { name: 'work' })]);
+  it('has that command on disk as the terminal is made, and no longer once a shell has started', async () => {
+    fakeClock();
+    const dir = scratch();
+    const onDisk = () => filesIn(dir).tabs.load();
+    const serverOver = (host: PtyHostClient) => over(host, filesIn(dir));
+    const host = fakeHost();
+    void serverOver(host.client).open('0', { command: 'tmux attach' });
+    const key = genOf(host);
+    expect(onDisk()).toEqual([terminal('0', key.gen, { command: 'tmux attach' })]);
+    // It died before it heard of the start, which the next one learns from the host.
+    void serverOver(fakeHost([key]).client);
+    expect(onDisk()).toEqual([terminal('0', key.gen)]);
 
-    const third = serverIn();
-    expect([genOf(third.host), third.typed]).toEqual([key, undefined]);
+    const other = fakeHost([key]);
+    void serverOver(other.client).open('1', { command: 'tmux attach' });
+    const second = genOf(other);
+    other.started(second);
+    await settle();
+    expect(onDisk()).toEqual([terminal('0', key.gen), terminal('1', second.gen)]);
   });
 
   it('types what the last shell of a terminal ran, where the tab was not saved since', () => {
@@ -2080,8 +2100,7 @@ describe('tab registry — closing over a PTY host', () => {
     expect(registry.createTab({ kind: 'dashboard' })).toBe('0');
   });
 
-  it('a new terminal on the id waits for the old shell, whose late exit leaves it alone', async () => {
-    fakeClock();
+  it('the exit of an old shell, told late, leaves the new terminal on its id alone', async () => {
     const restore = memoryRestoreStore();
     const hints = createHintStore(scratch());
     const host = fakeHost();
@@ -2092,16 +2111,9 @@ describe('tab registry — closing over a PTY host', () => {
     await first;
     const old = genOf(host);
     registry.kill('0');
-    const opening = registry.open('0');
-    await vi.advanceTimersByTimeAsync(4900);
-    expect(host.requests).toHaveLength(1);
-    expect(registry.ids()).toEqual(['0']);
     host.exit(old);
     await settle();
-    expect(host.sent.slice(-2)).toEqual([
-      `forget 0/${old.gen}`,
-      `spawn 0/${host.requests[1]!.gen}`,
-    ]);
+    const opening = registry.open('0');
     host.started(genOf(host, 1), newShell.pid);
     await opening;
     writeFileSync(hintFile(hints, newShell.tty), 'tmux a');
@@ -2111,55 +2123,6 @@ describe('tab registry — closing over a PTY host', () => {
     expect(registry.ids()).toEqual(['0']);
     expect(restore.load('0')).toMatchObject({ gen: host.requests[1]!.gen });
     expect(hints.read(newShell.tty)).not.toBeNull();
-  });
-
-  it('gives up on an id whose shell has not ended after 5 s, and keeps the new tab', async () => {
-    fakeClock();
-    const host = fakeHost();
-    const registry = over(host.client);
-    const { key } = await openStarted(registry, host, '0');
-    registry.kill('0');
-    const opening = registry.open('0');
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(await opening).toEqual({ error: 'the previous shell is still closing' });
-    expect(host.requests).toHaveLength(1);
-    host.exit(key);
-    await settle();
-    expect(registry.ids()).toEqual(['0']);
-    await openStarted(registry, host, '0'); // Reconnect
-  });
-
-  it('leaves the wait for a closing shell to the next inventory when the connection is lost', async () => {
-    fakeClock();
-    const host = fakeHost();
-    const registry = over(host.client);
-    const { key } = await openStarted(registry, host, '0');
-    registry.kill('0');
-    const answered = vi.fn();
-    void registry.open('0').then(answered);
-    registry.suspend();
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(answered).not.toHaveBeenCalled();
-    const again = fakeHost([{ ...key, closing: true }]);
-    registry.adopt(again.client);
-    const opening = registry.open('0');
-    again.exit(key);
-    await settle();
-    again.started(genOf(again));
-    expect(await opening).toHaveProperty('pty');
-  });
-
-  it('does not start a shell for a tab that was closed while it waited', async () => {
-    const host = fakeHost();
-    const registry = over(host.client);
-    const { key } = await openStarted(registry, host, '0');
-    registry.kill('0');
-    const opening = registry.open('0');
-    registry.kill('0');
-    host.exit(key);
-    expect(await opening).toEqual({ error: 'the terminal was closed' });
-    expect(host.requests).toHaveLength(1);
-    expect(registry.ids()).toEqual([]);
   });
 
   it.each([
@@ -2185,73 +2148,6 @@ describe('tab registry — closing over a PTY host', () => {
     expect(tabs.snapshot()).toEqual([{ id: '1', kind: 'dashboard' }]);
   });
 
-  it.each([
-    ['whose close never arrived', false],
-    ['that is still closing', true],
-  ])(
-    'a server that dies with the id reopened keeps the new tab beside a shell %s',
-    async (_name, closing) => {
-      const dir = scratch();
-      const stores = filesIn(dir);
-      const host = fakeHost();
-      const registry = over(host.client, stores);
-      const { key } = await openStarted(registry, host, '0');
-      registry.createTab({ kind: 'dashboard' });
-      registry.kill('0');
-      void registry.open('0');
-      registry.updateTab('0', { name: 'new', color: 'red' });
-      registry.reorder(['0', '1']);
-      expect(stores.tabs.flush()).toBe(true);
-      // 1.4 reads the first record of an id and no field it does not know: the old shell's.
-      const other = { id: '1', kind: 'dashboard' };
-      expect(tabsIn(dir)).toMatchObject([
-        { id: '0', kind: 'terminal', gen: key.gen, closing: true },
-        other,
-      ]);
-
-      const again = fakeHost([{ ...key, closing }]);
-      const next = over(again.client, filesIn(dir));
-      expect(again.sent).toEqual(closing ? [] : [`close 0/${key.gen}`]);
-      const renamed = { id: '0', kind: 'terminal', name: 'new', color: 'red' };
-      const { nonce } = next.tabs()[0]!;
-      expect(next.tabs()).toEqual([{ ...renamed, nonce }, other]);
-      const opening = next.open('0');
-      await settle();
-      expect(again.requests).toEqual([]);
-      again.exit(key);
-      await settle();
-      again.started(genOf(again));
-      expect(await opening).toHaveProperty('pty');
-      expect(next.tabs()).toEqual([{ ...renamed, nonce }, other]);
-      expect(genOf(again).gen).toBe(nonce);
-      expect(nonce).not.toBe(key.gen);
-      expect(filesIn(dir).tabs.load()).toEqual([{ ...renamed, gen: genOf(again).gen }, other]);
-    },
-  );
-
-  it.each([
-    ['is still closing', [{ id: '0', gen: GEN_A, closing: true }]],
-    ['ended meanwhile', [{ id: '0', gen: GEN_A, exit: { exitCode: 0, signal: null } }]],
-    ['is gone', []],
-  ])('keeps a reopened tab that has only its id when the old shell %s', (_name, listed) => {
-    const tabs = memoryTabsStore([
-      { ...terminal('0', GEN_A, { closing: true }), next: terminal('0', GEN_B) },
-    ]);
-    const registry = over(fakeHost(listed).client, { tabs });
-    expect(registry.tabs()).toEqual([{ id: '0', kind: 'terminal', nonce: GEN_B }]);
-  });
-
-  it('gives a reopened tab its id at once when the next inventory has no old shell', async () => {
-    const tabs = memoryTabsStore([
-      { ...terminal('0', GEN_A, { closing: true }), next: terminal('0', GEN_B, { name: 'new' }) },
-    ]);
-    const host = fakeHost();
-    const registry = over(host.client, { tabs });
-    expect(tabs.snapshot()).toEqual([terminal('0', GEN_B, { name: 'new' })]);
-    const { key } = await openStarted(registry, host, '0');
-    expect(key).toEqual({ id: '0', gen: GEN_B });
-  });
-
   it('has the close on disk before the tab leaves the list', async () => {
     const dir = scratch();
     const host = fakeHost();
@@ -2267,22 +2163,6 @@ describe('tab registry — closing over a PTY host', () => {
     registry.kill('0');
     const closing = [terminal('0', key.gen, { closing: true })];
     expect(seen).toEqual([closing, closing]);
-  });
-
-  it('has the close of a tab that waits for its id on disk before the tab leaves the list', async () => {
-    const dir = scratch();
-    const stores = filesIn(dir);
-    const host = fakeHost();
-    const registry = over(host.client, stores);
-    const { key } = await openStarted(registry, host, '0');
-    registry.kill('0');
-    void registry.open('0');
-    expect(stores.tabs.flush()).toBe(true);
-    expect(tabsIn(dir)).toMatchObject([{ gen: key.gen, closing: true, next: { id: '0' } }]);
-    const seen: unknown[] = [];
-    registry.onListChanged(() => seen.push(tabsIn(dir)));
-    registry.kill('0');
-    expect(seen).toEqual([[terminal('0', key.gen, { closing: true })]]);
   });
 
   it('closes a tab whose close could not be saved, and saves it once that works', async () => {
@@ -2888,7 +2768,7 @@ describe('sockets over a PTY host', () => {
   const dial = async (port: number, query: string) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?${query}`);
     const heard: string[] = [];
-    const names: string[] = [];
+    const keys: SessionKey[] = [];
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
         heard.push(`data ${String(data)}`);
@@ -2896,7 +2776,7 @@ describe('sockets over a PTY host', () => {
       }
       const message = JSON.parse(String(data)) as ServerMessage;
       heard.push(message.type);
-      if (message.type === 'opened') names.push(message.nonce);
+      if (message.type === 'opened') keys.push({ id: message.id, gen: message.nonce });
     });
     ws.on('close', (code) => heard.push(`closed ${code}`));
     await new Promise((done) => ws.once('open', done));
@@ -2915,11 +2795,12 @@ describe('sockets over a PTY host', () => {
     };
     const has = (line: string) => until(() => heard.includes(line));
     /** The terminal the server said it is on. */
-    const named = async () => {
+    const key = async () => {
       await has('opened');
-      return names[0]!;
+      return keys[0]!;
     };
-    return { ws, heard, send, settled, read, has, named };
+    const named = async () => (await key()).gen;
+    return { ws, heard, send, settled, read, has, key, named };
   };
 
   it('a control socket hears nothing before the reconcile, and then its handshake first', async () => {
@@ -2954,9 +2835,82 @@ describe('sockets over a PTY host', () => {
     expect(registry.ids()).toEqual([]);
   });
 
+  // Its first answer was lost, and another window attaches before or after it asks again.
+  it.each([
+    ['before', 'rm x', false],
+    ['after', '\rrm x', true],
+  ])(
+    'lets only the pane that has a terminal type while it starts, when another took it %s it was asked for once more',
+    async (_when, written, isFirst) => {
+      const host = fakeHost();
+      const port = await serve(over(host.client));
+      const query = `session=0&new=${GEN_B}&client=one`;
+      const lost = await dial(port, query);
+      await lost.has('opened');
+      lost.ws.close();
+      await lost.has('closed 1005');
+      const attach = async (asked: string) => {
+        const pane = await dial(port, asked);
+        await pane.has('opened');
+        return pane;
+      };
+      const askAgain = async () => {
+        const pane = await attach(query);
+        pane.ws.send(Buffer.from('\r'));
+        return pane;
+      };
+      const early = isFirst ? await askAgain() : null;
+      await early?.settled();
+      const other = await attach(`session=0&nonce=${GEN_B}&client=two`);
+      other.ws.send(Buffer.from('rm '));
+      await other.settled();
+      const again = early ?? (await askAgain());
+      await again.has('detached');
+      other.ws.send(Buffer.from('x'));
+      await other.settled();
+      host.started({ id: '0', gen: GEN_B });
+      await other.has('snapshot');
+      expect(other.heard).not.toContain('detached');
+      expect(host.sent.filter((line) => line.startsWith('write'))).toEqual([
+        `write 0/${GEN_B} ${written}`,
+      ]);
+    },
+  );
+
+  it('types what a pane sent for a terminal it asked for once more, and left before the shell ran', async () => {
+    const host = fakeHost();
+    const port = await serve(over(host.client));
+    const query = `session=0&new=${GEN_B}&client=one`;
+    const lost = await dial(port, query);
+    await lost.has('opened');
+    lost.ws.close();
+    const again = await dial(port, query);
+    await again.has('opened');
+    again.ws.send(Buffer.from('ls\r'));
+    await again.settled();
+    again.ws.close();
+    await again.has('closed 1005');
+    host.started({ id: '0', gen: GEN_B });
+    await until(() => host.sent.length > 1);
+    expect(host.sent[1]).toBe(`write 0/${GEN_B} ls\r`);
+  });
+
+  it('closes the one of two terminals with one name that the window means', async () => {
+    const tabs = memoryTabsStore([
+      terminal('0', GEN_A, { name: 'x' }),
+      terminal('1', GEN_A, { name: 'y' }),
+    ]);
+    const registry = over(fakeHost().client, { tabs });
+    const control = await dial(await serve(registry), 'control=1');
+    await control.has('sessions');
+    control.send({ type: 'kill', id: '1', nonce: GEN_A });
+    await control.settled();
+    expect(registry.ids()).toEqual(['0']);
+  });
+
   it('opens nothing for a browser that left while its attach waited', async () => {
     const registry = over(null, { tabs: saved() });
-    const pane = await dial(await serve(registry), 'session=5&nonce=&tmux=build');
+    const pane = await dial(await serve(registry), `session=5&new=${GEN_B}&tmux=build`);
     await pane.read();
     pane.ws.close();
     await pane.has('closed 1005');
@@ -3018,7 +2972,7 @@ describe('sockets over a PTY host', () => {
       const registry = over(null, { tabs });
       const port = await serve(registry);
       const own = await dial(port, OWN);
-      const refused = await dial(port, 'session=0&nonce=');
+      const refused = await dial(port, `session=0&nonce=${GEN_B}`);
       const editor = await dial(port, 'session=1');
       const panes = [own, refused, editor];
       for (const pane of panes) pane.send({ type: 'ping' });
@@ -3027,7 +2981,7 @@ describe('sockets over a PTY host', () => {
       registry.adopt(fakeHost([KEY]).client);
       await Promise.all([own.has('snapshot'), refused.has('closed 1005'), editor.has('sessions')]);
       expect(own.heard.slice(0, 3)).toEqual(['opened', 'pong', 'ready']);
-      expect(refused.heard).toEqual(['idTaken', 'closed 1005']);
+      expect(refused.heard).toEqual(['exit', 'closed 1005']);
       expect(editor.heard.slice(0, 2)).toEqual(['pong', 'ready']);
     });
 
@@ -3035,7 +2989,7 @@ describe('sockets over a PTY host', () => {
       const host = fakeHost();
       const registry = over(host.client);
       const port = await serve(registry);
-      const pane = await dial(port, 'session=0&nonce=');
+      const pane = await dial(port, `session=0&new=${GEN_B}`);
       const gen = await pane.named();
       expect([pane.heard, genOf(host)]).toEqual([['opened'], { id: '0', gen }]);
       const again = await dial(port, `session=0&nonce=${gen}`);
@@ -3063,29 +3017,114 @@ describe('sockets over a PTY host', () => {
       }
     });
 
-    it.each(['starts', 'fails to start', 'is still waited for'])(
-      'and only that it is gone where another has its id by the time its shell %s',
+    it.each(['starts', 'fails to start'])(
+      'and only that it is gone where it was closed by the time its shell %s',
       async (how) => {
-        const waits = how === 'is still waited for';
-        const host = fakeHost(waits ? [KEY] : []);
-        const registry = over(host.client, waits ? { tabs: saved() } : {});
+        const host = fakeHost();
+        const registry = over(host.client);
         const port = await serve(registry);
-        if (waits) registry.kill('0');
-        const pane = await dial(port, 'session=0&nonce=');
-        const gone = { id: '0', gen: await pane.named() };
+        const pane = await dial(port, `session=0&new=${GEN_A}`);
+        const gone = await pane.key();
         registry.kill('0');
-        const other = await dial(port, 'session=0&nonce=');
-        const next = await other.named();
-        expect(next).not.toBe(gone.gen);
+        const other = await dial(port, `session=0&new=${GEN_B}`);
+        const next = await other.key();
         if (how === 'starts') host.started(gone);
-        else if (how === 'fails to start') host.failed(gone, 'no such shell');
-        else host.exit(KEY);
+        else host.failed(gone, 'no such shell');
         await pane.has('closed 1005');
         expect(pane.heard).toEqual(['opened', 'exit', 'closed 1005']);
         expect(other.heard).toEqual(['opened']);
-        expect(registry.tabs()).toMatchObject([{ id: '0', nonce: next }]);
+        expect(registry.tabs()).toMatchObject([{ id: next.id, nonce: GEN_B }]);
       },
     );
+  });
+
+  // The window names the terminal it asks for, and only wishes for an id.
+  describe('for a pane that creates a terminal', () => {
+    const NEW = `new=${GEN_B}`;
+
+    it('makes it under the id it asks for, once, however often it asks', async () => {
+      const host = fakeHost();
+      const registry = over(host.client);
+      const port = await serve(registry);
+      const pane = await dial(port, `session=3&client=one&${NEW}`);
+      expect(await pane.key()).toEqual({ id: '3', gen: GEN_B });
+      // The answer was lost with the connection, and the id it wishes for says nothing by now.
+      const again = await dial(port, `session=0&client=one&${NEW}`);
+      expect(await again.key()).toEqual({ id: '3', gen: GEN_B });
+      again.ws.send(Buffer.from('ls\r'));
+      await again.settled();
+      host.started({ id: '3', gen: GEN_B });
+      await again.has('snapshot');
+      await until(() => host.sent.length > 1);
+      expect(host.sent).toEqual([`spawn 3/${GEN_B}`, `write 3/${GEN_B} ls\r`]);
+      expect(registry.tabs()).toEqual([{ id: '3', kind: 'terminal', nonce: GEN_B }]);
+    });
+
+    it.each<[string, PersistedTab]>([
+      ['a dormant terminal', terminal('0', GEN_A, { name: 'x' })],
+      ['a tab that is no terminal', { id: '0', kind: 'editor' }],
+    ])('makes it under the lowest free id where %s has the one it asks for', async (_what, tab) => {
+      const host = fakeHost();
+      const registry = over(host.client, {
+        tabs: memoryTabsStore([tab, { id: '2', kind: 'editor' }]),
+      });
+      const pane = await dial(await serve(registry), `session=0&${NEW}`);
+      expect(await pane.key()).toEqual({ id: '1', gen: GEN_B });
+      expect(host.sent).toEqual([`spawn 1/${GEN_B}`]);
+      expect(registry.ids()).toEqual(['0', '2', '1']);
+    });
+
+    it('makes it at once under another id while a closed shell still has the one it asks for', async () => {
+      const host = fakeHost([KEY]);
+      const registry = over(host.client, { tabs: saved() });
+      const port = await serve(registry);
+      registry.kill('0');
+      const pane = await dial(port, `session=0&${NEW}`);
+      expect(await pane.key()).toEqual({ id: '1', gen: GEN_B });
+      expect(host.sent.at(-1)).toBe(`spawn 1/${GEN_B}`);
+    });
+
+    it.each(['was closed', 'has ended'])(
+      'makes it no second time where it %s before the pane heard of it',
+      async (how) => {
+        const host = fakeHost();
+        const registry = over(host.client);
+        const port = await serve(registry);
+        const first = await dial(port, `session=0&${NEW}`);
+        await first.key();
+        host.started({ id: '0', gen: GEN_B });
+        await first.has('snapshot');
+        if (how === 'was closed') registry.kill('0');
+        host.exit({ id: '0', gen: GEN_B });
+        await settle();
+        const late = await dial(port, `session=0&${NEW}`);
+        await late.has('closed 1005');
+        expect(late.heard).toEqual(['exit', 'closed 1005']);
+        expect(registry.ids()).toEqual([]);
+        expect(host.requests).toHaveLength(1);
+      },
+    );
+
+    // The list of gone names is shorter than the host's memory of an ended shell.
+    it('makes it no second time after a thousand others have gone, either', async () => {
+      const host = fakeHost();
+      const registry = over(host.client);
+      const key = { id: registry.place(GEN_B, '0')!, gen: GEN_B };
+      registry.get('0', { gen: GEN_B });
+      host.started(key);
+      host.exit(key);
+      await settle();
+      for (let i = 0; i < 1001; i++) registry.kill(registry.createTab({ kind: 'terminal' })!);
+      expect(registry.place(GEN_B, '0')).toBeUndefined();
+    });
+
+    it('makes none for a name that is no gen', async () => {
+      const registry = over(fakeHost().client);
+      const pane = await dial(await serve(registry), 'session=0&new=ABC');
+      await pane.has('closed 1005');
+      expect(pane.heard).toEqual(['exit', 'closed 1005']);
+      expect(registry.ids()).toEqual([]);
+    });
   });
 
   describe('the tmux session a terminal is made in', () => {
@@ -3096,7 +3135,7 @@ describe('sockets over a PTY host', () => {
     it('is entered by the first shell that starts, though only the first attach names it', async () => {
       const host = fakeHost();
       const port = await serve(over(host.client));
-      const pane = await dial(port, 'session=0&nonce=&tmux=build');
+      const pane = await dial(port, `session=0&new=${GEN_B}&tmux=build`);
       const key = { id: '0', gen: await pane.named() };
       host.failed(key, 'no such shell');
       await pane.has('spawnFailed');
@@ -3121,7 +3160,7 @@ describe('sockets over a PTY host', () => {
       const host = fakeHost();
       const registry = over(host.client, { restore });
       const port = await serve(registry);
-      const pane = await dial(port, 'session=0&nonce=&tmux=build');
+      const pane = await dial(port, `session=0&new=${GEN_B}&tmux=build`);
       const gen = await pane.named();
       pane.ws.close();
       await pane.has('closed 1005');
@@ -3133,14 +3172,6 @@ describe('sockets over a PTY host', () => {
       await (await dial(port, `session=0&nonce=${gen}&tmux=build`)).named();
       expect(typedInto(next)).toEqual([`${gen} htop`]);
     });
-  });
-
-  it('starts no shell for a pane that creates a terminal under the id of a dormant one', async () => {
-    const host = fakeHost();
-    const pane = await dial(await serve(over(host.client, { tabs: saved() })), 'session=0&nonce=');
-    await until(() => pane.heard.some((line) => line.startsWith('closed')));
-    expect(pane.heard).toEqual(['idTaken', 'closed 1005']);
-    expect(host.sent).toEqual([]);
   });
 
   // A window from before 2.0. It cannot say that the id is still its own terminal's.
@@ -3247,7 +3278,7 @@ describe('sockets over a PTY host', () => {
       await Promise.all([asking.has('sessions'), other.has('sessions')]);
       other.send({ type: 'kill', id: '0' });
       await other.settled();
-      const pane = await dial(port, 'session=0&nonce=');
+      const pane = await dial(port, `session=0&new=${GEN_B}`);
       await until(() => host.requests.length === 1);
       host.started(genOf(host));
       await pane.has('snapshot');
@@ -3291,25 +3322,6 @@ describe('sockets over a PTY host', () => {
       ]);
     });
 
-    it('waits for the closed shell that still has the id, and goes to the new one', async () => {
-      const host = fakeHost([KEY]);
-      const registry = over(host.client, { tabs: saved() });
-      const port = await serve(registry);
-      registry.kill('0');
-      const pane = await dial(port, 'session=0&nonce=');
-      pane.ws.send(Buffer.from('make\r'));
-      await pane.settled();
-      expect(host.requests).toEqual([]);
-      host.exit(KEY);
-      await until(() => host.requests.length === 1);
-      const next = genOf(host);
-      host.started(next);
-      await pane.has('snapshot');
-      expect(host.sent.filter((line) => line.startsWith('write'))).toEqual([
-        `write 0/${next.gen} make\r`,
-      ]);
-    });
-
     it('is dropped when the shell does not start, and Reconnect types nothing of it', async () => {
       const { host, port, pane, type, written } = await starting();
       type('rm -r build\r');
@@ -3342,65 +3354,23 @@ describe('sockets over a PTY host', () => {
       expect(written()).toHaveLength(1);
     });
 
-    it('waits for the closed shell that still has the id after its pane left, too', async () => {
-      const host = fakeHost([KEY]);
-      const registry = over(host.client, { tabs: saved() });
-      const port = await serve(registry);
-      registry.kill('0');
-      const pane = await dial(port, 'session=0&nonce=');
-      pane.ws.send(Buffer.from('make\r'));
-      await leave(pane);
-      host.exit(KEY);
-      await until(() => host.requests.length === 1);
-      const next = genOf(host);
-      host.started(next);
-      await settle();
-      expect(host.sent.filter((line) => line.startsWith('write'))).toEqual([
-        `write 0/${next.gen} make\r`,
-      ]);
-    });
-
     it('keeps its order over the panes that sent it', async () => {
       const { host, port, pane, type, written } = await starting();
       type('ma');
       await leave(pane);
-      const [second, third] = [await dial(port, OWN), await dial(port, OWN)];
-      for (const [from, input] of [
-        [third, 'k'],
-        [second, 'e'],
-        [third, '\r'],
-      ] as const) {
-        from.ws.send(Buffer.from(input));
-        await from.settled();
-      }
+      const second = await dial(port, OWN);
+      second.ws.send(Buffer.from('k'));
+      await second.settled();
+      // It takes the terminal over, as it would with a shell that runs.
+      const third = await dial(port, OWN);
+      await second.has('detached');
+      third.ws.send(Buffer.from('e\r'));
+      await third.settled();
       host.started(KEY);
       await third.has('snapshot');
       third.ws.send(Buffer.from('x'));
       await third.settled();
       expect(written()).toEqual([`write 0/${GEN_A} make\r`, `write 0/${GEN_A} x`]);
-    });
-
-    it('is joined by what the pane types that comes back while the new terminal is made', async () => {
-      const host = fakeHost([KEY]);
-      const registry = over(host.client, { tabs: saved() });
-      const port = await serve(registry);
-      registry.kill('0');
-      const pane = await dial(port, 'session=0&nonce=');
-      const key = { id: '0', gen: await pane.named() };
-      pane.ws.send(Buffer.from('ma'));
-      await leave(pane);
-      const again = await dial(port, `session=0&nonce=${key.gen}`);
-      again.ws.send(Buffer.from('ke'));
-      await again.settled();
-      host.exit(KEY);
-      await until(() => host.requests.length === 1);
-      again.ws.send(Buffer.from('\r'));
-      await again.settled();
-      host.started(key);
-      await again.has('snapshot');
-      expect(host.sent.filter((line) => line.startsWith('write'))).toEqual([
-        `write 0/${key.gen} make\r`,
-      ]);
     });
 
     it.each(['shows it', 'left'])(
@@ -3411,16 +3381,15 @@ describe('sockets over a PTY host', () => {
         if (where === 'left') await leave(pane);
         else await pane.settled();
         registry.kill('0');
-        const other = await dial(port, 'session=0&nonce=');
+        const other = await dial(port, `session=0&new=${GEN_B}`);
         other.ws.send(Buffer.from('ls\r'));
         await other.settled();
         host.started(KEY);
         host.exit(KEY);
-        await until(() => host.requests.length === 2);
         const next = genOf(host, 1);
         host.started(next);
         await other.has('snapshot');
-        expect(written()).toEqual([`write 0/${next.gen} ls\r`]);
+        expect(written()).toEqual([`write ${next.id}/${next.gen} ls\r`]);
       },
     );
 

@@ -2477,7 +2477,9 @@ describe('Markdown font size row', () => {
     expect(input()).toHaveValue(17);
     act(() => {
       localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, '19');
-      window.dispatchEvent(new StorageEvent('storage', { key: MARKDOWN_FONT_SIZE_KEY, newValue: '19' }));
+      window.dispatchEvent(
+        new StorageEvent('storage', { key: MARKDOWN_FONT_SIZE_KEY, newValue: '19' }),
+      );
     });
     expect(input()).toHaveValue(19);
   });
@@ -2500,7 +2502,12 @@ describe('Markdown font size row', () => {
 
   it('leaves the terminal and code sizes to their own rows', () => {
     const onChange = vi.fn();
-    render(<SettingsFields settings={{ ...DEFAULTS, fontSize: 15, codeFontSize: 12 }} onChange={onChange} />);
+    render(
+      <SettingsFields
+        settings={{ ...DEFAULTS, fontSize: 15, codeFontSize: 12 }}
+        onChange={onChange}
+      />,
+    );
     fireEvent.change(input(), { target: { value: '30' } });
     expect(screen.getByTestId('set-size')).toHaveValue(15);
     expect(screen.getByTestId('set-code-size')).toHaveValue(12);

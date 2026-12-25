@@ -2,15 +2,14 @@
 // said which one it is. The data socket is the real WsClient over a fake WebSocket, so "opens no socket
 // by itself" and "asks for no tmux session" are about what reaches the server. xterm, the upload hook
 // and the gestures are mocked at their seams.
-import { useState } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerMessage } from '@palmux/shared';
 import { DEFAULTS } from '../settings/settings';
 import { createSplitRegistry } from '../session/SplitFocusContext';
 import { requestTabFocus, resetTabFocus } from '../session/tab-focus';
-import { cancelCreation, creationOf, resetCreations } from './creating';
-import { TerminalPane, type AskedTerminal } from './TerminalPane';
+import { creationOf, pruneCreations, resetCreations, startCreation } from './creating';
+import { TerminalPane } from './TerminalPane';
 
 class FakeSocket {
   static readonly CONNECTING = 0;
@@ -82,21 +81,17 @@ vi.mock('./useFileUpload', () => ({
 }));
 vi.mock('../mobile/useMobileGestures', () => ({ useMobileGestures: () => {} }));
 
-/** What App holds of the terminals it asked for, until the pane says which one the server made. */
-const asked = new Map<string, AskedTerminal>();
-
 const registry = createSplitRegistry();
-const told = { taken: vi.fn(), attached: vi.fn() };
+const told = { made: vi.fn(), attached: vi.fn() };
+/** The app asks for a new terminal, and gives its pane the name it asked for it by. */
+const create = (id = '3', tmux?: string | null) =>
+  startCreation({ id, tmux, window: 'wq3k9x2m1a' }, told.made);
 const pane = (sessionId: string, nonce?: string) => (
   <TerminalPane
     slot="p0"
     sessionId={sessionId}
     nonce={nonce}
-    onIdTaken={told.taken}
-    onAttached={(id, name) => {
-      if (name !== null && asked.has(id)) asked.set(id, { nonce: name });
-      told.attached(id, name);
-    }}
+    onAttached={told.attached}
     registry={registry}
     settings={DEFAULTS}
     mobileActive={false}
@@ -110,7 +105,6 @@ const pane = (sessionId: string, nonce?: string) => (
     onCliGit={() => ({ results: [] })}
     onCliWeb={(url) => ({ path: url, ok: true })}
     onFocusRequest={() => {}}
-    askedTerminal={(id) => asked.get(id)}
     window="wq3k9x2m1a"
     gestures={{ getFontSize: () => 14, setFontSize: () => {}, focusKeyboard: () => {} }}
   />
@@ -118,7 +112,9 @@ const pane = (sessionId: string, nonce?: string) => (
 
 const socket = () => FakeSocket.all.at(-1)!;
 const tmuxOf = (s: FakeSocket) => new URL(s.url).searchParams.get('tmux');
+/** The terminal a connection is for: one there is, or a new one. */
 const nonceIn = (s: FakeSocket) => new URL(s.url).searchParams.get('nonce');
+const newIn = (s: FakeSocket) => new URL(s.url).searchParams.get('new');
 const type = (text: string) => registry.apiFor('p0')!.sendInput(text);
 const bytes = () => Uint8Array.from('$ ', (c) => c.charCodeAt(0)).buffer;
 const accept = (s = socket()) =>
@@ -128,25 +124,15 @@ const accept = (s = socket()) =>
   });
 const say = (msg: ServerMessage, s = socket()) =>
   act(() => s.onmessage?.({ data: JSON.stringify(msg) }));
-/** The server took the attach: the first thing it says is which terminal that is on. */
-const open = (nonce: string, s = socket()) => say({ type: 'opened', nonce }, s);
-/** What it goes on with, where `listed` is the terminal that has the id by then. */
-const greet = (listed: string, s = socket()) => {
+/** The server took the attach: the first thing it says is which terminal that is on, and its id. */
+const open = (nonce: string, s = socket(), id = new URL(s.url).searchParams.get('session')!) =>
+  say({ type: 'opened', id, nonce }, s);
+/** What it goes on with, and all that one from before the names says. */
+const greet = (s = socket()) =>
   say(
-    { type: 'ready', cols: 80, rows: 24, maxUploadBytes: 1024, webApps: [], version: '2.0.0' },
+    { type: 'ready', cols: 80, rows: 24, maxUploadBytes: 1024, webApps: [], version: '1.4.0' },
     s,
   );
-  say(
-    {
-      type: 'sessions',
-      ids: ['3'],
-      titles: {},
-      tabs: [{ id: '3', kind: 'terminal', nonce: listed }],
-      groups: [],
-    },
-    s,
-  );
-};
 const output = () => act(() => socket().onmessage?.({ data: bytes() }));
 /** The server closes the connection, and any backoff the client armed runs out. */
 const drop = () => {
@@ -161,9 +147,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal('WebSocket', FakeSocket);
   FakeSocket.all = [];
-  asked.clear();
   instance.focus.mockClear();
-  told.taken.mockReset();
+  told.made.mockReset();
   told.attached.mockReset();
   resetTabFocus();
   resetCreations();
@@ -178,7 +163,7 @@ const NONCE = 'aaaabbbb';
 
 describe('TerminalPane: a shell that could not be started', () => {
   it('says why, offers Reconnect at once and opens no socket by itself', () => {
-    render(pane('3'));
+    render(pane('3', NONCE));
     accept();
     open(NONCE);
     fail();
@@ -194,7 +179,7 @@ describe('TerminalPane: a shell that could not be started', () => {
   });
 
   it('keeps the keyboard on Reconnect when the tab is chosen again', () => {
-    render(pane('3'));
+    render(pane('3', NONCE));
     accept();
     open(NONCE);
     fail();
@@ -205,24 +190,23 @@ describe('TerminalPane: a shell that could not be started', () => {
 
   // What the terminal was to run is the server's to keep once it has made it.
   it('tries that very terminal again on Reconnect, and the card goes when the shell starts', () => {
-    asked.set('3', { tmux: 'build' });
-    const { rerender } = render(pane('3'));
+    const nonce = create('3', 'build');
+    render(pane('3', nonce));
     accept();
-    open(NONCE);
+    open(nonce);
     fail();
-    rerender(pane('3', NONCE));
     reconnect();
     expect(FakeSocket.all).toHaveLength(2);
-    expect([nonceIn(socket()), tmuxOf(socket())]).toEqual([NONCE, null]);
+    expect([nonceIn(socket()), tmuxOf(socket())]).toEqual([nonce, null]);
     expect(card()).toBeNull();
     accept();
-    open(NONCE);
+    open(nonce);
     output();
     expect(card()).toBeNull();
   });
 
   it('shows one card, whatever else the server says about the same socket', () => {
-    render(pane('3'));
+    render(pane('3', NONCE));
     accept();
     open(NONCE);
     say({ type: 'exit', code: 1, signal: null });
@@ -236,7 +220,7 @@ describe('TerminalPane: a shell that could not be started', () => {
   });
 
   it('leaves with the tab when the pane switches to another one', () => {
-    const { rerender } = render(pane('3'));
+    const { rerender } = render(pane('3', NONCE));
     accept();
     open(NONCE);
     fail();
@@ -246,11 +230,10 @@ describe('TerminalPane: a shell that could not be started', () => {
 
   // Reconnect would ask the terminal that has the id now to run what this one was for.
   it('gives way once the tab is another terminal', () => {
-    const { rerender } = render(pane('3'));
+    const { rerender } = render(pane('3', NONCE));
     accept();
     open(NONCE);
     fail();
-    rerender(pane('3', NONCE));
     expect(card()).toHaveAccessibleName('Could not start the shell: spawn /no/such/shell ENOENT');
     rerender(pane('3', 'bbbbcccc'));
     expect(card()).toHaveAccessibleName('This tab is another terminal now.');
@@ -266,92 +249,134 @@ describe('TerminalPane: a shell that could not be started', () => {
   });
 });
 
-describe('TerminalPane: the tmux target of a new terminal', () => {
+describe('TerminalPane: a new terminal', () => {
   it.each([
-    ['a named session', 'build', 'build'],
+    ['a named tmux session', 'build', 'build'],
     ['a new unnamed one', null, ''],
+    ['a plain shell', undefined, null],
   ])(
-    'is asked for until the server has made the terminal, and never after: %s',
-    (_l, tmux, sent) => {
-      asked.set('3', { tmux });
-      render(pane('3'));
-      expect(tmuxOf(socket())).toBe(sent);
+    'is asked for by the same name until the server has it, and never after: %s',
+    (_label, tmux, sent) => {
+      const nonce = create('3', tmux);
+      render(pane('3', nonce));
+      expect(FakeSocket.all).toHaveLength(1);
+      expect([newIn(socket()), tmuxOf(socket())]).toEqual([nonce, sent]);
       accept();
       // Nothing has come back, so the server may never have heard of it.
       drop();
       expect(FakeSocket.all).toHaveLength(2);
-      expect([nonceIn(socket()), tmuxOf(socket())]).toEqual(['', sent]);
+      expect([newIn(socket()), tmuxOf(socket())]).toEqual([nonce, sent]);
       accept();
-      open(NONCE);
+      open(nonce);
       drop();
       expect(FakeSocket.all).toHaveLength(3);
-      expect([nonceIn(socket()), tmuxOf(socket())]).toEqual([NONCE, null]);
+      expect([newIn(socket()), nonceIn(socket()), tmuxOf(socket())]).toEqual([null, nonce, null]);
       expect(new URL(socket().url).searchParams.get('window')).toBe('wq3k9x2m1a');
     },
   );
 
-  it('is not asked for when the pane comes back to a tab that has printed nothing', () => {
-    asked.set('3', { tmux: 'build' });
-    const { rerender } = render(pane('3'));
+  // Where another window has taken the id meanwhile.
+  it('is under the id that the server says, and what was typed for it follows', () => {
+    const nonce = create();
+    const { rerender } = render(pane('3', nonce));
+    type('git ');
     accept();
-    open(NONCE);
-    rerender(pane('4', 'ccccdddd'));
-    expect(tmuxOf(socket())).toBeNull();
-    rerender(pane('3', NONCE));
-    expect([nonceIn(socket()), tmuxOf(socket())]).toEqual([NONCE, null]);
-  });
-});
-
-describe('TerminalPane: which terminal a new one is', () => {
-  it('is what its own connection says first, and never what a list has under the id', () => {
-    render(pane('3'));
-    accept();
-    open(NONCE);
-    // It has closed since, and the id is another terminal's.
-    greet('bbbbcccc');
-    expect(told.attached.mock.calls).toEqual([['3', NONCE]]);
+    open(nonce, socket(), '5');
+    expect(told.attached.mock.calls).toEqual([['5', nonce]]);
+    expect(socket().inputs).toEqual(['git ']);
+    rerender(pane('5', nonce));
+    type('status');
+    // The connection is that terminal's already.
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(socket().inputs).toEqual(['git ', 'status']);
     drop();
-    expect(nonceIn(socket())).toBe(NONCE);
+    expect(new URL(socket().url).searchParams.get('session')).toBe('5');
+    expect([newIn(socket()), nonceIn(socket())]).toEqual([null, nonce]);
   });
 
-  // The app hears of a name and the pane is drawn with it a moment later.
-  it('is asked for by its name as soon as the app has that', () => {
-    asked.set('3', { nonce: NONCE });
-    render(pane('3'));
-    expect(nonceIn(socket())).toBe(NONCE);
-    expect(creationOf('3')).toBeUndefined();
+  // The list has another tab under the id before the server has answered: the tab goes on under one that
+  // is free, and what the server is asked stays the same.
+  it('is waited for on the same connection when its tab gets another id meanwhile', () => {
+    const nonce = create();
+    const { rerender } = render(pane('3', nonce));
+    accept();
+    type('ls');
+    rerender(pane('4', nonce));
+    expect(FakeSocket.all).toHaveLength(1);
+    open(nonce, socket(), '4');
+    expect(told.attached).toHaveBeenLastCalledWith('4', nonce);
+    expect(socket().inputs).toEqual(['ls']);
+    drop();
+    expect(new URL(socket().url).searchParams.get('session')).toBe('4');
   });
 
-  // One from before the nonces says nothing of the kind, and greets at once.
-  it('stays without a name where the server has none, and takes what was typed', () => {
-    asked.set('3', { tmux: 'build' });
-    render(pane('3'));
+  it('is not made again when it had ended by then', () => {
+    const nonce = create();
+    render(pane('3', nonce));
+    accept();
+    say({ type: 'exit', code: null, signal: null });
+    drop();
+    expect(card()).toHaveTextContent('Session ended.');
+    expect(FakeSocket.all).toHaveLength(1);
+    reconnect();
+    expect([newIn(socket()), nonceIn(socket())]).toEqual([null, nonce]);
+  });
+
+  // The answer can come before the pane has its xterm, which waits for the image module.
+  it('takes what is typed on the way to it when the answer came before the pane', () => {
+    const nonce = create();
+    accept();
+    open(nonce);
+    render(pane('3', nonce));
     type('ls');
     accept();
-    say({ type: 'ready', cols: 80, rows: 24, maxUploadBytes: 1024, webApps: [], version: '1.4.0' });
+    open(nonce);
+    expect(socket().inputs).toEqual(['ls']);
+  });
+
+  it('sends that also when the pane leaves before the connection is answered', () => {
+    const nonce = create();
+    accept();
+    open(nonce);
+    const { rerender } = render(pane('3', nonce));
+    const own = socket();
+    accept();
+    type('ls');
+    rerender(pane('4', 'bbbbbbbb'));
+    act(() => own.onmessage?.({ data: JSON.stringify({ type: 'opened', id: '3', nonce }) }));
+    expect(own.inputs).toEqual(['ls']);
+  });
+
+  it('keeps nothing for a terminal that closed before a pane showed it', () => {
+    const nonce = create();
+    accept();
+    open(nonce);
+    pruneCreations((listed) => listed !== nonce);
+    render(pane('3', nonce));
+    expect(creationOf(nonce)).toBeUndefined();
+  });
+
+  // One from before the names says nothing of the kind, and greets at once.
+  it('stays without a name where the server has none, and takes what was typed', () => {
+    const nonce = create('3', 'build');
+    render(pane('3', nonce));
+    type('ls');
+    accept();
+    greet();
     expect(told.attached.mock.calls).toEqual([['3', null]]);
     expect(socket().inputs).toEqual(['ls']);
-    expect(creationOf('3')).toBeUndefined();
     drop();
-    expect([nonceIn(socket()), tmuxOf(socket())]).toEqual([null, null]);
+    expect([newIn(socket()), nonceIn(socket()), tmuxOf(socket())]).toEqual([null, null, null]);
   });
 });
 
-// The server makes the terminal on the connection that asks for it, and says nowhere else which one it
-// made. A second connection would be refused by the first one's terminal, and ask for another.
 describe('TerminalPane: a new terminal whose tab is left before the server has answered', () => {
-  /** The pane as App draws it: once the connection has named the terminal, the pane is told the name. */
-  const Named = ({ sessionId }: { sessionId: string }) => {
-    const [names, setNames] = useState<Record<string, string>>({ '4': 'ccccdddd' });
-    told.attached.mockImplementation((id: string, nonce: string | null) => {
-      if (nonce !== null) setNames((prev) => ({ ...prev, [id]: nonce }));
-    });
-    return pane(sessionId, names[sessionId]);
-  };
   const setup = () => {
-    const { rerender, unmount } = render(<Named sessionId="3" />);
+    const nonce = create();
+    const { rerender, unmount } = render(pane('3', nonce));
+    const names: Record<string, string> = { '3': nonce, '4': 'ccccdddd' };
     const [first] = FakeSocket.all;
-    return { first: first!, unmount, show: (id: string) => rerender(<Named sessionId={id} />) };
+    return { nonce, first: first!, unmount, show: (id: string) => rerender(pane(id, names[id])) };
   };
   const askingFor = (id: string) => FakeSocket.all.filter((s) => s.url.includes(`session=${id}`));
 
@@ -359,17 +384,16 @@ describe('TerminalPane: a new terminal whose tab is left before the server has a
     ['the server has the connection', true],
     ['the connection is still being made', false],
   ])('is asked for once, and shown on that connection, though %s', (_label, isOpen) => {
-    const { first, show } = setup();
+    const { nonce, first, show } = setup();
     if (isOpen) accept(first);
     show('4');
     expect(first.readyState).not.toBe(FakeSocket.CLOSED);
     show('3');
     if (!isOpen) accept(first);
-    open(NONCE, first);
+    open(nonce, first);
     expect(askingFor('3')).toEqual([first]);
     expect(first.readyState).toBe(FakeSocket.OPEN);
-    expect(told.attached).toHaveBeenLastCalledWith('3', NONCE);
-    expect(told.taken).not.toHaveBeenCalled();
+    expect(told.attached).toHaveBeenLastCalledWith('3', nonce);
     expect(card()).toBeNull();
     // The pane hears all of it: this connection is its own again.
     say({ type: 'spawnFailed', error: 'no such shell' }, first);
@@ -377,7 +401,7 @@ describe('TerminalPane: a new terminal whose tab is left before the server has a
   });
 
   it('gets every key typed for it, in order, and no other terminal gets one', () => {
-    const { first, show } = setup();
+    const { nonce, first, show } = setup();
     type('git ');
     accept(first);
     type('status');
@@ -388,122 +412,63 @@ describe('TerminalPane: a new terminal whose tab is left before the server has a
     show('3');
     type(' --short');
     expect(first.inputs).toEqual([]);
-    open(NONCE, first);
+    open(nonce, first);
     type('\r');
     expect(first.inputs).toEqual(['git ', 'status', ' --short', '\r']);
     expect(askingFor('4').flatMap((s) => s.inputs)).toEqual(['elsewhere']);
   });
 
-  it('gets them though nobody shows it by the time it is made', () => {
-    const { first, show } = setup();
-    accept(first);
-    type('make\r');
-    show('4');
-    open(NONCE, first);
-    expect(first.inputs).toEqual(['make\r']);
-    expect(first.readyState).toBe(FakeSocket.CLOSED);
-  });
-
-  it('takes the keys with it when the server refuses it', () => {
-    const { first, show } = setup();
-    accept(first);
-    type('make\r');
-    show('4');
-    show('3');
-    say({ type: 'idTaken' }, first);
-    expect(told.taken.mock.calls).toEqual([['3']]);
-    type('ls\r');
-    // The pane is given another id, and the terminal under it is another one.
-    show('5');
-    accept();
-    open('eeeeffff');
-    expect(FakeSocket.all.flatMap((s) => s.inputs)).toEqual([]);
-  });
-
-  it('is named while another tab is shown, and attached to when the pane comes back', () => {
-    const { first, show } = setup();
-    accept(first);
-    show('4');
-    const shown = socket();
-    expect(creationOf('3')).toBeDefined();
-    told.attached.mockClear();
-    open(NONCE, first);
-    // Named, and at once no longer attached: what it prints from here on is on no screen.
-    expect(told.attached.mock.calls).toEqual([
-      ['3', NONCE],
-      ['3', null],
-    ]);
-    expect(creationOf('3')).toBeUndefined();
-    expect(first.readyState).toBe(FakeSocket.CLOSED);
-    expect(shown.readyState).not.toBe(FakeSocket.CLOSED);
-    show('3');
-    expect(nonceIn(socket())).toBe(NONCE);
-  });
-
-  it('is named though the pane itself has gone', () => {
-    const { first, unmount } = setup();
-    accept(first);
-    unmount();
-    told.attached.mockClear();
-    open(NONCE, first);
-    expect(told.attached).toHaveBeenCalledWith('3', NONCE);
-    expect(first.readyState).toBe(FakeSocket.CLOSED);
-  });
-
-  it('is over for a server that names none as soon as that one greets', () => {
-    const { first, show } = setup();
-    accept(first);
-    show('4');
-    greet('', first);
-    expect(creationOf('3')).toBeUndefined();
-    expect(first.readyState).toBe(FakeSocket.CLOSED);
-  });
-
-  it('is told that the id was refused, and asks for it no more', () => {
-    const { first, show } = setup();
-    accept(first);
-    show('4');
-    say({ type: 'idTaken' }, first);
-    expect(told.taken.mock.calls).toEqual([['3']]);
-    expect(creationOf('3')).toBeUndefined();
-    drop();
-    expect(askingFor('3')).toEqual([first]);
-  });
-
-  // Another window has the id, by the list, and this connection may not be open yet. Left to itself it
-  // could make the terminal after all, once the id is free again, and nobody would know of it.
   it.each([
-    ['the pane shows it', false],
-    ['another tab is shown', true],
-  ])('is not made any more once the app has given it up, while %s', (_label, isLeft) => {
-    const { first, show } = setup();
-    if (isLeft) show('4');
-    act(() => cancelCreation('3'));
+    ['another tab is shown', (at: ReturnType<typeof setup>) => at.show('4')],
+    ['the pane itself has gone', (at: ReturnType<typeof setup>) => at.unmount()],
+  ])('is made and gets its keys though %s, and says where it is', (_label, leave) => {
+    const at = setup();
+    accept(at.first);
+    type('make\r');
+    leave(at);
+    told.attached.mockClear();
+    open(at.nonce, at.first, '5');
+    expect(told.made.mock.calls).toEqual([['5', at.nonce]]);
+    expect(told.attached).not.toHaveBeenCalled();
+    expect(at.first.inputs).toEqual(['make\r']);
+    expect(at.first.readyState).toBe(FakeSocket.CLOSED);
+    expect(creationOf(at.nonce)).toBeUndefined();
+  });
+
+  it('is attached to by its name when the pane comes back after that', () => {
+    const { nonce, first, show } = setup();
+    accept(first);
     show('4');
-    act(() => vi.advanceTimersByTime(60_000));
+    open(nonce, first);
+    show('3');
+    expect([newIn(socket()), nonceIn(socket())]).toEqual([null, nonce]);
+  });
+
+  it.each([
+    ['a server that names none greets', () => greet(FakeSocket.all[0])],
+    ['it had ended', () => say({ type: 'exit', code: null, signal: null }, FakeSocket.all[0])],
+  ])('is asked for no more once %s', (_label, answer) => {
+    const { nonce, first, show } = setup();
+    accept(first);
+    show('4');
+    answer();
+    expect(creationOf(nonce)).toBeUndefined();
     expect(first.readyState).toBe(FakeSocket.CLOSED);
+    act(() => vi.advanceTimersByTime(60_000));
     expect(askingFor('3')).toEqual([first]);
-    expect(creationOf('3')).toBeUndefined();
   });
 
   it('goes on being asked for when the connection drops meanwhile', () => {
-    const { first, show } = setup();
+    const { nonce, first, show } = setup();
     accept(first);
     show('4');
     act(() => first.close());
     act(() => vi.advanceTimersByTime(60_000));
     const again = askingFor('3').at(-1)!;
     expect(again).not.toBe(first);
+    expect(newIn(again)).toBe(nonce);
     accept(again);
-    open(NONCE, again);
-    expect(told.attached).toHaveBeenCalledWith('3', NONCE);
-  });
-
-  it('keeps nothing open once it is answered', () => {
-    const { first, show } = setup();
-    accept(first);
-    open(NONCE, first);
-    show('4');
-    expect(creationOf('3')).toBeUndefined();
+    open(nonce, again);
+    expect(told.made).toHaveBeenCalledWith('3', nonce);
   });
 });

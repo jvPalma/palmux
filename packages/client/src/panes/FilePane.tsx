@@ -351,6 +351,7 @@ export const FilePane = ({
   const [formatted, setFormatted] = useState<{ path: string; keeps: boolean } | null>(null);
   // A file that cannot be edited formatted opens in Edit, once, and only if nobody chose a view yet.
   const [sourceFirst, setSourceFirst] = useState<string | null>(null);
+  if (sourceFirst !== null && sourceFirst !== path) setSourceFirst(null);
   const chosenRef = useRef<string | null>(null);
   // The path the tab was first shown with: nothing loads for a viewer before that, and a path that
   // replaces this one while the tab is hidden waits for its own first showing.
@@ -398,7 +399,11 @@ export const FilePane = ({
   ) {
     setFailure(null);
   }
-  const reason = needsNewerServer ? NEEDS_NEWER_SERVER : failure?.path === path ? failure.reason : null;
+  const reason = needsNewerServer
+    ? NEEDS_NEWER_SERVER
+    : failure?.path === path
+      ? failure.reason
+      : null;
   const editing = !viewer && reason === null;
   // A non-markdown file has no rendered form, so Read cannot be honoured even
   // if the host asks for it.
@@ -435,6 +440,14 @@ export const FilePane = ({
     [path],
   );
   const answeredRef = useRef<string | null>(null);
+  // A tab that comes back to a file asks again: it can have been corrected meanwhile. In a layout
+  // effect's cleanup, which runs before the formatted view answers in a layout effect of its own.
+  useLayoutEffect(
+    () => () => {
+      answeredRef.current = null;
+    },
+    [path],
+  );
   const onKeeps = useCallback(
     (keeps: boolean) => {
       const first = answeredRef.current !== path;

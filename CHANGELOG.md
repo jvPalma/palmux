@@ -57,8 +57,8 @@ session, a desktop sidebar, Kitty images, and a markdown editor you type into as
 
 - **The desktop is denser.** Buttons, fields, tabs and menu items are 24px high (28px before). A phone
   keeps 36px.
-- **A markdown file that formatted editing would change opens in Edit** and says so: front matter, some
-  HTML, link definitions, mixed line endings, or a very large file.
+- **A markdown file that formatted editing would change opens in Edit** and says so: front matter (or
+  a rule on the first line with another one below), some HTML, link definitions, mixed line endings, or a very large file.
 - **A shell that cannot start says why.** The pane shows the error and keeps the tab and what it was
   running, so Reconnect can try again.
 - **A phone holds less for terminal images**: 2.4 megapixels an image and at most 30 MB a terminal.
@@ -69,8 +69,10 @@ session, a desktop sidebar, Kitty images, and a markdown editor you type into as
 
 - **A reconnect no longer lands in another terminal.** When a terminal has closed and a new one took its
   number, the pane says "This tab is another terminal now." and offers to open it.
-- **Two windows that create a terminal at the same moment** each get one of their own.
-- **Closing a tab closes the terminal you were asked about**, never a new one that took its number.
+- **Two windows that create a terminal at the same moment** each get one of their own, and a connection lost
+  in that moment never makes a second one.
+- **Closing a tab closes the terminal you were asked about**, never a new one that took its number. While
+  the connection is down nothing closes, and a message says so.
 - **A window still on 1.4** only reconnects to a running terminal that no window shows, and it cannot close a
   terminal. Reload it.
 - **What you type while a shell starts** reaches it, up to 64 KB, after the command palmux restores there.
@@ -81,7 +83,13 @@ session, a desktop sidebar, Kitty images, and a markdown editor you type into as
   "Ctrl+V pastes" on.
 - **A recording started in the Dictation view goes on when you open another view.** It shows the same message with
   Stop as any other recording, and the phone's drawer no longer closes when the words arrive.
-- **A terminal's answers to a program** no longer land in another terminal after a tab switch.
+- **A terminal's answers to a program** no longer land in another terminal after a tab switch, or in a new shell after
+  a reconnect.
+- **A tmux session you chose for a new terminal** is still opened after a restart that came before the shell.
+- **A window of its own that was away for a while** takes back only the tabs it had, and no longer another tab that got
+  one of their numbers.
+- **A late key from a window that just lost a terminal** no longer reaches it.
+- **The microphone goes off** when the browser allows it and then cannot record.
 - **A tab switch no longer shows an image of the terminal you left.**
 - **A slow reconnect keeps the last screen** until the new one is there.
 - **An interrupted update no longer leaves palmux without a bundle.** The previous one goes back on the

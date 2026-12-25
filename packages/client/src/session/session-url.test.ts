@@ -291,12 +291,10 @@ describe('wsUrlFor', () => {
 
 describe('wsUrlFor nonce', () => {
   // The server refuses an attach whose nonce is not the terminal's, so a reconnect never opens a new
-  // shell under an id whose shell ended, and one that creates never takes a terminal that is there.
-  it('names the terminal, or says that the attach creates it', () => {
-    const url = (nonce?: string | null) =>
-      wsUrlFor('5', 'terminal', 'k', undefined, undefined, nonce);
+  // shell under an id whose shell ended.
+  it('names the terminal, and is not there without one', () => {
+    const url = (nonce?: string) => wsUrlFor('5', 'terminal', 'k', undefined, undefined, nonce);
     expect(url('0a1b2c3d')).toMatch(/&nonce=0a1b2c3d$/);
-    expect(url(null)).toMatch(/&nonce=$/);
     expect(url()).not.toContain('nonce');
   });
 });

@@ -3,12 +3,7 @@
 // tell you nothing about the other thirteen.
 
 import { describe, expect, it } from 'vitest';
-import {
-  groupByBrightness,
-  MAX_PREVIEW_CHARS,
-  PREVIEW_LINES,
-  previewSlots,
-} from './theme-preview';
+import { groupByBrightness, MAX_PREVIEW_CHARS, PREVIEW_LINES, previewSlots } from './theme-preview';
 
 describe('PREVIEW_LINES', () => {
   it('paints the colours a terminal actually shows you all day', () => {

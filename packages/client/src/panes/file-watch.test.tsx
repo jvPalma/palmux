@@ -233,7 +233,10 @@ describe('useFileVersion', () => {
     // The viewer waits on this: nothing is drawn before the version it would draw is known.
     expect(result.current).toBeUndefined();
     await tick(0);
-    expect(fetchMock).toHaveBeenCalledWith(URL_A, { method: 'HEAD', signal: expect.any(AbortSignal) });
+    expect(fetchMock).toHaveBeenCalledWith(URL_A, {
+      method: 'HEAD',
+      signal: expect.any(AbortSignal),
+    });
     expect(result.current).toBe('"v1"');
     await tick(2000);
     expect(fetchMock).toHaveBeenLastCalledWith(URL_A, {
@@ -280,7 +283,10 @@ describe('useFileVersion', () => {
     expect(result.current).toBeUndefined();
     // A new file is asked about at once, with no version held.
     await tick(0);
-    expect(fetchMock).toHaveBeenLastCalledWith('/file-raw?path=%2Fb.pdf', { method: 'HEAD', signal: expect.any(AbortSignal) });
+    expect(fetchMock).toHaveBeenLastCalledWith('/file-raw?path=%2Fb.pdf', {
+      method: 'HEAD',
+      signal: expect.any(AbortSignal),
+    });
     expect(result.current).toBe('"b1"');
   });
 

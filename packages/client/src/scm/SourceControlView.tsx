@@ -69,12 +69,7 @@ import {
 import { commentsStore, useComments } from '../review/use-comments';
 import { forgetWrites, recordWrite, type LoggedWrite } from '../review/write-log';
 import { loadSettings, onSettingsChange, type ClientSettings } from '../settings/settings';
-import {
-  commentCount,
-  commentsMarkdown,
-  confirmClearAll,
-  copyPendingText,
-} from './copy-comments';
+import { commentCount, commentsMarkdown, confirmClearAll, copyPendingText } from './copy-comments';
 import { addScmProject } from './scm-projects';
 import {
   DISCARD_UNDO_MS,

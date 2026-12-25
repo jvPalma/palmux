@@ -12,11 +12,10 @@ import {
 const KEY = 'palmux-chat-tabs';
 const stored = (): unknown => JSON.parse(localStorage.getItem(KEY) ?? 'null');
 const store = (value: unknown): void => localStorage.setItem(KEY, JSON.stringify(value));
-/** What is held for these: a tab with no nonce is one nothing has named the terminal of. */
-const chats = (...tabs: Array<{ id: string; nonce?: string }>) =>
-  new Map(tabs.map(({ id, nonce }) => [id, nonce]));
+const chats = (...names: string[]) => new Set(names);
 const A = 'aaaa1111';
 const B = 'bbbb2222';
+const C = 'cccc3333';
 
 beforeEach(() => localStorage.clear());
 afterEach(() => {
@@ -29,26 +28,26 @@ describe('the stored list', () => {
     expect(readChatTabs()).toEqual(chats());
     writeChatTab(chats(), { id: '3', nonce: A }, true);
     writeChatTab(chats(), { id: '4' }, true);
-    expect(stored()).toEqual([{ id: '3', nonce: A }, '4']);
-    expect(readChatTabs()).toEqual(chats({ id: '3', nonce: A }, { id: '4' }));
+    expect(stored()).toEqual([A, '4']);
+    expect(readChatTabs()).toEqual(chats(A, '4'));
   });
 
-  it('forgives anything that is not a list of tabs', () => {
+  it('forgives anything that is not a list of names', () => {
     localStorage.setItem(KEY, '{oops');
     expect(readChatTabs()).toEqual(chats());
     store({ 3: true });
     expect(readChatTabs()).toEqual(chats());
-    store(['3', 4, 'x', null, { id: 'x', nonce: A }, { id: '5', nonce: 7 }, { nonce: A }]);
-    expect(readChatTabs()).toEqual(chats({ id: '3' }));
+    store([A, 4, null, { id: '5', nonce: B }]);
+    expect(readChatTabs()).toEqual(chats(A));
   });
 
   it('takes one change at a time, over what another window stored meanwhile', () => {
     const held = readChatTabs();
-    store(['5']); // another window
-    expect(writeChatTab(held, { id: '3' }, true)).toEqual(chats({ id: '5' }, { id: '3' }));
-    expect(stored()).toEqual(['5', '3']);
-    expect(writeChatTab(held, { id: '5' }, false)).toEqual(chats({ id: '3' }));
-    expect(stored()).toEqual(['3']);
+    store([B]); // another window
+    expect(writeChatTab(held, { id: '3', nonce: A }, true)).toEqual(chats(B, A));
+    expect(stored()).toEqual([B, A]);
+    expect(writeChatTab(held, { id: '5', nonce: B }, false)).toEqual(chats(A));
+    expect(stored()).toEqual([A]);
   });
 
   it('works for the session when storage refuses', () => {
@@ -56,22 +55,26 @@ describe('the stored list', () => {
       throw new Error('denied');
     };
     vi.stubGlobal('localStorage', { getItem: denied, setItem: denied });
-    expect(writeChatTab(readChatTabs(), { id: '3' }, true)).toEqual(chats({ id: '3' }));
-    expect(writeChatTab(chats({ id: '3' }, { id: '4' }), { id: '3' }, false)).toEqual(
-      chats({ id: '4' }),
-    );
+    expect(writeChatTab(readChatTabs(), { id: '3' }, true)).toEqual(chats('3'));
+    expect(writeChatTab(chats('3', '4'), { id: '3' }, false)).toEqual(chats('4'));
+  });
+
+  it('holds the last thousand: nobody hears of a terminal that closes while no window is open', () => {
+    const names = Array.from({ length: 1000 }, (_, i) => `${i + 10_000_000}`);
+    store(names);
+    const held = writeChatTab(readChatTabs(), { id: '3', nonce: A }, true);
+    expect(stored()).toEqual([...names.slice(1), A]);
+    expect(held).toEqual(readChatTabs());
   });
 });
 
 it.each([
-  ['its own', A, A, true],
-  ['one stored before the terminal had a name', undefined, A, true],
-  ['any, while nothing names the terminal', A, undefined, true],
-  ['the one of another terminal', A, B, false],
+  ['its own', [A], A, true],
+  ['any under the id, while nothing names the terminal', ['3'], undefined, true],
+  ['the one of another terminal', [B, '3'], A, false],
 ])('a tab is shown as chat for %s', (_label, kept, nonce, isShown) => {
   const tab = nonce === undefined ? { id: '3' } : { id: '3', nonce };
-  expect(isChatTab(new Map([['3', kept]]), tab)).toBe(isShown);
-  expect(isChatTab(chats({ id: '4', nonce: A }), tab)).toBe(false);
+  expect(isChatTab(chats(...kept), tab)).toBe(isShown);
 });
 
 describe('a new list of the tabs', () => {
@@ -80,60 +83,43 @@ describe('a new list of the tabs', () => {
     kind: 'terminal',
     ...(nonce === undefined ? {} : { nonce }),
   });
-  const none = () => false;
+  const before = [terminal('3', A), terminal('4', B)];
 
   it.each([
-    ['a tab that has closed', [terminal('4', A)]],
-    ['a tab that is no terminal now', [{ id: '3', kind: 'editor' } as const, terminal('4', A)]],
-    ['a tab with another terminal', [terminal('3', B), terminal('4', A)]],
+    ['a tab that has closed', [terminal('4', B)]],
+    ['a tab that is no terminal now', [{ id: '3', kind: 'editor' } as const, terminal('4', B)]],
+    ['a tab with another terminal', [terminal('3', C), terminal('4', B)]],
   ])('ends the chat of %s, and of no other', (_label, listed) => {
-    store([
-      { id: '3', nonce: A },
-      { id: '4', nonce: A },
-    ]);
-    expect(settleChatTabs(readChatTabs(), listed, none)).toEqual(chats({ id: '4', nonce: A }));
-    expect(stored()).toEqual([{ id: '4', nonce: A }]);
+    store([A, B]);
+    expect(settleChatTabs(readChatTabs(), before, listed)).toEqual(chats(B));
+    expect(stored()).toEqual([B]);
   });
 
-  it('gives a chat of no named terminal the one under its tab, once', () => {
-    store(['3']);
-    const held = settleChatTabs(readChatTabs(), [terminal('3', A)], none);
-    expect(held).toEqual(chats({ id: '3', nonce: A }));
-    expect(stored()).toEqual([{ id: '3', nonce: A }]);
-    expect(settleChatTabs(held, [terminal('3', B)], none)).toEqual(chats());
-  });
-
-  it('keeps the one of a terminal that is not listed yet', () => {
-    store(['3', '4']);
-    expect(settleChatTabs(readChatTabs(), [], (id) => id === '3')).toEqual(chats({ id: '3' }));
-  });
-
-  it.each([
-    ['the same terminals', [terminal('3', A)], { id: '3', nonce: A }],
-    ['a server that names none', [terminal('3')], { id: '3' }],
-    ['one that names none any more', [terminal('3')], { id: '3', nonce: A }],
-  ])('writes nothing, and changes nothing, with %s', (_label, listed, chat) => {
-    writeChatTab(chats(), chat, true);
+  // The windows share the choice and each has a list of its own, which can be from before the terminal.
+  it('keeps the one of a terminal that this window has not heard of', () => {
+    store([A, C]);
     const held = readChatTabs();
     const write = vi.spyOn(localStorage, 'setItem');
-    expect(settleChatTabs(held, listed, none)).toBe(held);
+    expect(settleChatTabs(held, before, before)).toBe(held);
+    expect(settleChatTabs(held, [], [])).toBe(held);
     expect(write).not.toHaveBeenCalled();
   });
 
-  it('leaves alone what another window chose since', () => {
-    store([
-      { id: '3', nonce: A },
-      { id: '4', nonce: A },
-    ]);
+  it('goes by the tab where the server names no terminal', () => {
+    store(['3', '4']);
     const held = readChatTabs();
-    store([
-      { id: '3', nonce: B },
-      { id: '5', nonce: A },
-    ]);
-    // The new terminal under 3 is a chat there already, and 5 is not in this window's list yet.
-    expect(settleChatTabs(held, [terminal('3', B)], none)).toEqual(
-      chats({ id: '3', nonce: B }, { id: '5', nonce: A }),
+    expect(settleChatTabs(held, [], [terminal('3'), terminal('4')])).toBe(held);
+    expect(settleChatTabs(held, [], [{ id: '3', kind: 'editor' }, terminal('4')])).toEqual(
+      chats('4'),
     );
+  });
+
+  it('leaves alone what another window chose since', () => {
+    store([A]);
+    const held = readChatTabs();
+    store([A, C]);
+    expect(settleChatTabs(held, before, [terminal('4', B)])).toEqual(chats(C));
+    expect(stored()).toEqual([C]);
   });
 });
 
@@ -148,5 +134,5 @@ it('tells of a change from another window, and of a cleared storage', () => {
   window.dispatchEvent(new StorageEvent('storage', { key: null }));
   stop();
   window.dispatchEvent(new StorageEvent('storage', { key: KEY }));
-  expect(heard).toEqual([chats({ id: '3' }), chats()]);
+  expect(heard).toEqual([chats('3'), chats()]);
 });

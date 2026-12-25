@@ -140,13 +140,13 @@ export const TIPS: Tip[] = [
     category: 'Settings',
     title: 'Choosing a theme by looking at it',
     description:
-      'The theme list is not a dropdown of names — every option is painted in its own palette, with that theme\'s background, its cursor block, and two lines of fake shell using a dozen of its sixteen colours. That is how you see whether a theme\'s red survives its own background before you pick it. Dark and light are grouped separately.',
+      "The theme list is not a dropdown of names — every option is painted in its own palette, with that theme's background, its cursor block, and two lines of fake shell using a dozen of its sixteen colours. That is how you see whether a theme's red survives its own background before you pick it. Dark and light are grouped separately.",
   },
   {
     category: 'Side panel',
     title: 'Explorer roots and pinning',
     description:
-      'The Explorer opens on the server\'s home folder. Right-click any folder → Pin as a root and it becomes its own section at the top, like a VS Code workspace — the other roots collapse and the new one opens, because that is what you are about to work in. ✕ on a root unpins it. Pins are synced, so a folder you pin on the desktop is there on the phone.',
+      "The Explorer opens on the server's home folder. Right-click any folder → Pin as a root and it becomes its own section at the top, like a VS Code workspace — the other roots collapse and the new one opens, because that is what you are about to work in. ✕ on a root unpins it. Pins are synced, so a folder you pin on the desktop is there on the phone.",
   },
   {
     category: 'Side panel',
@@ -368,7 +368,8 @@ export const TIPS: Tip[] = [
   {
     category: 'Keyboard',
     title: 'Toggle word wrap',
-    description: 'Wraps or unwraps long lines in the open file or review. Terminals are not affected.',
+    description:
+      'Wraps or unwraps long lines in the open file or review. Terminals are not affected.',
     action: 'toggleWrap',
   },
   // ── Review (live shortcuts, and what the review does) ───────────────────────

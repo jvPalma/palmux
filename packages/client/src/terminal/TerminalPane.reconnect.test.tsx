@@ -64,9 +64,8 @@ vi.mock('./useTerminal', async (orig) => {
 const term = (): Terminal => terminal.instance!;
 
 const registry = createSplitRegistry();
-const onIdTaken = vi.fn<(id: string) => void>();
 const onAttached = vi.fn<(id: string, nonce: string | null) => void>();
-/** `nonce` null is a terminal the pane creates. */
+/** `nonce` null is a terminal that the list has no name for. */
 const view = (sessionId: string, nonce: string | null = sessionId.repeat(8)) => (
   <TerminalPane
     slot="p0"
@@ -85,7 +84,6 @@ const view = (sessionId: string, nonce: string | null = sessionId.repeat(8)) => 
     onCliGit={() => ({ results: [] })}
     onCliWeb={(url) => ({ path: url, ok: true })}
     onFocusRequest={() => {}}
-    onIdTaken={onIdTaken}
     onAttached={onAttached}
     gestures={{ getFontSize: () => 14, setFontSize: () => {}, focusKeyboard: () => {} }}
   />
@@ -100,7 +98,7 @@ const accept = () =>
 const say = (msg: ServerMessage) => act(() => socket().onmessage?.({ data: JSON.stringify(msg) }));
 /** What the server sends on every attach it takes. */
 const greet = (id: string, nonce: string) => {
-  say({ type: 'opened', nonce });
+  say({ type: 'opened', id, nonce });
   say({ type: 'ready', cols: 80, rows: 24, maxUploadBytes: 1024, webApps: [], version: '2.0.0' });
   say({
     type: 'sessions',
@@ -170,7 +168,6 @@ beforeEach(() => {
   FakeSocket.all = [];
   writeText.mockReset();
   writeText.mockResolvedValue(undefined);
-  onIdTaken.mockReset();
   onAttached.mockReset();
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
@@ -428,55 +425,6 @@ describe('the terminal a reconnect asks for', () => {
     expect(asked()).toBe('bbbbcccc');
   });
 
-  it('is the one its first attach created, whatever the list says after it', async () => {
-    const mounted = render(view('0', null));
-    expect(asked()).toBe('');
-    accept();
-    greet('0', 'aaaabbbb');
-    await drop();
-    expect(asked()).toBe('aaaabbbb');
-    mounted.rerender(view('0', 'bbbbcccc'));
-    expect(card()).not.toBeNull();
-    expect(FakeSocket.all.filter(({ url }) => url.includes('bbbbcccc'))).toEqual([]);
-  });
-
-  // Another window may have picked the same free id, and the list names whichever terminal got it.
-  it('is a new one still, when the connection ended before it said which one it had created', async () => {
-    const mounted = render(view('0', null));
-    accept();
-    mounted.rerender(view('0', 'aaaabbbb'));
-    await drop();
-    expect(asked()).toBe('');
-    expect(card()).toBeNull();
-
-    accept();
-    greet('0', 'aaaabbbb');
-    await drop();
-    expect(asked()).toBe('aaaabbbb');
-  });
-
-  it('is none, once the id turns out to be taken, until the pane is given another', async () => {
-    const mounted = render(view('0', null));
-    accept();
-    say({ type: 'idTaken' });
-    expect(onIdTaken.mock.calls).toEqual([['0']]);
-    act(() => socket().close());
-    mounted.rerender(view('0', 'aaaabbbb'));
-    await act(() => vi.advanceTimersByTimeAsync(10_000));
-    expect(FakeSocket.all).toHaveLength(1);
-    expect(card()).toBeNull();
-
-    mounted.rerender(view('1', null));
-    expect(FakeSocket.all).toHaveLength(2);
-    expect(new URL(socket().url).searchParams.get('session')).toBe('1');
-    expect(asked()).toBe('');
-    accept();
-    greet('1', 'bbbbcccc');
-    await reconnect();
-    expect(new URL(socket().url).searchParams.get('session')).toBe('1');
-    expect(onIdTaken).toHaveBeenCalledTimes(1);
-  });
-
   // Attaching is what gives a terminal of 1.4 its name for good, and that can be another one.
   it('is under the name the attach gave it', async () => {
     const mounted = render(view('0', 'aaaabbbb'));
@@ -529,14 +477,13 @@ describe('the connection the pane leaves for another tab', () => {
     onAttached.mockClear();
     act(() => {
       a!.onmessage?.({ data: new TextEncoder().encode('late').buffer });
-      a!.onmessage?.({ data: JSON.stringify({ type: 'idTaken' }) });
+      a!.onmessage?.({ data: JSON.stringify({ type: 'opened', id: 'a', nonce: 'aaaaaaaa' }) });
       a!.close();
       window.dispatchEvent(new Event('online'));
     });
     await act(() => vi.advanceTimersByTimeAsync(10_000));
     expect(FakeSocket.all).toHaveLength(2);
     expect(lines()).toEqual([]);
-    expect(onIdTaken).not.toHaveBeenCalled();
     expect(onAttached).not.toHaveBeenCalled();
   });
 
@@ -665,7 +612,6 @@ describe('the terminal the pane says it is on', () => {
   });
 
   it.each<ServerMessage>([
-    { type: 'idTaken' },
     { type: 'spawnFailed', error: 'no such shell' },
     { type: 'detached' },
     { type: 'detached', moved: true },

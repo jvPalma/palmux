@@ -1,26 +1,25 @@
 // ── Which terminals this device shows as chat ─────────────────────────────────
 //
-// Kept per device, as an array of tabs, each with the nonce of its terminal: ids are recycled, and a
-// chat over the next terminal under the id would hide that the first has closed. The main window and the
-// detached ones share the storage, so every write is one change applied to what is stored NOW: a
-// window's whole copy would undo what another had changed since.
+// Kept per device, each by its nonce and not by the id of its tab: ids are recycled, and a chat over the
+// next terminal under the id would hide that the first has closed. The main window and the detached ones
+// share the storage, so every write is one change applied to what is stored NOW: a window's whole copy
+// would undo what another had changed since.
 
 import { isTabId, type TabMeta } from '@palmux/shared';
 
 const KEY = 'palmux-chat-tabs';
+/** One that closed while no window was open stays stored, so the oldest go. */
+const MAX = 1000;
 
-/** By tab id, the terminal's nonce: undefined while nothing has said which terminal it is. */
-export type ChatTabs = ReadonlyMap<string, string | undefined>;
+/** The terminals, by `nameOf`. */
+export type ChatTabs = ReadonlySet<string>;
+type Terminal = Pick<TabMeta, 'id' | 'nonce'>;
 
-/** What is stored of one tab: its id alone while its terminal has no name. */
-function parseChat(raw: unknown): Array<[id: string, nonce: string | undefined]> {
-  if (isTabId(raw)) return [[raw, undefined]];
-  const { id, nonce } = (raw ?? {}) as { id?: unknown; nonce?: unknown };
-  return isTabId(id) && typeof nonce === 'string' ? [[id, nonce]] : [];
-}
+/** A terminal's nonce, or its id where the server names none. */
+const nameOf = ({ id, nonce }: Terminal): string => nonce ?? id;
 
-/** The stored tabs, or null when storage cannot be read. */
-function stored(): Map<string, string | undefined> | null {
+/** The stored names, or null when storage cannot be read. */
+function stored(): Set<string> | null {
   let raw: string | null;
   try {
     raw = localStorage.getItem(KEY);
@@ -28,74 +27,50 @@ function stored(): Map<string, string | undefined> | null {
     return null;
   }
   try {
-    const tabs: unknown = JSON.parse(raw ?? '[]');
-    return new Map(Array.isArray(tabs) ? tabs.flatMap(parseChat) : []);
+    const names: unknown = JSON.parse(raw ?? '[]');
+    return new Set(Array.isArray(names) ? names.filter((name) => typeof name === 'string') : []);
   } catch {
-    return new Map();
+    return new Set();
   }
 }
 
 /** Take the change to what is stored; `held` stands in for it where nothing can be. */
-function change(held: ChatTabs, edit: (tabs: Map<string, string | undefined>) => void): ChatTabs {
-  const tabs = stored() ?? new Map(held);
-  edit(tabs);
-  const entries = [...tabs].map(([id, nonce]) => (nonce === undefined ? id : { id, nonce }));
+function change(held: ChatTabs, edit: (names: Set<string>) => void): ChatTabs {
+  const names = stored() ?? new Set(held);
+  edit(names);
+  const kept = [...names].slice(-MAX);
   try {
-    localStorage.setItem(KEY, JSON.stringify(entries));
+    localStorage.setItem(KEY, JSON.stringify(kept));
   } catch {
     /* private mode / quota: the choice lasts as long as the window */
   }
-  return tabs;
+  return new Set(kept);
 }
 
-export const readChatTabs = (): ChatTabs => stored() ?? new Map();
+export const readChatTabs = (): ChatTabs => stored() ?? new Set();
 
-/** Whether `tab` is shown as chat. What another window stored can be about the terminal that had the id
- *  before, or the one that has it by now: with both named, only its own counts. */
-export function isChatTab(chats: ChatTabs, { id, nonce }: Pick<TabMeta, 'id' | 'nonce'>): boolean {
-  const kept = chats.get(id);
-  return chats.has(id) && (kept === undefined || nonce === undefined || kept === nonce);
-}
+export const isChatTab = (chats: ChatTabs, tab: Terminal): boolean => chats.has(nameOf(tab));
 
-/** Show this terminal as chat, or as a terminal again. Returns the tabs to hold from now on. */
-export const writeChatTab = (
-  held: ChatTabs,
-  { id, nonce }: Pick<TabMeta, 'id' | 'nonce'>,
-  on: boolean,
-): ChatTabs => change(held, (tabs) => void (on ? tabs.set(id, nonce) : tabs.delete(id)));
+/** Show this terminal as chat, or as a terminal again. Returns the terminals to hold from now on. */
+export const writeChatTab = (held: ChatTabs, tab: Terminal, on: boolean): ChatTabs =>
+  change(held, (names) => void (on ? names.add(nameOf(tab)) : names.delete(nameOf(tab))));
 
 /**
- * Take a new list of the tabs: a chat ends with its terminal, also when another one has the id by now,
- * and one of a terminal nothing had named is the listed one's from here on. `isPending`: this window
- * asked for a terminal under the id, which the list does not have yet. A list that names no terminals
- * (an older server) says only whether there is one. Returns `held` itself when nothing changes.
+ * Take a new list of the tabs: a chat ends with its terminal, which is one that the list `before` had
+ * and this one has not. One that neither has can be still to come, but not one known by its id alone:
+ * the next terminal under that id would be shown as chat. Returns `held` itself when nothing changes.
  */
 export function settleChatTabs(
   held: ChatTabs,
+  before: readonly TabMeta[],
   listed: readonly TabMeta[],
-  isPending: (id: string) => boolean,
 ): ChatTabs {
-  const terminals = new Map(
-    listed.filter(({ kind }) => kind === 'terminal').map(({ id, nonce }) => [id, nonce]),
-  );
-  /** The nonce it goes on with, or null when it is over. */
-  const settled = (id: string, nonce: string | undefined): string | undefined | null => {
-    if (!terminals.has(id)) return isPending(id) ? nonce : null;
-    const now = terminals.get(id);
-    if (nonce === undefined || now === undefined) return nonce ?? now;
-    return nonce === now ? nonce : null;
-  };
-  const changed = [...held].filter(([id, nonce]) => settled(id, nonce) !== nonce);
-  if (changed.length === 0) return held;
-  return change(held, (tabs) => {
-    for (const [id, nonce] of changed) {
-      // Another window may have chosen again since, for the terminal that is there now.
-      if (!tabs.has(id) || tabs.get(id) !== nonce) continue;
-      const next = settled(id, nonce);
-      if (next === null) tabs.delete(id);
-      else tabs.set(id, next);
-    }
-  });
+  const open = new Set(listed.filter(({ kind }) => kind === 'terminal').map(nameOf));
+  const known = new Set(before.map(nameOf));
+  const closed = [...held].filter((name) => !open.has(name) && (known.has(name) || isTabId(name)));
+  return closed.length === 0
+    ? held
+    : change(held, (names) => closed.forEach((name) => names.delete(name)));
 }
 
 /** Hear of a change made in another window: a write in this one fires no `storage` event. */

@@ -276,29 +276,33 @@ describe('WsClient reconnecting', () => {
   // What the terminal is to run is asked for by the attach that creates it, and by no other: run once
   // more, it would open over whatever the terminal holds by then.
   it.each([
-    ['&tmux=my%20notes&nonce=', 'a named session'],
-    ['&tmux=&nonce=', 'a new session'],
-    ['&nonce=', 'nothing'],
-  ])('asks for the terminal by its name, and for %s no more, once it has one', (created) => {
-    const c = new WsClient(`ws://x/ws?session=1&client=k&window=wabc${created}`);
+    ['&tmux=my%20notes', 'a named session'],
+    ['&tmux=', 'a new session'],
+    ['', 'nothing'],
+  ])('asks for the terminal the server has made, and for %s no more', (tmux) => {
+    const asked = `ws://x/ws?session=1&client=k${tmux}&window=wabc&new=0a1b2c3d`;
+    const c = new WsClient(asked);
     c.connect();
     MockWS.last!.accept();
-    c.nameTerminal('0a1b2c3d');
-    expect(MockWS.count).toBe(1);
     serverCloses(1012);
-    expect(MockWS.last!.url).toBe('ws://x/ws?session=1&client=k&window=wabc&nonce=0a1b2c3d');
-    c.nameTerminal('ffffffff');
+    expect(MockWS.last!.url).toBe(asked);
+    MockWS.last!.accept();
+    c.nameTerminal('2', '0a1b2c3d');
+    expect(MockWS.count).toBe(2);
     serverCloses(1012);
-    expect(MockWS.last!.url).toBe('ws://x/ws?session=1&client=k&window=wabc&nonce=ffffffff');
+    expect(MockWS.last!.url).toBe('ws://x/ws?session=2&client=k&window=wabc&nonce=0a1b2c3d');
+    c.nameTerminal('2', 'ffffffff');
+    serverCloses(1012);
+    expect(MockWS.last!.url).toBe('ws://x/ws?session=2&client=k&window=wabc&nonce=ffffffff');
     c.destroy();
   });
 
-  // Asked again as a new one, a terminal of 1.4 would be refused by itself once the server is 2.0.
+  // Asked for again as a new one, a server that is 2.0 by then would make a second.
   it('asks for no new terminal once it has one that the server does not name', () => {
-    const c = new WsClient('ws://x/ws?session=1&client=k&tmux=notes&nonce=');
+    const c = new WsClient('ws://x/ws?session=1&client=k&tmux=notes&new=0a1b2c3d');
     c.connect();
     MockWS.last!.accept();
-    c.nameTerminal(undefined);
+    c.nameTerminal('1', undefined);
     serverCloses(1012);
     expect(MockWS.last!.url).toBe('ws://x/ws?session=1&client=k');
     c.destroy();
@@ -320,7 +324,7 @@ describe('WsClient input for a terminal that is being created', () => {
   const typed = (ws = MockWS.last!) =>
     ws.sent.map((data) => new TextDecoder().decode(data as ArrayBuffer));
   const creating = () => {
-    const c = new WsClient('ws://x/ws?session=1&nonce=');
+    const c = new WsClient('ws://x/ws?session=1&new=0a1b2c3d');
     c.holdInput();
     c.connect();
     return c;
@@ -332,7 +336,7 @@ describe('WsClient input for a terminal that is being created', () => {
     MockWS.last!.accept();
     expect(c.sendInput('ho')).toBe(true);
     expect(typed()).toEqual([]);
-    c.nameTerminal('0a1b2c3d');
+    c.nameTerminal('1', '0a1b2c3d');
     c.sendInput('\r');
     expect(typed()).toEqual(['ec', 'ho', '\r']);
     c.destroy();
@@ -346,7 +350,7 @@ describe('WsClient input for a terminal that is being created', () => {
     c.sendInput('b');
     vi.advanceTimersByTime(5000);
     MockWS.last!.accept();
-    c.nameTerminal('0a1b2c3d');
+    c.nameTerminal('1', '0a1b2c3d');
     expect(MockWS.count).toBe(2);
     expect(typed()).toEqual(['a', 'b']);
     c.destroy();
@@ -360,17 +364,17 @@ describe('WsClient input for a terminal that is being created', () => {
     expect(c.sendInput(most)).toBe(true);
     expect(c.sendInput('rm')).toBe(false);
     expect(c.sendInput('y')).toBe(false);
-    c.nameTerminal('0a1b2c3d');
+    c.nameTerminal('1', '0a1b2c3d');
     expect(typed()).toEqual([most]);
     c.destroy();
   });
 
-  it('is dropped with a creation that was refused', () => {
+  it('is dropped with a terminal that had ended by then', () => {
     const c = creating();
     MockWS.last!.accept();
     c.sendInput('a');
     c.stopReconnect();
-    c.nameTerminal('0a1b2c3d');
+    c.nameTerminal('1', '0a1b2c3d');
     expect(typed()).toEqual([]);
     c.destroy();
   });
@@ -379,7 +383,7 @@ describe('WsClient input for a terminal that is being created', () => {
   it('is kept for the creation alone: a later connection that is down takes none', () => {
     const c = creating();
     MockWS.last!.accept();
-    c.nameTerminal('0a1b2c3d');
+    c.nameTerminal('1', '0a1b2c3d');
     MockWS.last!.close();
     expect(c.sendInput('a')).toBe(false);
     c.destroy();

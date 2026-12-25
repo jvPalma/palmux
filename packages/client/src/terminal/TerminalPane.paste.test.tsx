@@ -103,7 +103,7 @@ const PhoneField = () => {
 const greet = (nonce?: string) =>
   act(() => {
     const { message } = sockets.at(-1)!;
-    if (nonce !== undefined) message({ type: 'opened', nonce });
+    if (nonce !== undefined) message({ type: 'opened', id: 'a', nonce });
     message({
       type: 'ready',
       cols: 80,
@@ -112,6 +112,7 @@ const greet = (nonce?: string) =>
       webApps: [],
       version: '2.0.0',
     });
+    message({ type: 'snapshot' });
   });
 
 /** The steps the clipboard takes to answer. The one named in `held` waits for `answer`. */
@@ -227,26 +228,14 @@ describe('text pasted with a clipboard chord', () => {
     expect(errors).toEqual([DROPPED]);
   });
 
-  // A new terminal has no name until the server's first greeting gives it one.
   it('goes to the terminal that was still being created', async () => {
     clipboard('readText', 'rm x');
-    render(view('a'));
+    render(view('a', 'aaaaaaaa'));
     await pressChord();
     greet('aaaaaaaa');
     await answer();
     expect(typed).toEqual([['a', 'rm x']]);
     expect(errors).toEqual([]);
-  });
-
-  it('does not go to one that took the id of the terminal that was being created', async () => {
-    clipboard('readText', 'rm x');
-    render(view('a'));
-    await pressChord();
-    greet('aaaaaaaa');
-    greet('cccccccc');
-    await answer();
-    expect(typed).toEqual([]);
-    expect(errors).toEqual([DROPPED]);
   });
 
   it('is pasted across a reconnect to a server that names no terminals', async () => {
@@ -396,6 +385,7 @@ describe('an image pasted with a clipboard chord', () => {
   it('is uploaded for the terminal the chord was pressed in', async () => {
     clipboard('getType');
     render(view('a', 'aaaaaaaa'));
+    greet('aaaaaaaa');
     await pressChord();
     await answer();
     expect(uploadedTo()).toEqual(['a']);

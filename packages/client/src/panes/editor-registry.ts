@@ -51,6 +51,9 @@ export function unregisterEditor(id: string): void {
   if (focusedId === id) focusedId = editors.keys().next().value ?? null;
 }
 
+/** The editor the tab has on screen: another one once the tab shows another file or view. */
+export const editorOf = (id: string): EditorApi | undefined => editors.get(id);
+
 /** Called when an editor takes DOM focus, and on pane activation. */
 export function focusEditor(id: string): void {
   if (editors.has(id)) focusedId = id;

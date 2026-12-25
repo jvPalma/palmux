@@ -325,7 +325,11 @@ function FontSizeInput({
  */
 function MarkdownSizeRow() {
   return (
-    <Row label="Markdown font size" sub="rendered documents, this device" htmlFor="set-markdown-size">
+    <Row
+      label="Markdown font size"
+      sub="rendered documents, this device"
+      htmlFor="set-markdown-size"
+    >
       <FontSizeInput
         id="set-markdown-size"
         value={useMarkdownFontSize()}

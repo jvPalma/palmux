@@ -185,10 +185,14 @@ describe('a document that cannot be shown', () => {
   it('maps a 404 to not-found and anything else to failed', async () => {
     const onError = vi.fn();
     render(<PdfView path="/docs/gone.pdf" onError={onError} />);
-    await act(async () => (pdf.tasks[0] as FakeTask).reject(Object.assign(new Error('x'), { status: 404 })));
+    await act(async () =>
+      (pdf.tasks[0] as FakeTask).reject(Object.assign(new Error('x'), { status: 404 })),
+    );
     expect(onError).toHaveBeenLastCalledWith('not-found');
     render(<PdfView path="/docs/bad.pdf" onError={onError} />);
-    await act(async () => (pdf.tasks[1] as FakeTask).reject(Object.assign(new Error('x'), { status: 500 })));
+    await act(async () =>
+      (pdf.tasks[1] as FakeTask).reject(Object.assign(new Error('x'), { status: 500 })),
+    );
     expect(onError).toHaveBeenLastCalledWith('failed');
     render(<PdfView path="/docs/junk.pdf" onError={onError} />);
     await act(async () => (pdf.tasks[2] as FakeTask).reject(new Error('Invalid PDF structure')));
@@ -299,7 +303,10 @@ describe('drawing pages', () => {
     await open(3);
     setNear(1, true);
     await waitFor(() => expect(pdf.renders).toHaveLength(1));
-    const { canvas, cancel } = pdf.renders[0] as { canvas: HTMLCanvasElement; cancel: ReturnType<typeof vi.fn> };
+    const { canvas, cancel } = pdf.renders[0] as {
+      canvas: HTMLCanvasElement;
+      cancel: ReturnType<typeof vi.fn>;
+    };
     expect(canvas.width).toBeGreaterThan(0);
     setNear(1, false);
     expect(cancel).toHaveBeenCalledTimes(1);

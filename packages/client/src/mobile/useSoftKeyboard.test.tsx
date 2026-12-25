@@ -346,6 +346,18 @@ describe('a word begun in one terminal, with another on screen before it ends', 
     expect(typedInB(digits, [['text', '3'], ['start'], ['update', '123p']])).toBe('3');
   });
 
+  it('is a word of neither when its digits were typed in both', () => {
+    const { send, place, ta } = setup();
+    const A = place.terminal;
+    play(ta, [['text', '1']]);
+    place.terminal = B;
+    play(ta, [['text', '2']]);
+    place.terminal = A;
+    send.mockClear();
+    play(ta, [['start'], ['update', '123'], ['update', '1'], ['end', '1']]);
+    expect(send.mock.calls).toEqual([]);
+  });
+
   // Samsung takes up the digits before a word, and not the ":" before those.
   it('is a word of the new one when it takes up only what was typed there', () => {
     const own: Step[] = [['text', '1'], ['start'], ['update', ''], ['update', '12'], ['end', '13']];

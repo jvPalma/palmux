@@ -212,11 +212,12 @@ export function addTab(
 
 /**
  * Put `tab` where `old` is: in its pane, in its place, and shown if it was. The same layout when no
- * pane holds `old`, or one holds `tab` already.
+ * pane holds `old`, or one holds `tab` besides it.
  */
 export function swapTab(layout: PaneLayout, old: string, tab: TabRef): PaneLayout {
   const leaf = leafOf(layout, old);
-  if (!leaf || leafOf(layout, tab.id)) return layout;
+  const there = leafOf(layout, tab.id)?.tabs.find((t) => t.id === tab.id);
+  if (!leaf || (there && (there.id !== old || there.kind === tab.kind))) return layout;
   return replaceLeaf(layout, leaf.id, (l) => ({
     ...l,
     tabs: l.tabs.map((t) => (t.id === old ? { id: tab.id, kind: tab.kind } : t)),
@@ -525,9 +526,9 @@ export const firstInOrder = (tabs: TabRef[], order: string[]): string | null => 
 /**
  * Make a layout agree with a `sessions` broadcast. Never creates a tab and never errors.
  *
- * `pending` is the ids this window put into the layout that no broadcast has listed yet: a
- * terminal's id is picked by the client and the server only learns of it when its pane attaches,
- * so dropping it for being absent would unmount the pane about to create it.
+ * `pending` is the ids this window put into the layout that no broadcast has listed yet, mostly of
+ * terminals it asked for: their panes would go if they were dropped for being absent. What a list has
+ * under such an id is an older tab.
  *
  * Idempotent, and the SAME layout object when nothing changed.
  */
@@ -558,13 +559,8 @@ export function reconcile(
     const kept: TabRef[] = [];
     let changed = false;
     for (const ref of leaf.tabs) {
-      const live = byId.get(ref.id);
-      if (live === undefined ? pending.has(ref.id) : live.kind === ref.kind) kept.push(ref);
-      else if (live !== undefined && pending.has(ref.id)) {
-        // Listed for the first time, as another kind than the client guessed: the list is right.
-        kept.push({ id: ref.id, kind: live.kind });
-        changed = true;
-      } else changed = true;
+      if (pending.has(ref.id) || byId.get(ref.id)?.kind === ref.kind) kept.push(ref);
+      else changed = true;
     }
     if (!changed) continue;
     let active = leaf.active;

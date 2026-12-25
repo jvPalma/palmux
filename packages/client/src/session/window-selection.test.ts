@@ -51,7 +51,17 @@ describe('parseSelection', () => {
   });
 
   it('refuses anything else instead of throwing', () => {
-    for (const raw of [null, '', 'not json', '{}', '{"id":"3"}', '{"kind":"editor"}', '[]', '{"id":"","kind":"web"}', '{"id":"3","kind":"nope"}']) {
+    for (const raw of [
+      null,
+      '',
+      'not json',
+      '{}',
+      '{"id":"3"}',
+      '{"kind":"editor"}',
+      '[]',
+      '{"id":"","kind":"web"}',
+      '{"id":"3","kind":"nope"}',
+    ]) {
       expect(parseSelection(raw), JSON.stringify(raw)).toBeNull();
     }
   });
@@ -108,13 +118,13 @@ describe('the device-wide last tab', () => {
     expect(readSelection()).toEqual({ id: '2', kind: 'editor' });
   });
 
-  it('never beats the window\'s own selection', () => {
+  it("never beats the window's own selection", () => {
     writeLastTab({ id: '2', kind: 'editor' });
     writeSelection({ id: '5', kind: 'terminal' });
     expect(readSelection()).toEqual({ id: '5', kind: 'terminal' });
   });
 
-  it('is used when the window\'s own value is unusable', () => {
+  it("is used when the window's own value is unusable", () => {
     writeLastTab({ id: '2', kind: 'editor' });
     sessionStorage.setItem('palmux-window-tab', '{oops');
     expect(readSelection()).toEqual({ id: '2', kind: 'editor' });

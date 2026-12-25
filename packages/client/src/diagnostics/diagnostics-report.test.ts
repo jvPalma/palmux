@@ -39,7 +39,11 @@ describe('buildDiagnosticsReport', () => {
 
   it('flags a theme id that fell back instead of resolving', () => {
     const report = buildDiagnosticsReport({
-      version: '', userAgent: '', url: '', tabs: [], swControlled: false,
+      version: '',
+      userAgent: '',
+      url: '',
+      tabs: [],
+      swControlled: false,
       theme: {
         id: 'user:everforest-light-hard',
         resolvedId: 'catppuccin-mocha',
@@ -56,7 +60,11 @@ describe('buildDiagnosticsReport', () => {
 
   it('is quiet when the canvas and the UI agree', () => {
     const report = buildDiagnosticsReport({
-      version: '', userAgent: '', url: '', tabs: [], swControlled: false,
+      version: '',
+      userAgent: '',
+      url: '',
+      tabs: [],
+      swControlled: false,
       theme: {
         id: 'user:everforest-light-hard',
         resolvedId: 'user:everforest-light-hard',

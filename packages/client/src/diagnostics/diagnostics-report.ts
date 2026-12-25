@@ -45,7 +45,8 @@ export function buildDiagnosticsReport(input: DiagnosticsInput): string {
     `  registered:     ${input.theme.registered.join(', ') || '(none)'}`,
     `  xterm canvas:   ${input.theme.canvasBg ?? '(no terminal)'}`,
     `  ui --t-base:    ${input.theme.uiBase}` +
-      (input.theme.canvasBg && input.theme.canvasBg.toLowerCase() !== input.theme.uiBase.toLowerCase()
+      (input.theme.canvasBg &&
+      input.theme.canvasBg.toLowerCase() !== input.theme.uiBase.toLowerCase()
         ? '   << MISMATCH: canvas and UI disagree'
         : ''),
     '',

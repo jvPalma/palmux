@@ -63,6 +63,11 @@ export class WsClient {
     document.addEventListener('visibilitychange', this.onVisible);
   }
 
+  /** The connection there is now: another one after each reconnect. */
+  get link(): WebSocket | null {
+    return this.ws;
+  }
+
   connect(): void {
     if (this.destroyed) return;
     // Cut the previous socket loose FIRST. A socket we gave up on (the pong
@@ -143,22 +148,22 @@ export class WsClient {
     this.ws.onerror = null;
   }
 
-  /**
-   * This connection is to create a terminal: what is typed for it waits until `nameTerminal`, through
-   * a reconnect as well, because until then the server may still refuse the creation.
-   */
+  /** What is typed waits until `nameTerminal`, through a reconnect as well: the server has not said yet
+   *  that it has the terminal. */
   holdInput(): void {
     this.held = [];
     this.heldRoom = HELD_INPUT_MAX;
   }
 
   /**
-   * The server has said which terminal this is, undefined where it names none. Later reconnects ask for
-   * that one, and no more for what a new one was to run, which is the server's to keep from here on.
-   * What was typed for it goes out.
+   * The server has said which terminal this is, with no nonce where it names none. Later reconnects ask
+   * for that one, and no more for a new one or what that was to run, which is the server's to keep from
+   * here on. What was typed for it goes out.
    */
-  nameTerminal(nonce: string | undefined): void {
-    const url = this.url.replace(/&(?:tmux|nonce)=[^&]*/g, '');
+  nameTerminal(id: string, nonce: string | undefined): void {
+    const url = this.url
+      .replace(/&(?:new|tmux|nonce)=[^&]*/g, '')
+      .replace(/session=[^&]*/, `session=${id}`);
     this.url = nonce === undefined ? url : `${url}&nonce=${nonce}`;
     const held = this.held ?? [];
     this.held = null;

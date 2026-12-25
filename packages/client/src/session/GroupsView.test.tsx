@@ -38,7 +38,6 @@ const wired = new Map<
     chatOn?: boolean;
     nonce?: string;
     onEndCard?: unknown;
-    onIdTaken?: unknown;
     onAttached?: unknown;
   }
 >();
@@ -62,7 +61,6 @@ vi.mock('../terminal/TerminalPane', () => ({
     chatOn?: boolean;
     nonce?: string;
     onEndCard?: unknown;
-    onIdTaken?: unknown;
     onAttached?: unknown;
   }) => {
     wired.set(slot, rest);
@@ -400,7 +398,7 @@ describe('GroupsView chat over a terminal', () => {
   });
 
   // Under one id the list can have a terminal the pane was never let in to.
-  it('is for the terminal its pane was on last, and for a new one only once that is named', () => {
+  it('is for the terminal its pane was on last, and for a new one only once the server has it', () => {
     const tabs = [meta('0'), { ...meta('1'), nonce: 'bbbb0001' }];
     const nonce = () => screen.getByTestId('chat-1').dataset['nonce'];
     const told = { chatOn, openedNonces: new Map([['1', 'aaaa0001']]) };
@@ -409,11 +407,13 @@ describe('GroupsView chat over a terminal', () => {
     expect(wired.get('p1')?.nonce).toBe('bbbb0001');
     rerender(<GroupsView {...props(beside(), tabs, told)} />);
     expect(nonce()).toBe('aaaa0001');
-    const asked = { nonce: undefined };
-    rerender(
-      <GroupsView {...props(beside(), tabs, { ...told, newTerminals: new Map([['1', asked]]) })} />,
-    );
+    const asked = { ...told, newTerminals: [{ ...meta('1'), nonce: 'cccc0001' }] };
+    rerender(<GroupsView {...props(beside(), [meta('0')], asked)} />);
     expect(nonce()).toBeUndefined();
+    expect(wired.get('p1')?.nonce).toBe('cccc0001');
+    const made = { ...asked, openedNonces: new Map([['1', 'cccc0001']]) };
+    rerender(<GroupsView {...props(beside(), [meta('0')], made)} />);
+    expect(nonce()).toBe('cccc0001');
   });
 
   it('is not drawn for a tab no pane shows, nor for one that is no terminal', () => {
@@ -474,19 +474,17 @@ describe('GroupsView chat over a terminal', () => {
 });
 
 describe('GroupsView what a terminal is told', () => {
-  it('is the nonce of the tab it shows, and whom to tell which one it is on, that it ended, or that its id is taken', () => {
+  it('is the nonce of the tab it shows, and whom to tell which one it is on, or that it ended', () => {
     const onTerminalEndCard = () => {};
-    const onIdTaken = () => {};
     const onTerminalAttached = () => {};
     const tabs = [{ ...meta('0'), nonce: 'aaaa0000' }, meta('1')];
     const layout = singleLeaf([ref('0'), ref('1')], '0');
-    const told = { onTerminalEndCard, onIdTaken, onTerminalAttached };
+    const told = { onTerminalEndCard, onTerminalAttached };
     const { rerender } = render(<GroupsView {...props(layout, tabs, told)} />);
     expect(wired.get('p0')).toMatchObject({
       nonce: 'aaaa0000',
       onEndCard: onTerminalEndCard,
       onAttached: onTerminalAttached,
-      onIdTaken,
     });
     rerender(<GroupsView {...props(activate(layout, 'p0', '1'), tabs, told)} />);
     expect(wired.get('p0')?.nonce).toBeUndefined();

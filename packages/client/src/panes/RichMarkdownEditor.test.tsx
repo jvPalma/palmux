@@ -999,6 +999,19 @@ describe('a file the view cannot keep', () => {
     expect(puts).toEqual([]);
   });
 
+  it('an edit that leaves front matter at the top is kept, and is the last one here', async () => {
+    await open('# Intro\n\n---\n\ntitle: x\n\n---\n\nBody\n');
+    act(() => {
+      const { doc } = editorOf().state;
+      editorOf().commands.deleteRange({ from: 0, to: doc.child(0).nodeSize });
+    });
+    await tick(300);
+    const left = '---\n\ntitle: x\n\n---\n\nBody\n';
+    expect(await bufferOf()).toBe(left);
+    expect(screen.getByTestId('mock-markdown').textContent).toBe(left);
+    expect(screen.getByTestId('file-pane-note').textContent).toBe(NOTE);
+  });
+
   it('goes back to the formatted view once the text allows it', async () => {
     await openRefused(FRONT);
     const model = await modelOf();

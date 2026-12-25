@@ -6,9 +6,8 @@
 
 /** The terminal a pane is on, as one object for as long as it is that one. */
 export interface TerminalRef {
-  readonly id: string;
-  /** `TabMeta.nonce`. None while the pane is creating the terminal, until its own connection names it,
-   *  and with a server that names none. */
+  id: string;
+  /** `TabMeta.nonce`. None with a server that names none. */
   nonce: string | undefined;
 }
 
@@ -19,9 +18,10 @@ export interface Destination {
   readonly message: ((text: string) => boolean) | null;
 }
 
-/** Two without a name are the same only when they are one object: the id alone says nothing. */
+/** Two without a name are the same only when they are one object: the id says nothing, and a new
+ *  terminal can get another one. */
 export const sameTerminal = (one: TerminalRef, other: TerminalRef): boolean =>
-  one === other || (one.nonce !== undefined && one.nonce === other.nonce && one.id === other.id);
+  one === other || (one.nonce !== undefined && one.nonce === other.nonce);
 
 /** Whether `one` is still what `other` was, the terminal or the chat over it included. */
 export const sameDestination = (one: Destination, other: Destination): boolean =>

@@ -171,7 +171,11 @@ describe('WebPane', () => {
     const { rerender } = render(<WebPane tab={TAB} onChangeUrl={vi.fn()} onMenu={undefined} />);
     const before = screen.getByTestId('pane-iframe-4');
     rerender(
-      <WebPane tab={{ ...TAB, url: 'https://sb.local/next' }} onChangeUrl={vi.fn()} onMenu={undefined} />,
+      <WebPane
+        tab={{ ...TAB, url: 'https://sb.local/next' }}
+        onChangeUrl={vi.fn()}
+        onMenu={undefined}
+      />,
     );
     const after = screen.getByTestId('pane-iframe-4');
     expect(after).toBe(before);

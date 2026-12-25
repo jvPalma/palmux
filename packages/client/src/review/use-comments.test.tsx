@@ -133,7 +133,13 @@ describe('connectCommentsToStatus', () => {
   it('tells the store the rev of every status answer', () => {
     const observed: [string, number][] = [];
     const comments = {
-      ...createCommentsStore({ list: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), removeAll: vi.fn() }),
+      ...createCommentsStore({
+        list: vi.fn(),
+        create: vi.fn(),
+        update: vi.fn(),
+        remove: vi.fn(),
+        removeAll: vi.fn(),
+      }),
     };
     comments.observeRev = (repo, rev) => observed.push([repo, rev]);
     const status = fakeStatus(state({ commentsRev: 3 }));

@@ -201,10 +201,20 @@ describe('parseClientMessage kill', () => {
   });
 });
 
-describe('parseServerMessage idTaken', () => {
-  it('reads the refusal of a terminal whose id was taken meanwhile', () => {
-    expect(parseServerMessage(JSON.stringify({ type: 'idTaken' }))).toEqual({ type: 'idTaken' });
+const opened = (over: Record<string, unknown> = {}) =>
+  parseServerMessage(JSON.stringify({ type: 'opened', id: '3', nonce: '0f9a3c21', ...over }));
+
+describe('parseServerMessage opened', () => {
+  it('reads which terminal the attach is on, and its tab', () => {
+    expect(opened()).toEqual({ type: 'opened', id: '3', nonce: '0f9a3c21' });
   });
+
+  it.each([{ id: 'x' }, { id: undefined }, { nonce: '' }, { nonce: undefined }])(
+    'reads nothing from one with %j',
+    (over) => {
+      expect(opened(over)).toBeNull();
+    },
+  );
 });
 
 describe('parseClientMessage importTheme.content', () => {

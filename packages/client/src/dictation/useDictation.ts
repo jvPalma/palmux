@@ -165,7 +165,6 @@ export function useDictation<Place>({
     } finally {
       isAsking.current = false;
     }
-    const mimeType = pickMimeType();
     // Tap the stream for a level meter. Best-effort: an engine without
     // AudioContext still records, the meter simply stays absent.
     try {
@@ -183,7 +182,22 @@ export function useDictation<Place>({
     } catch {
       /* no meter; recording is unaffected */
     }
-    const rec = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    // Without this the microphone stays on, with no recording to stop.
+    const fail = () => {
+      for (const track of stream.getTracks()) track.stop();
+      releaseMeter();
+      recorder.current = null;
+      onError('Recording failed to start');
+    };
+    let rec: MediaRecorder;
+    let mimeType = '';
+    try {
+      mimeType = pickMimeType();
+      rec = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    } catch {
+      fail();
+      return;
+    }
     const chunks: Blob[] = [];
     rec.ondataavailable = (e) => {
       if (e.data.size > 0) chunks.push(e.data);
@@ -203,10 +217,7 @@ export function useDictation<Place>({
       // start() can throw (codec/container edge cases). Without this cleanup a
       // dead recorder stays in the ref and the next toggle stop()s it — which
       // throws again and wedges the state machine at 'working' forever.
-      for (const track of stream.getTracks()) track.stop();
-      releaseMeter();
-      recorder.current = null;
-      onError('Recording failed to start');
+      fail();
       return;
     }
     setState('recording');

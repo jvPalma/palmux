@@ -276,7 +276,11 @@ describe('FilePane', () => {
     // The path is breadcrumbs now: one crumb per segment, the whole path as its title.
     const path = screen.getByTestId('file-pane-path');
     expect(path).toHaveAttribute('title', '/p/CLAUDE.md');
-    expect(within(path).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['p', 'CLAUDE.md']);
+    expect(
+      within(path)
+        .getAllByRole('listitem')
+        .map((li) => li.textContent),
+    ).toEqual(['p', 'CLAUDE.md']);
     expect(screen.getByTestId('file-pane-mode-read')).not.toBeDisabled();
     expect(screen.getByTestId('file-pane-read')).toHaveAttribute('data-active', 'true');
     expect(screen.getByTestId('file-pane-edit')).toHaveAttribute('data-active', 'false');
@@ -882,8 +886,7 @@ describe('Explorer remembers its expanded folders', () => {
     '/work/sub': [file('deep.ts')],
   };
 
-  const seedOpen = (open: string[]) =>
-    localStorage.setItem(OPEN, JSON.stringify({ v: 1, open }));
+  const seedOpen = (open: string[]) => localStorage.setItem(OPEN, JSON.stringify({ v: 1, open }));
   const seedExpanded = (dirs: string[]): string => {
     const raw = JSON.stringify({ v: 1, dirs });
     localStorage.setItem(EXPANDED, raw);
@@ -1233,14 +1236,14 @@ describe('Explorer remembers its expanded folders', () => {
       expect(await screen.findByTestId('ft-row-/home/u/proj/src/main.ts')).toBeTruthy();
 
       await deleteRow('/home/u/proj');
-      await waitFor(() =>
-        expect(storedDirs()).toEqual({ v: 1, dirs: ['/home/u/docs'] }),
-      );
+      await waitFor(() => expect(storedDirs()).toEqual({ v: 1, dirs: ['/home/u/docs'] }));
       // The listing that showed it is re-read; the folder it held is no longer open.
       expect(screen.getByTestId('ft-row-/home/u/docs')).toHaveAttribute('aria-expanded', 'true');
       expect(screen.getByTestId('ft-row-/home/u/proj')).toHaveAttribute('aria-expanded', 'false');
       // The rows close their space over --mo-micro and are dropped after it.
-      await waitFor(() => expect(screen.queryByTestId('ft-row-/home/u/proj/src/main.ts')).toBeNull());
+      await waitFor(() =>
+        expect(screen.queryByTestId('ft-row-/home/u/proj/src/main.ts')).toBeNull(),
+      );
     });
 
     // `/home/u/pro` is a prefix of `/home/u/proj` as a STRING and not as a path.
@@ -1364,7 +1367,10 @@ describe('Explorer remembers its expanded folders', () => {
       first.unmount();
 
       // It comes back the moment the directory is readable again.
-      serve({ '/home/u': [folder('gone'), file('a.txt')], '/home/u/gone': [file('g.txt')] }, '/home/u');
+      serve(
+        { '/home/u': [folder('gone'), file('a.txt')], '/home/u/gone': [file('g.txt')] },
+        '/home/u',
+      );
       render(tree());
       expect(await screen.findByTestId('ft-row-/home/u/gone/g.txt')).toBeTruthy();
       expect(localStorage.getItem(EXPANDED)).toBe(raw);
@@ -1398,7 +1404,10 @@ describe('Explorer remembers its expanded folders', () => {
       seedOpen(['/home/u']);
       const raw = seedExpanded(['/home/u/link']);
       const link = (dir: boolean): Entry => ({ ...file('link'), dir, symlink: true });
-      serve({ '/home/u': [link(false), file('a.txt')], '/home/u/link': [file('l.txt')] }, '/home/u');
+      serve(
+        { '/home/u': [link(false), file('a.txt')], '/home/u/link': [file('l.txt')] },
+        '/home/u',
+      );
       render(tree());
       await screen.findByTestId('ft-row-/home/u/link');
       await settle();
@@ -1637,9 +1646,8 @@ describe('Explorer paths have one identity', () => {
   /** What a synced `explorerPins` becomes between the server and the tree: the wire
    *  subset, merged over the defaults, sanitised, which `loadSettings` repeats. */
   const roundTrip = (pins: string[]): string[] =>
-    sanitize(
-      mergeServerSettings(DEFAULTS, toServerSettings({ ...DEFAULTS, explorerPins: pins })),
-    ).explorerPins;
+    sanitize(mergeServerSettings(DEFAULTS, toServerSettings({ ...DEFAULTS, explorerPins: pins })))
+      .explorerPins;
 
   it('lists a folder named `report ` and its sibling `report`, each with its own entries', async () => {
     seedOpen(['/home/u']);
@@ -1962,7 +1970,11 @@ describe('Explorer bulk selection', () => {
           }),
         });
       }
-      return Promise.resolve({ ok: true, status: 200, json: async () => ({ path: '/', parent: null, entries: [] }) });
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ path: '/', parent: null, entries: [] }),
+      });
     });
 
     fireEvent.click(screen.getByTestId('ft-bulk-delete'));
@@ -2072,7 +2084,9 @@ describe('Explorer row enter and exit', () => {
     const listing = { current: [file('a.txt'), file('b.txt')] };
     serveEditable(listing);
     vi.spyOn(window, 'confirm').mockReturnValue(true);
-    render(<FileTree onOpenFile={onOpenFile} pins={[]} onPinsChange={vi.fn()} onNotice={vi.fn()} />);
+    render(
+      <FileTree onOpenFile={onOpenFile} pins={[]} onPinsChange={vi.fn()} onNotice={vi.fn()} />,
+    );
     await screen.findByTestId('ft-row-/b.txt');
 
     await deleteViaMenu('/b.txt');
@@ -2111,7 +2125,11 @@ describe('Explorer row enter and exit', () => {
       const dir = new URL(url, 'http://x').searchParams.get('dir');
       if (dir === '/pkg') await gate;
       const entries = dir === '/pkg' ? [file('inner.txt')] : [folder('pkg')];
-      return { ok: true, status: 200, json: async () => ({ path: dir ?? '/', parent: null, entries }) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ path: dir ?? '/', parent: null, entries }),
+      };
     });
     render(<FileTree onOpenFile={vi.fn()} pins={[]} onPinsChange={vi.fn()} />);
     fireEvent.click(await screen.findByTestId('ft-row-/pkg'));

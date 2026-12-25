@@ -22,7 +22,7 @@ import type { CSSProperties, ReactNode, RefObject } from 'react';
 import type { CliGoto, CliResultEntry, TabMeta, WebAppLink } from '@palmux/shared';
 import { ChatView } from '../agent/ChatView';
 import { firstFile } from '../terminal/pasteFile';
-import { TerminalPane, type AskedTerminal, type MobileGestures } from '../terminal/TerminalPane';
+import { TerminalPane, type MobileGestures } from '../terminal/TerminalPane';
 import { PaneHost } from '../panes/PaneHost';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
 import type { CreateSpec, QuickLink } from '../panes/DashboardBody';
@@ -90,8 +90,6 @@ interface GroupsViewProps {
   onCliGit: (repo: string) => { results: CliResultEntry[]; note?: string };
   onCliWeb: (url: string) => CliResultEntry;
   onFocusRequest: (slot: string) => void;
-  /** What is held of a terminal this window asked for, at the moment its pane opens a connection. */
-  askedTerminal?: ((id: string) => AskedTerminal | undefined) | undefined;
   terminalGestures: MobileGestures;
   /** The detached window this is, handed to every terminal for its data socket. Null/absent: the main window. */
   window?: string | null | undefined;
@@ -101,14 +99,12 @@ interface GroupsViewProps {
   onTerminalAttached?: ((id: string, nonce: string | null) => void) | undefined;
   /** Which terminal the pane of a tab was let in to last, by tab: whose chat that is. */
   openedNonces?: ReadonlyMap<string, string> | undefined;
-  /** The server would not create terminal `id` for this window (see `TerminalPane`). */
-  onIdTaken?: ((id: string) => void) | undefined;
   /** Ids of the terminals shown as their agent's chat. */
   chatOn?: ReadonlySet<string> | undefined;
   /** Swap a terminal between the chat and the terminal: the chat's own way back. */
   onToggleChat?: ((id: string) => void) | undefined;
-  /** Those terminals, by tab: what `tabs` has under the id of one can be another window's. */
-  newTerminals?: ReadonlyMap<string, AskedTerminal> | undefined;
+  /** The terminals this window has asked for and no list has yet. */
+  newTerminals?: readonly TabMeta[] | undefined;
   // ── PaneHost deps ──
   tabs: TabMeta[];
   webApps: WebAppLink[];
@@ -161,13 +157,11 @@ export const GroupsView = (props: GroupsViewProps) => {
     onCliGit,
     onCliWeb,
     onFocusRequest,
-    askedTerminal,
     terminalGestures,
     window: windowId,
     onTerminalEndCard,
     onTerminalAttached,
     openedNonces,
-    onIdTaken,
     chatOn,
     onToggleChat,
     newTerminals,
@@ -225,12 +219,14 @@ export const GroupsView = (props: GroupsViewProps) => {
 
   if (!layout) return null;
 
-  const nonceOf = (id: string) => (newTerminals?.get(id) ?? tabs.find((t) => t.id === id))?.nonce;
+  const newNonceOf = (id: string) => newTerminals?.find((t) => t.id === id)?.nonce;
+  const nonceOf = (id: string) => tabs.find((t) => t.id === id)?.nonce ?? newNonceOf(id);
   // Never the list's: a chat reads that terminal and types in it, and under one id the list can have a
-  // terminal the pane is not on. One still to come has no name yet, whatever had the id before it.
+  // terminal the pane is not on. One the server may still have to make has none, whatever had the id
+  // before it.
   const chatNonceOf = (id: string) => {
-    const asked = newTerminals?.get(id);
-    return asked ? asked.nonce : openedNonces?.get(id);
+    const [opened, asked] = [openedNonces?.get(id), newNonceOf(id)];
+    return asked === undefined || asked === opened ? opened : undefined;
   };
   const panes = leaves(layout);
   const multiple = panes.length > 1;
@@ -309,10 +305,8 @@ export const GroupsView = (props: GroupsViewProps) => {
                 onCliGit={onCliGit}
                 onCliWeb={onCliWeb}
                 onFocusRequest={onFocusRequest}
-                askedTerminal={askedTerminal}
                 window={windowId ?? undefined}
                 nonce={nonceOf(active.id)}
-                onIdTaken={onIdTaken}
                 onEndCard={onTerminalEndCard}
                 onAttached={onTerminalAttached}
                 chatOn={chatOn?.has(active.id) ?? false}

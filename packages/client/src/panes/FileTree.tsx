@@ -28,14 +28,7 @@ import { useLeavingItems } from '../ui/useLeavingItems';
 import { downloadFromServer } from '../terminal/download';
 import { entryIconUrl, iconIndex, loadIconIndex, type IconIndex } from './file-icons';
 import { fetchDirListing, type FileEntry } from './files-api';
-import {
-  addPin,
-  explorerRoots,
-  isPinned,
-  removePin,
-  rootLabel,
-  rootParent,
-} from './explorer-pins';
+import { addPin, explorerRoots, isPinned, removePin, rootLabel, rootParent } from './explorer-pins';
 import {
   forgetDeletedDirs,
   readExpandedDirs,
@@ -659,45 +652,45 @@ export const FileTree = ({ onOpenFile, pins, onPinsChange, onNotice }: FileTreeP
   // or closed does not rebuild the others.
   const rowsByRoot = useMemo(() => {
     const build = (from: string): Row[] => {
-    const out: Row[] = [];
-    const walk = (dir: string, depth: number): void => {
-      const state = dirs[dir];
-      if (!state) return;
-      if (state.status === 'loading') {
-        out.push({ type: 'note', key: `${dir} load`, dir, depth, text: 'Loading…', tone: 'dim' });
-        return;
-      }
-      if (state.status === 'error') {
-        out.push({
-          type: 'note',
-          key: `${dir} err`,
-          dir,
-          depth,
-          text: state.message,
-          tone: 'error',
-        });
-        return;
-      }
-      if (state.entries.length === 0) {
-        out.push({ type: 'note', key: `${dir} empty`, dir, depth, text: 'empty', tone: 'dim' });
-        return;
-      }
-      for (const entry of state.entries) {
-        const path = childPath(dir, entry.name);
-        const open = entry.dir && expanded.has(path);
-        out.push({
-          type: 'entry',
-          key: path,
-          path,
-          name: entry.name,
-          depth,
-          kind: kindOf(entry),
-          open,
-          icon: entryIconUrl(icons, entry.name, entry.dir, open),
-        });
-        if (open) walk(path, depth + 1);
-      }
-    };
+      const out: Row[] = [];
+      const walk = (dir: string, depth: number): void => {
+        const state = dirs[dir];
+        if (!state) return;
+        if (state.status === 'loading') {
+          out.push({ type: 'note', key: `${dir} load`, dir, depth, text: 'Loading…', tone: 'dim' });
+          return;
+        }
+        if (state.status === 'error') {
+          out.push({
+            type: 'note',
+            key: `${dir} err`,
+            dir,
+            depth,
+            text: state.message,
+            tone: 'error',
+          });
+          return;
+        }
+        if (state.entries.length === 0) {
+          out.push({ type: 'note', key: `${dir} empty`, dir, depth, text: 'empty', tone: 'dim' });
+          return;
+        }
+        for (const entry of state.entries) {
+          const path = childPath(dir, entry.name);
+          const open = entry.dir && expanded.has(path);
+          out.push({
+            type: 'entry',
+            key: path,
+            path,
+            name: entry.name,
+            depth,
+            kind: kindOf(entry),
+            open,
+            icon: entryIconUrl(icons, entry.name, entry.dir, open),
+          });
+          if (open) walk(path, depth + 1);
+        }
+      };
       // Before the root listing lands there is no path to walk from, but the
       // request still has a state: showing nothing would make a failed "where is
       // home?" call look like an empty filesystem.
@@ -892,9 +885,7 @@ export const FileTree = ({ onOpenFile, pins, onPinsChange, onNotice }: FileTreeP
           with no exit is how a file tree stops responding to clicks. */}
       {pickedSet && (
         <div className="ft-bulk" data-testid="ft-bulk">
-          <span className="ft-bulk-count">
-            {pickedSet.size} selected
-          </span>
+          <span className="ft-bulk-count">{pickedSet.size} selected</span>
           <Button
             size="sm"
             variant="ghost"
@@ -915,7 +906,12 @@ export const FileTree = ({ onOpenFile, pins, onPinsChange, onNotice }: FileTreeP
             <Icon name="close" size={14} />
             Delete
           </Button>
-          <Button size="sm" variant="ghost" data-testid="ft-bulk-cancel" onClick={() => setPicked(null)}>
+          <Button
+            size="sm"
+            variant="ghost"
+            data-testid="ft-bulk-cancel"
+            onClick={() => setPicked(null)}
+          >
             Cancel
           </Button>
         </div>

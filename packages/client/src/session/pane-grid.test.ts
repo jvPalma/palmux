@@ -628,9 +628,15 @@ describe('swapTab', () => {
     expect([tabIds(hidden), hidden.active]).toEqual([['1', '7'], '1']);
   });
 
+  it('makes a tab another kind where it is', () => {
+    const editor = leafById(swapTab(l, '1', ref('1', 'editor')), 'p0');
+    expect(editor).toMatchObject({ tabs: [ref('1', 'editor'), ref('2')], active: '1' });
+  });
+
   it('is the same layout for a tab no pane holds, or a new one that a pane holds already', () => {
     expect(swapTab(l, '9', ref('7'))).toBe(l);
     expect(swapTab(l, '1', ref('3'))).toBe(l);
+    expect(swapTab(l, '1', ref('1'))).toBe(l);
   });
 });
 
@@ -844,11 +850,10 @@ describe('reconcile', () => {
     expect(leaves(reconcile(l, metas('1'), ['1'], none))).toHaveLength(1);
   });
 
-  it('a pending id takes the kind the broadcast states', () => {
+  // The list is from before the terminal, and the next one has it.
+  it('a pending id stays what this window put there, whatever a list has under it', () => {
     const l = layoutOf(row(1, leaf('p0', ['1'], 0.5), leaf('p1', ['9'], 0.5)), 'p1', 2);
-    const next = reconcile(l, [meta('1'), meta('9', 'editor')], ['1'], new Set(['9']));
-    expect(leafById(next, 'p1').tabs).toEqual([ref('9', 'editor')]);
-    expect(leafById(next, 'p1').active).toBe('9');
+    expect(reconcile(l, [meta('1'), meta('9', 'editor')], ['1'], new Set(['9']))).toBe(l);
   });
 
   it('a pending id of the same kind is left alone', () => {

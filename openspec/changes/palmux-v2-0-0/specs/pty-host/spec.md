@@ -126,8 +126,8 @@ A new terminal SHALL NOT take the state of an older one with the same id, whiche
 - **THEN** that tab does not come back
 
 #### Scenario: Reopen at once
-- **WHEN** the owner closes a terminal whose shell traps SIGHUP and opens a new terminal within a second, and the new one is given the same id
-- **THEN** the new terminal gets its own fresh shell once the old one has ended, and the old shell's exit removes neither the new tab nor its saved state
+- **WHEN** the owner closes a terminal whose shell traps SIGHUP and opens a new terminal within a second, from a window that asks for the same id
+- **THEN** the new terminal gets another id and its own fresh shell at once, and the old shell's exit removes neither the new tab nor its saved state
 
 #### Scenario: Crash after an exit was processed
 - **WHEN** a shell exits, the server tells the host to forget it, and the server is killed at once

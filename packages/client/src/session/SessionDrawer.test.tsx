@@ -155,7 +155,9 @@ afterEach(() => void fireEvent.keyDown(document));
 
 describe('preview rows', () => {
   it('marks a preview row with the class and a label without the number', () => {
-    renderDrawer({ tabs: [...TABS, { id: '7', kind: 'editor', url: '/a/notes.md', preview: true }] });
+    renderDrawer({
+      tabs: [...TABS, { id: '7', kind: 'editor', url: '/a/notes.md', preview: true }],
+    });
     const r = screen.getByTestId('drawer-session-7');
     expect(r).toHaveClass('preview');
     expect(r).toHaveAttribute('aria-label', 'notes.md, preview');

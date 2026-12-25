@@ -64,8 +64,10 @@ afterAll(async () => {
 /** Attach a data socket to terminal `id`, collecting its text frames, once `ready` arrives. */
 function attach(id: string): Promise<{ ws: WebSocket; messages: ServerMessage[] }> {
   return new Promise((resolve) => {
-    const nonce = registry.tabs().find((tab) => tab.id === id)?.nonce ?? '';
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?session=${id}&nonce=${nonce}`);
+    const nonce = registry.tabs().find((tab) => tab.id === id)?.nonce ?? `0a1b2c0${id}`;
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws?session=${id}&client=${nonce}&new=${nonce}`,
+    );
     const messages: ServerMessage[] = [];
     ws.on('message', (data, isBinary) => {
       if (isBinary) return;

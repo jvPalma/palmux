@@ -11,6 +11,7 @@ import { EditorState, Selection } from '@tiptap/pm/state';
 import type * as Monaco from 'monaco-editor';
 import type { RichBufferApi } from './EditorPane';
 import {
+  hasFrontMatter,
   isTooBig,
   lastText,
   loadMarkdown,
@@ -106,6 +107,12 @@ export function bindBuffer(
     }
     settled();
     write(text);
+    // The edit took away what stood above it, or made it too much. The text is kept, and this view may not write it now.
+    if (hasFrontMatter(text) || isTooBig(model.getValue(undefined, true))) {
+      held = -1;
+      source = null;
+      if (visible) load();
+    }
     return true;
   };
 
@@ -148,6 +155,7 @@ export function bindBuffer(
       visible = false;
     },
     end: () => {
+      visible = false;
       flush();
       api.setView(null);
       stopFollowing();

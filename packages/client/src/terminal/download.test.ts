@@ -53,9 +53,11 @@ describe('downloadLiteral', () => {
     vi.stubGlobal('fetch', fetchMock);
     const saved: string[] = [];
     Object.assign(URL, { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} });
-    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-      saved.push(this.download);
-    });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(
+      function (this: HTMLAnchorElement) {
+        saved.push(this.download);
+      },
+    );
     return { fetchMock, saved };
   };
 
@@ -111,7 +113,10 @@ describe('downloadLiteral', () => {
   });
 
   it('reports an unreachable server', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new TypeError('network'))));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Promise.reject(new TypeError('network'))),
+    );
     expect(await downloadLiteral('/work/a.zip')).toBe('Download failed — server unreachable');
   });
 

@@ -277,7 +277,9 @@ describe('editorWrap setting', () => {
   it('sanitises a non-boolean to true and keeps a boolean', () => {
     expect(sanitize(fullSettings({ editorWrap: false })).editorWrap).toBe(false);
     for (const bad of ['no', 0, null]) {
-      expect(sanitize(fullSettings({ editorWrap: bad as unknown as boolean })).editorWrap).toBe(true);
+      expect(sanitize(fullSettings({ editorWrap: bad as unknown as boolean })).editorWrap).toBe(
+        true,
+      );
     }
   });
 

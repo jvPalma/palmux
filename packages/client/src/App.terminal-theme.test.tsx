@@ -191,9 +191,7 @@ describe('the real terminal names its detached window on the data socket', () =>
   it('claims the window in a detached window', () => {
     bootAt('/window/wq3k9x2m1ab?tab=0', { id: '0', kind: 'terminal', window: 'wq3k9x2m1ab' });
     expect(dataUrls()).toHaveLength(1);
-    expect(dataUrls()[0]).toMatch(
-      /\/ws\?session=0&kind=terminal&client=[^&]+&window=wq3k9x2m1ab&nonce=$/,
-    );
+    expect(dataUrls()[0]).toMatch(/\/ws\?session=0&kind=terminal&client=[^&]+&window=wq3k9x2m1ab$/);
   });
 
   it('claims nothing in the main window', () => {

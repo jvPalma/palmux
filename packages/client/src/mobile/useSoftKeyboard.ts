@@ -148,10 +148,9 @@ export function useSoftKeyboard(params: UseSoftKeyboardParams): SoftKeyboardCont
     let begunIn: TerminalRef | undefined;
     /** The rest of this composition is for no terminal. */
     let isIgnored = false;
-    const isElsewhere = () => {
-      const now = getTerminal();
-      return begunIn !== now && !(begunIn && now && sameTerminal(begunIn, now));
-    };
+    const isSame = (a: TerminalRef | undefined, b: TerminalRef | undefined) =>
+      a === b || (a !== undefined && b !== undefined && sameTerminal(a, b));
+    const isElsewhere = () => !isSame(begunIn, getTerminal());
 
     const onBeforeInput = (e: Event) => {
       const ie = e as InputEvent;
@@ -245,7 +244,10 @@ export function useSoftKeyboard(params: UseSoftKeyboardParams): SoftKeyboardCont
           const tail = committed.slice(-n);
           if (next.startsWith(tail)) {
             composed = tail;
-            begunIn = typedIn.at(-n);
+            const homes = typedIn.slice(-n);
+            begunIn = homes[0];
+            // Typed in two terminals, it is a word in neither.
+            if (!homes.every((home) => isSame(home, begunIn))) isIgnored = true;
             break;
           }
         }

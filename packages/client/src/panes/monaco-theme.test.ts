@@ -4,12 +4,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ColorProfile } from '@palmux/shared';
-import {
-  buildMonacoTheme,
-  editorProfile,
-  onEditorProfile,
-  setEditorProfile,
-} from './monaco-theme';
+import { buildMonacoTheme, editorProfile, onEditorProfile, setEditorProfile } from './monaco-theme';
 
 const DARK: ColorProfile = {
   id: 'test-dark',
@@ -21,7 +16,13 @@ const DARK: ColorProfile = {
     0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xb4befe,
   ],
 };
-const LIGHT: ColorProfile = { ...DARK, id: 'test-light', name: 'Test Light', bg: 0xeff1f5, fg: 0x4c4f69 };
+const LIGHT: ColorProfile = {
+  ...DARK,
+  id: 'test-light',
+  name: 'Test Light',
+  bg: 0xeff1f5,
+  fg: 0x4c4f69,
+};
 
 const ruleFor = (p: ColorProfile, token: string) =>
   buildMonacoTheme(p).rules.find((r) => r.token === token);

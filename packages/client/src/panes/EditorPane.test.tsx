@@ -655,7 +655,11 @@ describe('EditorPane over a file path', () => {
     [415, 'binary file'],
     [415, 'not valid UTF-8 text'],
   ])('reports a %i refusal to its host as unreadable', async (status, error) => {
-    fetchMock.mockImplementation(async () => ({ ok: false, status, json: async () => ({ error }) }));
+    fetchMock.mockImplementation(async () => ({
+      ok: false,
+      status,
+      json: async () => ({ error }),
+    }));
     const onUnreadable = vi.fn();
     render(
       <EditorPane
@@ -1535,7 +1539,11 @@ describe('EditorPane live reload', () => {
       ctrlS();
       await waitFor(() => expect(raised(onConflict)).toHaveLength(1));
       getReply = () =>
-        answer({ text: 'their edit', path: FILE, size: 10 }, 200, header === null ? {} : { etag: header });
+        answer(
+          { text: 'their edit', path: FILE, size: 10 },
+          200,
+          header === null ? {} : { etag: header },
+        );
       act(() => raised(onConflict)[0]?.reload());
       await waitFor(() => expect(last(onConflict)).toMatchObject({ pending: false }));
       expect(value).toBe('my edit');
@@ -1603,21 +1611,24 @@ describe('EditorPane live reload', () => {
   it.each([
     ['refused again', () => undefined],
     ['lost on the network', () => Promise.reject(new TypeError('Failed to fetch'))],
-  ])('an Overwrite %s keeps autosave stopped for an edit typed while it was out', async (_, end) => {
-    const { onConflict, first } = await inConflict();
-    disk = { text: 'their edit, again', etag: '"e3"' };
-    hold = 'put';
-    act(() => first.overwrite());
-    await waitFor(() => expect(puts).toHaveLength(2));
-    simulateEdit('my edit, and more');
-    await tick(2500);
-    hold = null;
-    await act(async () => held[0]?.(end()));
-    await waitFor(() => expect(last(onConflict)).toMatchObject({ pending: false }));
-    await tick(20_000);
-    expect(puts).toHaveLength(2);
-    expect(value).toBe('my edit, and more');
-  });
+  ])(
+    'an Overwrite %s keeps autosave stopped for an edit typed while it was out',
+    async (_, end) => {
+      const { onConflict, first } = await inConflict();
+      disk = { text: 'their edit, again', etag: '"e3"' };
+      hold = 'put';
+      act(() => first.overwrite());
+      await waitFor(() => expect(puts).toHaveLength(2));
+      simulateEdit('my edit, and more');
+      await tick(2500);
+      hold = null;
+      await act(async () => held[0]?.(end()));
+      await waitFor(() => expect(last(onConflict)).toMatchObject({ pending: false }));
+      await tick(20_000);
+      expect(puts).toHaveLength(2);
+      expect(value).toBe('my edit, and more');
+    },
+  );
 
   // LR2-13: the header's error belongs to the conflict it was reported in.
   it('clears an error a Reload reported once the conflict ends through a check', async () => {
@@ -1684,7 +1695,9 @@ describe('EditorPane live reload', () => {
     await waitFor(() => expect(puts).toHaveLength(2));
     hold = null;
     await act(async () => held[0]?.(Promise.reject(new TypeError('Failed to fetch'))));
-    await waitFor(() => expect(onSaveError).toHaveBeenLastCalledWith('could not overwrite the file'));
+    await waitFor(() =>
+      expect(onSaveError).toHaveBeenLastCalledWith('could not overwrite the file'),
+    );
     expect(last(onConflict)).toMatchObject({ pending: false });
   });
 

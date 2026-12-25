@@ -74,9 +74,10 @@ export async function deletePaths(paths: string[]): Promise<DeleteResult[]> {
     credentials: 'same-origin',
     body: JSON.stringify({ paths }),
   });
-  const body = (await res.json().catch(() => null)) as
-    | { results?: DeleteResult[]; error?: string }
-    | null;
+  const body = (await res.json().catch(() => null)) as {
+    results?: DeleteResult[];
+    error?: string;
+  } | null;
   if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
   return body?.results ?? [];
 }

@@ -13,6 +13,7 @@ import { loadImageModule } from './image-module';
 import { TerminalPane } from './TerminalPane';
 
 interface FakeSocket {
+  link: WebSocket | null;
   url: string;
   inputs: string[];
   message: (msg: ServerMessage) => void;
@@ -22,6 +23,7 @@ const { sockets } = vi.hoisted(() => ({ sockets: [] as FakeSocket[] }));
 
 vi.mock('../lib/ws', () => ({
   WsClient: class {
+    link: WebSocket | null = null;
     inputs: string[] = [];
     private readonly messageHandlers: Array<(msg: ServerMessage) => void> = [];
     private readonly binaryHandlers: Array<(buf: ArrayBuffer) => void> = [];
@@ -268,7 +270,7 @@ describe('a device-attributes query', () => {
   it('is left to a server that answers it', async () => {
     render(view('0', phone));
     const socket = socketFor('0');
-    socket.message({ type: 'opened', nonce: '00000000' });
+    socket.message({ type: 'opened', id: '0', nonce: '00000000' });
     socket.message({ type: 'ready', answersDa1: true } as ServerMessage);
     socket.binary(DA1);
     await parsed();
@@ -467,6 +469,29 @@ it('gives the clipboard to the program that asked for it, though the pane shows 
   await parsed();
   expect(socketFor('a').inputs).toEqual([`\x1b]52;c;${btoa('secret')}\x07`]);
   expect(socketFor('b').inputs).toEqual([]);
+});
+
+// The connection can be another one by the time the user answers, with a new shell behind it.
+it('gives the clipboard to no shell once the connection of the one that asked is over', async () => {
+  let allow: (text: string) => void = () => {};
+  const readText = vi.fn(() => new Promise<string>((resolve) => (allow = resolve)));
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
+  render(view('a'));
+  const socket = socketFor('a');
+  const connect = () => {
+    socket.link = {} as WebSocket;
+    socket.message({ type: 'opened', id: 'a', nonce: 'aaaaaaaa' });
+  };
+  connect();
+  socket.binary('\x1b]52;c;?\x07');
+  await vi.waitFor(() => expect(readText).toHaveBeenCalled());
+  connect();
+  allow('secret');
+  await parsed();
+  expect(socket.inputs).toEqual([]);
+  socket.binary('\x1b[5n');
+  await parsed();
+  expect(socket.inputs).toEqual(['\x1b[0n']);
 });
 
 // What the user types is not a report. A replay waiting its turn in the queue holds nothing back.

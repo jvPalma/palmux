@@ -74,7 +74,7 @@ vi.mock('../lib/ws', () => ({
       return true;
     }
     holdInput() {}
-    nameTerminal(nonce: string) {
+    nameTerminal(_id: string, nonce: string) {
       this.nonces.push(nonce);
     }
     sendInput() {
@@ -338,6 +338,10 @@ describe('TerminalPane under the chat', () => {
 
     rerender(paneWith('3', { registry, chatOn: false }));
     expect(uploadParams.destination().message).toBeNull();
+    act(() => sockets[0]!.message({ type: 'opened', id: '3', nonce: '0a1b2c3d' }));
+    // Its shell may still fail to start, and the path would be gone.
+    expect(uploadParams.sendToPty('/tmp/shot.png')).toBe(false);
+    act(() => sockets[0]!.message({ type: 'snapshot' }));
     expect(uploadParams.sendToPty('/tmp/shot.png')).toBe(true);
     expect(registry.apiFor('p0')?.paste('ls')).toBe(true);
     expect(typed.mock.calls).toEqual([['/tmp/shot.png'], ['ls']]);
@@ -435,11 +439,11 @@ describe('TerminalPane nonce', () => {
     sockets.length = 0;
   });
 
-  it('names the terminal it attaches to, or says that this window creates it', () => {
+  it('names the terminal it attaches to, where the list has a name for it', () => {
     const { rerender } = render(paneWith('3', { nonce: '0a1b2c3d' }));
     expect(nonceOf('3')).toBe('0a1b2c3d');
     rerender(paneWith('4', {}));
-    expect(nonceOf('4')).toBe('');
+    expect(nonceOf('4')).toBeNull();
   });
 
   it('keeps the socket when the list brings the nonce, which is for no reconnect of this pane yet', () => {
@@ -457,7 +461,7 @@ describe('TerminalPane nonce', () => {
     act(() => screen.getByTestId('exit-reconnect').click());
     const now = socketFor('3');
     act(() => {
-      now.message({ type: 'opened', nonce: '0a1b2c3d' });
+      now.message({ type: 'opened', id: '3', nonce: '0a1b2c3d' });
       now.message({
         type: 'ready',
         cols: 80,

@@ -601,42 +601,8 @@ describe('the gate', () => {
   it.each([
     ['a rule that is not front matter', '---\n\n# a\n'],
     ['a rule over a line that reads like metadata', '---\n\ntitle: Hello\n\nBody\n'],
-    ['rules around text', '---\n\n# a\n\nSee https://a.example for it\n\n---\n\n- b\n'],
-    ['rules around a list', '---\n\n- a: b\n\n---\n\nc\n'],
-    ['a list whose item goes on with a colon', '---\n\n- a: b\n  title: x\n---\n\nBody\n'],
-    ['rules around emphasis with a colon', '---\n\n*Note: run it first.*\n\n---\n\nc\n'],
-    ['the same with a space before the colon', '---\n\n**Note** : run it first.\n\n---\n\nc\n'],
-    ['rules around text under emphasis', '---\n\nTo do: this\n\n**Now**: that\n\n---\n\nc\n'],
-    ['rules around a word in brackets', '---\n\n[TODO]\n\n---\n\nc\n'],
-    ['rules around a link and a colon', '---\n\n[Setup](./setup.md): first\n\n---\n\nc\n'],
-    ['rules around text and a picture', '---\n\nSee: this\n\n![a](a.png)\n\n---\n\nc\n'],
-    ['rules around text and a link', '---\n\nSee: [a](a.md)\n\nThen go on.\n\n---\n\nc\n'],
-    ['rules around code and a colon', '---\n\n`a`: the first\n\n---\n\nc\n'],
-    ['rules around a table with a colon', '---\n\n| a: b |\n|---|\n| c |\n\n---\n\nc\n'],
-    ['rules around an entity on its own', '---\n\n&nbsp;\n\n---\n\nc\n'],
-    ['rules around a nested list', '---\n\n* a: b\n  - c: d\n\n---\n\nc\n'],
-    ['rules around a picture', '---\n\n![a](a.png)\n\n---\n\nc\n'],
-    ['rules around a link', '---\n\n[Setup](./setup.md)\n\n---\n\n# Next\n'],
-    ['rules around a link over two lines', '---\n\n[Set\nup](./setup.md): first\n\n---\n\nc\n'],
-    ['rules around text in brackets', '---\n\n[x] done\n\n---\n\nc\n'],
-    ['rules around a quote in a list', '---\n\n- "a\n  \\"b\\": c"\n- d\n\n---\n\nc\n'],
-    ['rules around a list with an apostrophe', "---\n\n- 'Twas the night\n- b\n\n---\n\nc\n"],
-    ['rules around an example of yaml', '---\n\n```yaml\ntitle: x\n```\n\n---\n\nc\n'],
-    [
-      'rules around a step with an example',
-      '---\n\n- Add this:\n\n  ```yaml\n  title: x\n  ```\n\n---\n\nc\n',
-    ],
-    ['rules around text with a colon', '---\n\nNote: run it first.\n\nThen go on.\n\n---\n\nc\n'],
-    ['the same with the colon further down', '---\n\nGo on.\n\nNote: it takes long.\n\n---\n\nc\n'],
-    ['rules around a bold word and a colon', '---\n\n**Note**: run it first.\n\n---\n\nc\n'],
-    ['rules around a quote', '---\n\n> Note: run it first.\n\n---\n\nc\n'],
-    ['rules around an entity', '---\n\n&copy; us\n\n---\n\nc\n'],
-    ['rules around an indented example', '---\n\n# Example\n\n    title: hello\n\n---\n\nBody\n'],
-    ['the same with a tab and more lines', '---\n\n\ta:\n\t  - b\n\n  \tc: d\n---\n\nBody\n'],
-    ['text under a value in quotes', '---\n\n-draft: "a\nb"\n\nPlain text.\n\n---\n\nBody\n'],
-    ['text under a link over two lines', '---\n\nSee: [the\nguide](a.md)\n\nGo on.\n\n---\n\nc\n'],
-    ['quotes in a text over two lines', '---\n\nNote: the "old\nway" is gone.\n\n---\n\nc\n'],
-    ['two rules', '---\n\n---\n'],
+    ['a rule over a table', '---\n\n| a | b |\n| --- | --- |\n| c | d |\n'],
+    ['two rules under a heading', '# a\n\n---\n\nb: c\n\n---\n\nd\n'],
     ['a placeholder in angle brackets', 'open <config> now\n'],
     ['tasks and bullets in one list', '- [ ] a\n- b\n* [x] c\n'],
     ['a picture alone in a list item', '- ![a](a.png)\n- b\n'],
@@ -646,66 +612,26 @@ describe('the gate', () => {
     expect(reconcile(codec, source, doc)).toBe(text);
   });
 
-  // The parsers of YAML disagree on what a name, a line and a space are: the widest reading counts.
+  // What is between the two can be YAML that no short rule tells from text, so nothing is guessed.
   it.each([
-    ['an alias as a key', 'name: &key title\n\n*key : Sample'],
-    ['an alias right before its colon', 'name: &key title\n*key: Sample'],
-    ['an alias with nothing after its colon', 'name: &key title\n*key :\n  - a'],
-    ['an alias with an accent and a star', 'name: &é*è title\n*é*è : Sample'],
-    ['an alias behind the mark of a key', 'name: &key title\n? *key\n: Sample'],
-    ['an anchor over all of it', '&all\n# c\ntitle: x'],
-    ['an anchor and a tag on a key', '&a !!str title: x'],
-    ['an anchor that reads as an entity', '&copy; title: x'],
-    ['the same on its own line', '&nbsp;\ntitle: x'],
-    ['a tag further in than the keys', '  !!map\ntitle: |\n x'],
-    ['a tag in angle brackets', '!<tag:yaml.org,2002:str> title: x'],
-    ['a tag with no name', '! title: x'],
-    ['a set', '!!set\n? a\n? b'],
-    ['a merge key', 'a: &a {b: c}\n<<: *a\n<<: [*a, *a]'],
-    ['a list as a key', '? - a\n  - b\n: c'],
-    ['text over lines as a key', '? |\n  ```\n  a\n: b'],
-    ['a key and a value under their marks', '?\n  a\n:\n  b'],
-    ['a list in brackets as a key', '[a, b]: c'],
-    ['the same with a bracket in quotes', '["a]b", c] : d'],
-    ['a mapping in brackets as a key', '{a: b}: c'],
-    ...['|', '>', '|-', '>-', '|+', '>+', '|2', '>2-', '|+2'].map((mark) => [
-      `a block marked ${mark}`,
-      `a: ${mark} # c\n   # b\n  *b*\n\n  \`\`\`\nc: "d\n*e*"`,
-    ]),
-    ['a block that quotes fences', 'a: |\n  ```\n  ```js\n  ```\nb: "c\n*d*"'],
-    ['a block marked at the margin', 'title:\n|\n  a\nb: c'],
-    ['comments between keys', '# *a*\ntitle: x # b\n\n#c\n  # d\ne: f'],
-    ['a directive', '%YAML 1.2'],
-    ['a mapping in braces', '{ title: x, tags: [a, b] } # c'],
-    ['the same over lines', '{title: x,\n  *a*: b\n  }'],
-    ['the end of a list in single quotes', "tags: ['a]', 'it''s',\n  b]\nc: d"],
-    ['values over lines one after another', 'a: "b\n*c*"\nd: [e,\n*f*]\ng: \'h\n*i*\''],
-    ['a value that is not closed', 'title: "a\n*b*'],
-    ['a quote that is part of a word in brackets', 'a: [b "c, [d" ],\n*e*]'],
-    ['json with brackets in its quotes', '{"a":"]}",\n"b":["}"],\n"c":1}'],
-    ['a quote that is open in a text', 'a: |\n  say "b\nc: ["d",\n*e*]'],
-    ['the same beside a key', 'a:\n- b: |\n    "c\n  d: "e\n*f*"'],
-    ['a key far in under an anchor', '&a\n    title: x'],
-    ['quotes that close and then open', 'a: "b" # "c"\nd: "e \\\\\\"\n*f*"'],
-    ['keys with spaces', 'the first key: a\nthe second (key) : b'],
-    ['keys in other alphabets', 'título: a\n名前: b\n😀: c'],
-    ['keys of signs', '~: a\n=: b\n:c: d\n?e: f\n--g: h\n+ i: j\n<k>: l\n__m__: n'],
-    ['a key that reads as a fence', '~~~: x'],
-    ['a tab around the colon', 'title\t:\tx\ntags:\t"a\n*b*"'],
-    ['a key that starts with a no-break space', '\u00a0title: x'],
-    ['a no-break space behind a sign', '-\u00a0a: b\n\u00a0# c: d'],
-    ['the end of a document with a comment', 'title: x\n... # c\n*a*'],
-    ['the start of another', 'title: x\n--- # c\n*a*'],
-    ['line separators in a value', 'title: a\u2028b\u2029c\u0085d'],
-    ['a line separator in a key', 'a\u2028b: c'],
-  ])('refuses the yaml of %s', (_name, yaml) => {
-    expect(loadMarkdown(codec, `---\n\n${yaml}\n---\n\nBody\n`) === null).toBe(true);
-    expect(loadMarkdown(codec, `---\n\n${yaml}\n\n...\n\nBody\n`) === null).toBe(true);
+    [
+      'a comment under its directive',
+      '%YAML 1.2\n# Site settings\n---\n\n    title: Hello\n\n---\n',
+    ],
+    ['directives', '%YAML 1.2\n%TAG ! !a\n---\n\ntitle: x\n---\n'],
+    ['a no-break space before a sign in braces', '---\n\n{issue\u00a0#1: [a],\n*b*: c\n}\n---\n'],
+    ['a quote behind a question mark in braces', '---\n\n{query: ?"open,\nclose: "}"\n}\n---\n'],
+    ['keys as far in as code', '---\n\n    title: x\n    tags: [a]\n\n---\n'],
+    ['a line separator in a key', '---\n\na\u2028b: c\n---\n'],
+    ['the end of a document with a comment', '---\n\ntitle: x\n... # c\n'],
+    ['the start of another', '---\n\ntitle: x\n--- # c\n'],
+    ['nothing in it', '---\n---\n'],
+  ])('refuses front matter with %s', (_name, yaml) => {
+    expect(loadMarkdown(codec, `${yaml}\nBody\n`) === null).toBe(true);
   });
 
-  it('refuses yaml that begins with its directives', () => {
-    const text = '%YAML 1.2\n%TAG ! !a\n---\n\ntitle: x\n---\n\nBody\n';
-    expect(loadMarkdown(codec, text) === null).toBe(true);
+  it('refuses a rule at the top with another one below, whatever is between them', () => {
+    expect(loadMarkdown(codec, '---\n\n# a\n\n---\n\n- b\n') === null).toBe(true);
   });
 
   it('refuses a text over the size limit', () => {

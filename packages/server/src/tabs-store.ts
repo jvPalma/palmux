@@ -27,11 +27,6 @@ export interface PersistedTab {
   command?: string;
   /** A closed terminal whose shell has not ended: unlisted, its id still taken. */
   closing?: true;
-  /**
-   * Beside `closing` only: the tab that has the id once the shell has ended. It is in here and not
-   * a record of its own because an old server reads one record per id.
-   */
-  next?: PersistedTab;
 }
 
 /** Group metadata, persisted in a SIDECAR (groups.json) so tabs.json keeps its
@@ -84,7 +79,6 @@ function parsePersistedTab(item: unknown): PersistedTab | null {
   const gen = isGen(rec['gen']) ? rec['gen'] : undefined;
   // Without a gen nothing can tell which shell is being waited for.
   const closing = rec['closing'] === true && rec['kind'] === 'terminal' && gen !== undefined;
-  const next = closing ? parsePersistedTab(rec['next']) : null;
   return {
     id,
     kind: rec['kind'],
@@ -102,7 +96,6 @@ function parsePersistedTab(item: unknown): PersistedTab | null {
       ? { command: rec['command'] }
       : {}),
     ...(closing ? { closing: true as const } : {}),
-    ...(next && next.id === id && !next.closing ? { next } : {}),
   };
 }
 

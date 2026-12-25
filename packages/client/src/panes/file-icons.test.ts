@@ -17,7 +17,12 @@ import {
 } from './file-icons';
 
 const INDEX = {
-  fileExtensions: { ts: 'typescript', 'spec.ts': 'test-ts', 'd.ts': 'typescript-def', md: 'markdown' },
+  fileExtensions: {
+    ts: 'typescript',
+    'spec.ts': 'test-ts',
+    'd.ts': 'typescript-def',
+    md: 'markdown',
+  },
   fileNames: { 'package.json': 'nodejs', '.gitignore': 'git', 'readme.md': 'readme' },
   folderNames: { src: 'folder-src', node_modules: 'folder-node' },
   languageIds: { typescript: 'typescript' },
@@ -134,7 +139,10 @@ describe('loadIconIndex', () => {
 
   it('rejects a body that is not an index', async () => {
     __setIconIndex(null);
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({}) }) as Response));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: true, json: async () => ({}) }) as Response),
+    );
     await expect(loadIconIndex()).resolves.toBeNull();
   });
 

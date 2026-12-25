@@ -8,7 +8,7 @@ import { readDraft, resetDrafts } from '../agent/chat-drafts';
 import { followSessions, pickSession, resetShown } from '../agent/shown-session';
 import { createSplitRegistry } from '../session/SplitFocusContext';
 import { DEFAULTS } from '../settings/settings';
-import { cancelCreation, resetCreations } from './creating';
+import { resetCreations, startCreation } from './creating';
 import { TerminalPane } from './TerminalPane';
 import type { TrzszBridgeOptions } from './trzsz';
 
@@ -16,13 +16,13 @@ const { typed, sockets, bridges } = vi.hoisted(() => ({
   bridges: [] as TrzszBridgeOptions[],
   /** What was typed, by the session it was typed into. */
   typed: [] as Array<[string, string]>,
-  sockets: [] as Array<{ message: (msg: ServerMessage) => void }>,
+  sockets: [] as Array<{ url: string; message: (msg: ServerMessage) => void }>,
 }));
 
 vi.mock('../lib/ws', () => ({
   WsClient: class {
     message: (msg: ServerMessage) => void = () => {};
-    constructor(private readonly url: string) {
+    constructor(readonly url: string) {
       sockets.push(this);
     }
     onBinary() {}
@@ -129,11 +129,12 @@ const pick = (...names: string[]) => {
   return choose(...names);
 };
 
-/** What the server says on the pane's socket as it takes the attach. */
-const greet = (nonce: string) =>
+/** What the server says on the last connection for `asked` as it takes the attach: it has the terminal,
+ *  under `id`. */
+const greet = (asked: string, nonce: string, id = asked) =>
   act(() => {
-    const { message } = sockets.at(-1)!;
-    message({ type: 'opened', nonce });
+    const { message } = sockets.findLast(({ url }) => url.includes(`session=${asked}&`))!;
+    message({ type: 'opened', id, nonce });
     message({
       type: 'ready',
       cols: 80,
@@ -142,7 +143,11 @@ const greet = (nonce: string) =>
       webApps: [],
       version: '2.0.0',
     });
+    message({ type: 'snapshot' });
   });
+
+/** This window asks for a new terminal under the id. */
+const create = (id: string) => startCreation({ id }, () => {});
 
 const left = session({ reg: 'r1', id: 'c1', pane: '%1' });
 const right = session({ reg: 'r2', id: 'c2', pane: '%2', active: false });
@@ -195,6 +200,16 @@ describe('a file given to the chat', () => {
     expect(readDraft(right).text).toBe('');
   });
 
+  // A list gave its tab another id, and another tab the one it was asked for under, before the answer.
+  it('is named in the message of its own tab, not of the one that has its first id', async () => {
+    const nonce = create('4');
+    const { rerender } = render(view('4', false, nonce));
+    rerender(view('3', true, nonce));
+    await drop('a.png');
+    await arrive();
+    expect(readDraft(left).text).toBe('/tmp/a.png');
+  });
+
   it('takes the rest of the pick with it', async () => {
     const { rerender } = render(view('3', true));
     await pick('a.png', 'b.png');
@@ -231,9 +246,10 @@ describe('a file given to the chat', () => {
 describe('a file given to the terminal', () => {
   it('is typed there, though the chat is over it when it is there', async () => {
     followSessions('3', [left], true);
-    const { rerender } = render(view('3', false));
+    const { rerender } = render(view('3', false, 'aaaabbbb'));
+    greet('3', 'aaaabbbb');
     await drop('a.png');
-    rerender(view('3', true));
+    rerender(view('3', true, 'aaaabbbb'));
     await arrive();
     expect(typed).toEqual([['3', '/tmp/a.png']]);
     expect(readDraft(left).text).toBe('');
@@ -249,7 +265,7 @@ describe('a file given to the terminal', () => {
     expect(typed).toEqual([]);
     expect(errors).toEqual([
       'Session changed — path not inserted (/tmp/a.png)',
-      'Session changed — path not inserted (/tmp/b.png)',
+      'Session changed — path not inserted (/tmp/a.png, /tmp/b.png)',
     ]);
   });
 
@@ -269,6 +285,7 @@ describe('a file given to the terminal', () => {
     const { rerender } = render(view('3', false, 'aaaabbbb'));
     openPicker();
     rerender(view('4', false, 'ccccdddd'));
+    greet('4', 'ccccdddd');
     await pick('a.png');
     await arrive();
     expect(typed).toEqual([['4', '/tmp/a.png']]);
@@ -277,57 +294,91 @@ describe('a file given to the terminal', () => {
   // An id is given out again once its terminal has closed.
   it('is not typed in another terminal that has its id by then', async () => {
     const { rerender } = render(view('3', false, 'aaaabbbb'));
-    greet('aaaabbbb');
+    greet('3', 'aaaabbbb');
     await pick('a.png', 'b.png');
     rerender(view('4', false, 'ccccdddd'));
     rerender(view('3', false, 'bbbbcccc'));
-    greet('bbbbcccc');
+    greet('3', 'bbbbcccc');
     await arrive();
     await arrive();
     expect(typed).toEqual([]);
     expect(errors).toEqual([
       'Session changed — path not inserted (/tmp/a.png)',
-      'Session changed — path not inserted (/tmp/b.png)',
+      'Session changed — path not inserted (/tmp/a.png, /tmp/b.png)',
     ]);
   });
 
   it('is typed there when the pane has been on another tab meanwhile', async () => {
     const { rerender } = render(view('3', false, 'aaaabbbb'));
-    greet('aaaabbbb');
+    greet('3', 'aaaabbbb');
     await drop('a.png');
     rerender(view('4', false, 'ccccdddd'));
     rerender(view('3', false, 'aaaabbbb'));
+    greet('3', 'aaaabbbb');
     await arrive();
     expect(typed).toEqual([['3', '/tmp/a.png']]);
     expect(errors).toEqual([]);
   });
 
   it('is typed in the terminal that was still being created when it was given to it', async () => {
-    render(view('3', false));
+    const nonce = create('3');
+    render(view('3', false, nonce));
     await drop('a.png');
-    greet('aaaabbbb');
+    greet('3', nonce);
     await arrive();
     expect(typed).toEqual([['3', '/tmp/a.png']]);
     expect(errors).toEqual([]);
   });
 
+  // Until then its terminal can still turn out not to be, and the path would be gone with it.
+  it('is shown where the terminal has not been made by the time it is there', async () => {
+    render(view('3', false, create('3')));
+    await drop('a.png');
+    await arrive();
+    expect(typed).toEqual([]);
+    expect(errors).toEqual(['Terminal not ready — path not inserted (/tmp/a.png)']);
+  });
+
   it('is typed there though its tab was left and shown again before the server had made it', async () => {
-    const { rerender } = render(view('3', false));
+    const nonce = create('3');
+    const { rerender } = render(view('3', false, nonce));
     await drop('a.png');
     rerender(view('4', false, 'ccccdddd'));
-    rerender(view('3', false));
-    greet('aaaabbbb');
+    rerender(view('3', false, nonce));
+    greet('3', nonce);
     await arrive();
+    expect(typed).toEqual([['3', '/tmp/a.png']]);
+    expect(errors).toEqual([]);
+  });
+
+  // A closing shell can still have the first id, and the server knows no tab by it.
+  it('is sent for it under the id a list gave its tab before the answer', async () => {
+    const nonce = create('3');
+    const { rerender } = render(view('3', false, nonce));
+    rerender(view('5', false, nonce));
+    await drop('a.png');
+    expect(posts.map((post) => post.session)).toEqual(['5']);
+  });
+
+  it('is typed there though the server has it under another id', async () => {
+    const nonce = create('3');
+    const { rerender } = render(view('3', false, nonce));
+    await drop('a.png');
+    greet('3', nonce, '5');
+    rerender(view('5', false, nonce));
+    await arrive();
+    // On the connection that asked for it under 3.
     expect(typed).toEqual([['3', '/tmp/a.png']]);
     expect(errors).toEqual([]);
   });
 
   it('is not typed in the next terminal to be created under the same id', async () => {
-    const { rerender } = render(view('3', false));
+    const { rerender } = render(view('3', false, create('3')));
     await drop('a.png');
-    cancelCreation('3');
+    const next = create('3');
     rerender(view('4', false, 'ccccdddd'));
-    rerender(view('3', false));
+    rerender(view('3', false, next));
+    greet('3', next);
     await arrive();
     expect(typed).toEqual([]);
     expect(errors).toEqual(['Session changed — path not inserted (/tmp/a.png)']);

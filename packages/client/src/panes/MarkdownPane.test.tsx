@@ -334,7 +334,9 @@ describe('font size', () => {
     expect(size()).toBe(13);
     act(() => {
       localStorage.setItem(MARKDOWN_FONT_SIZE_KEY, '22');
-      window.dispatchEvent(new StorageEvent('storage', { key: MARKDOWN_FONT_SIZE_KEY, newValue: '22' }));
+      window.dispatchEvent(
+        new StorageEvent('storage', { key: MARKDOWN_FONT_SIZE_KEY, newValue: '22' }),
+      );
     });
     expect(size()).toBe(22);
   });
@@ -363,7 +365,9 @@ describe('path in the header', () => {
     fireEvent.click(screen.getByTestId('md-browse'));
     await screen.findByTestId('md-browser');
     expect(screen.queryByTestId('md-breadcrumbs')).toBeNull();
-    expect(screen.getByTestId('markdown-pane').querySelector('.md-path')).toHaveTextContent('roots');
+    expect(screen.getByTestId('markdown-pane').querySelector('.md-path')).toHaveTextContent(
+      'roots',
+    );
   });
 
   it('is plain text with no menus until the host can open files', async () => {

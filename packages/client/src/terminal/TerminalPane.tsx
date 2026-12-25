@@ -36,7 +36,7 @@ import { cell0FromClient } from './touch';
 import { openLink } from './useTerminal';
 import { useMobileGestures } from '../mobile/useMobileGestures';
 import { WsClient } from '../lib/ws';
-import { cancelCreation, creationOf, endCreation, leaveCreation, startCreation } from './creating';
+import { creationOf, endCreation, leaveCreation, continueCreation } from './creating';
 import { downloadFromServer } from './download';
 import { wsUrlFor } from '../session/session-url';
 import {
@@ -63,14 +63,6 @@ const asPasted = (text: string, bracketed: boolean): string => {
   return bracketed ? `\x1b[200~${lines.replaceAll('\x1b', '\u241b')}\x1b[201~` : lines;
 };
 
-/** A terminal this window asked for, from the choice to the first list that has it. */
-export interface AskedTerminal {
-  /** Which one it is (`TabMeta.nonce`), once the server has made it. */
-  readonly nonce?: string | undefined;
-  /** The tmux session the server is to open in it as it makes it: a name, or null for a new one. */
-  readonly tmux?: string | null | undefined;
-}
-
 interface TerminalPaneProps {
   /** The pane's id; the registry and the pane's key are both this. */
   slot: string;
@@ -89,15 +81,12 @@ interface TerminalPaneProps {
    *  chosen tab's focus belong to the composer. */
   chatOn?: boolean | undefined;
   /** Which terminal `sessionId` names (`TabMeta.nonce`), so a reconnect cannot start a shell under an
-   *  id whose terminal has gone. Absent while the pane is creating it. */
+   *  id whose terminal has gone. */
   nonce?: string | undefined;
-  /** The terminal this pane was to create was not: something else has its id already. The pane stays as
-   *  it is, on no connection, until it is given another id. */
-  onIdTaken?: ((sessionId: string) => void) | undefined;
-  /** Which terminal the pane is attached to (`TabMeta.nonce`), as its own connection says it, and null
-   *  from the moment nothing of that one reaches the pane any more: the connection dropped, the server
-   *  refused it or ended the terminal, or the pane went to another tab. The next connection names it
-   *  again. A server from before the nonces names none. */
+  /** Which terminal the pane is attached to (`TabMeta.nonce`), and under which id the server has it, as
+   *  its own connection says it, and null from the moment nothing of that one reaches the pane any
+   *  more: the connection dropped, the server refused it or ended the terminal, or the pane went to
+   *  another tab. The next connection names it again. A server from before the nonces names none. */
   onAttached?: ((sessionId: string, nonce: string | null) => void) | undefined;
   /** The card that ends the terminal is up over it, or is gone again: nobody sees the terminal
    *  meanwhile. */
@@ -117,10 +106,7 @@ interface TerminalPaneProps {
   onCliWeb: (url: string) => CliResultEntry;
   /** Tap/click focuses this slot. */
   onFocusRequest: (slot: string) => void;
-  /** What App holds of the new terminal under an id. */
-  askedTerminal?: ((id: string) => AskedTerminal | undefined) | undefined;
-  /** The detached window this pane lives in, named on its data socket so a terminal that attach
-   *  creates is born there. Absent in the main window. */
+  /** The detached window this pane lives in, named on its data socket. Absent in the main window. */
   window?: string | undefined;
   /** Mobile gesture callbacks (owned by App; the soft keyboard lives there). */
   gestures: MobileGestures;
@@ -143,7 +129,6 @@ export const TerminalPane = ({
   resizePaused,
   chatOn = false,
   nonce,
-  onIdTaken,
   onEndCard,
   onAttached,
   style,
@@ -155,15 +140,11 @@ export const TerminalPane = ({
   onCliGit,
   onCliWeb,
   onFocusRequest,
-  askedTerminal,
   window: windowId,
   gestures,
 }: TerminalPaneProps) => {
   const wsRef = useRef<WsClient | null>(null);
   const wsGenRef = useRef(0);
-  // Held in a ref so a new callback identity from App cannot re-open the socket.
-  const askedTerminalRef = useRef(askedTerminal);
-  askedTerminalRef.current = askedTerminal;
   const replayPendingRef = useRef(false);
   // Replay chunks xterm is parsing right now, counted by write-queue position (see the OSC 52 guard
   // below), so it is deliberately not tied to a socket generation, and only a new xterm zeroes it.
@@ -171,26 +152,24 @@ export const TerminalPane = ({
   // The connection whose output xterm is parsing. After a tab switch that is the old one, until all it
   // had queued is parsed.
   const parsedWsRef = useRef<WsClient | null>(null);
+  // Its socket at that time. After a reconnect the same client can speak to a new shell, which never
+  // asked what an answer held back by a permission prompt is for.
+  const parsedLinkRef = useRef<WebSocket | null>(null);
   // The connections of the tabs before, open until then: what they brought can hold a query, and its
   // answer is for the shell that asked.
   const retiredWsRef = useRef(new Set<WsClient>());
   // The session whose screen this xterm shows, once the reset that made room for it has run.
-  const shownRef = useRef<{ instance: object; sessionId: string } | null>(null);
+  const shownRef = useRef<{ instance: object; attachKey: number } | null>(null);
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
   const chatOnRef = useRef(chatOn);
   chatOnRef.current = chatOn;
-  // Read as a socket opens, for the reason `askedTerminal` is: a list that brings the nonce must not
-  // re-open the socket.
+  // Read as a socket opens: a list that brings the nonce must not re-open it.
   const nonceRef = useRef(nonce);
   nonceRef.current = nonce;
-  const onIdTakenRef = useRef(onIdTaken);
-  onIdTakenRef.current = onIdTaken;
   const onAttachedRef = useRef(onAttached);
   onAttachedRef.current = onAttached;
   // The terminal this pane is on, which the list's nonce stops being once the id is given out again.
-  // None while the pane is creating one, until its own connection says which it got: another window may
-  // have picked the same free id, and what the list names by then can be that window's.
   const boundRef = useRef<TerminalRef>({ id: sessionId, nonce: undefined });
   // Where what the owner enters goes. Under the chat that is the message being written there: on the
   // hidden terminal it would wait unseen on Claude's input line and go out with the next message.
@@ -202,7 +181,19 @@ export const TerminalPane = ({
     [],
   );
   // Whether the current connection has said yet which terminal it is on: `asked` from its open on.
+  // A new terminal's tab can get another id, by the server's answer or by a list, and stays on the
+  // connection it has: one to a tab is made when the tab is for another terminal.
+  const attachRef = useRef({ id: sessionId, key: 0 });
+  if (attachRef.current.id !== sessionId) {
+    const isSame = nonce !== undefined && boundRef.current.nonce === nonce;
+    if (isSame) boundRef.current.id = sessionId;
+    attachRef.current = { id: sessionId, key: attachRef.current.key + (isSame ? 0 : 1) };
+  }
+  const attachKey = attachRef.current.key;
   const answerRef = useRef<'none' | 'asked' | 'given'>('none');
+  // Whether its shell runs: the screen of one is sent as soon as it does. A server of before 2.0 says
+  // nothing until then.
+  const runsRef = useRef(false);
   // The list has come to name another terminal than that one, and the connection has not confirmed it.
   const disownedRef = useRef(false);
   // The server that holds this terminal answers its device-attributes queries, so xterm must not. Read
@@ -261,7 +252,7 @@ export const TerminalPane = ({
         : exited
           ? {
               message: 'Session ended.',
-              hint: 'The shell exited. Reconnecting starts a new one.',
+              hint: 'The shell exited. Close this tab and open a new terminal.',
               action: 'Reconnect',
             }
           : null;
@@ -283,6 +274,8 @@ export const TerminalPane = ({
   }, [ended, chatOn]);
 
   const sendInput = useCallback((t: string) => wsRef.current?.sendInput(t) ?? false, []);
+  // Not before its shell runs: it may never do so, and the path would go with it unseen.
+  const sendPath = useCallback((path: string) => runsRef.current && sendInput(path), [sendInput]);
   // During a divider drag, fit locally but defer the PTY resize to settle.
   const resizePausedRef = useRef(resizePaused);
   resizePausedRef.current = resizePaused;
@@ -347,29 +340,40 @@ export const TerminalPane = ({
   // `onReply` below gives: after a tab switch the old tab's output can still be in the queue, and the
   // shell on screen never asked. A focus report follows it too: the program that turned those on is the
   // one whose output set the mode. A mouse report is `byUser` and, like a key, for the tab on screen.
-  const onData = useCallback((d: string, byUser: boolean) => {
-    if (replayDepthRef.current > 0 && (!byUser || d.startsWith('\x1b[<'))) return;
-    if (isBlockedRef.current()) return; // a panel/chooser is up — no terminal to type into
-    if (!byUser && parsedWsRef.current !== wsRef.current) {
-      // The mouse gate and the file transfer below are the current connection's.
-      parsedWsRef.current?.sendInput(d);
-      return;
-    }
-    if (mouseGateRef.current?.feed(d)) return; // motion frame: dropped or queued
-    // A live trzsz transfer owns the input stream (its own control protocol).
-    if (trzszRef.current?.processInput(d)) return;
-    if (settingsRef.current.latencyOverlay) latencyRef.current.markInput(performance.now());
-    wsRef.current?.sendInput(d);
+  const sendReport = useCallback((report: string) => {
+    const ws = parsedWsRef.current;
+    if (ws?.link === parsedLinkRef.current) ws?.sendInput(report);
   }, []);
+  const onData = useCallback(
+    (d: string, byUser: boolean) => {
+      if (replayDepthRef.current > 0 && (!byUser || d.startsWith('\x1b[<'))) return;
+      if (isBlockedRef.current()) return; // a panel/chooser is up — no terminal to type into
+      if (!byUser) {
+        // A file transfer owns the input of its connection, the reports included.
+        const isCurrent = parsedWsRef.current === wsRef.current;
+        if (!isCurrent || !trzszRef.current?.processInput(d)) sendReport(d);
+        return;
+      }
+      if (mouseGateRef.current?.feed(d)) return; // motion frame: dropped or queued
+      // A live trzsz transfer owns the input stream (its own control protocol).
+      if (trzszRef.current?.processInput(d)) return;
+      if (settingsRef.current.latencyOverlay) latencyRef.current.markInput(performance.now());
+      wsRef.current?.sendInput(d);
+    },
+    [sendReport],
+  );
 
   // The answer to a program (to a Kitty command, to a device-attributes query) and not typing, so
   // neither the phone's keyboard nor an open panel holds it back. One about an image is given once that
   // is decoded, and xterm parses nothing more until then: the answer belongs to the connection the
   // command came from, whichever tab the pane shows by that time.
-  const onReply = useCallback((reply: string) => {
-    if (replayDepthRef.current > 0) return;
-    parsedWsRef.current?.sendInput(reply);
-  }, []);
+  const onReply = useCallback(
+    (reply: string) => {
+      if (replayDepthRef.current > 0) return;
+      sendReport(reply);
+    },
+    [sendReport],
+  );
 
   // Who a clipboard chord or a pasted image is for. Under the chat it is the composer's field.
   const getFocused = useCallback(() => focusedRef.current && !chatOnRef.current, []);
@@ -477,7 +481,7 @@ export const TerminalPane = ({
     instanceRef.current?.focus();
   }, [getFocused]);
   const { dragActive, openPicker, openImagePicker, uploadFile } = useFileUpload({
-    sendToPty: sendInput,
+    sendToPty: sendPath,
     destination,
     maxBytes: maxUploadBytes,
     wrapRef,
@@ -535,16 +539,10 @@ export const TerminalPane = ({
   // Per-session data socket: binary/snapshot/exit only. App owns the control
   // channel (tab list / settings / fonts) on a separate socket.
   useEffect(() => {
-    // The name can be newer than this render: it comes on a connection of its own.
-    const asked =
-      nonceRef.current === undefined ? askedTerminalRef.current?.(sessionId) : undefined;
-    const wanted = nonceRef.current ?? asked?.nonce;
-    // The pane was here before, and left while the terminal was being made.
-    const kept = wanted === undefined ? creationOf(sessionId) : undefined;
+    const wanted = nonceRef.current;
     const bound = boundRef.current;
-    if (kept) boundRef.current = kept.terminal;
-    else if (bound.id !== sessionId || bound.nonce !== wanted)
-      boundRef.current = { id: sessionId, nonce: wanted };
+    if (wanted === undefined ? bound.id !== attachRef.current.id : bound.nonce !== wanted)
+      boundRef.current = { id: attachRef.current.id, nonce: wanted };
     if (!instance) return;
     const gen = ++wsGenRef.current;
     replayPendingRef.current = false;
@@ -573,7 +571,7 @@ export const TerminalPane = ({
       abortSequence();
       instance.write('', () => {
         if (wsGenRef.current !== gen) return;
-        shownRef.current = { instance, sessionId };
+        shownRef.current = { instance, attachKey };
         instance.reset();
         // A reset restarts absolute buffer coordinates, and the OSC 8 ranges and the
         // OSC 133 output range are keyed by them — without this a link from the
@@ -587,35 +585,35 @@ export const TerminalPane = ({
     // The tab this pane already shows (Reconnect, Take back) keeps its screen until the new connection
     // has something to put there: an attach can take a while, and one that fails has nothing.
     const shown = shownRef.current;
-    let staleScreen = shown?.instance === instance && shown.sessionId === sessionId;
+    let staleScreen = shown?.instance === instance && shown.attachKey === attachKey;
     if (!staleScreen) queueReset();
 
     answerRef.current = 'none';
+    runsRef.current = false;
     disownedRef.current = false;
-    // The tmux session is in the socket's URL (rather than sent after connect) because that is
-    // race-free: this attach is what makes the terminal, so there is no window in which it exists
-    // without one.
+    // The connection that asks the server for this terminal, while it has not answered.
+    const asking = creationOf(wanted);
     const ws =
-      kept?.ws ??
+      asking ??
       new WsClient(
         wsUrlFor(
-          sessionId,
+          boundRef.current.id,
           'terminal',
           clientKeyRef.current,
-          asked?.tmux,
+          undefined,
           windowId,
-          wanted ?? null,
+          wanted,
         ),
       );
-    if (!kept && wanted === undefined) {
-      ws.holdInput();
-      startCreation({ terminal: boundRef.current, ws });
-    }
+    if (!asking && wanted !== undefined) continueCreation(wanted, boundRef.current.id, ws);
     wsRef.current = ws;
     const retired = retiredWsRef.current;
     const before = [...retired];
+    let link = ws.link;
+    const linkAtFirst = link;
     instance.write('', () => {
       parsedWsRef.current = ws;
+      parsedLinkRef.current = linkAtFirst;
       for (const old of before) {
         old.destroy();
         retired.delete(old);
@@ -624,19 +622,24 @@ export const TerminalPane = ({
     // Only the pane's current connection has a say: one that a later one took the place of can still
     // close, and the pane is attached by then.
     const reportNone = () => {
-      if (wsRef.current === ws) onAttachedRef.current?.(sessionId, null);
+      if (wsRef.current === ws) onAttachedRef.current?.(boundRef.current.id, null);
     };
     // The server took the attach, for this terminal. The attach may just have created it, or given one
     // of 1.4 the nonce it keeps.
-    const opened = (own: string | undefined) => {
-      endCreation(sessionId);
-      if (boundRef.current.nonce === undefined) boundRef.current.nonce = own;
-      else if (boundRef.current.nonce !== own) boundRef.current = { id: sessionId, nonce: own };
+    const opened = (id: string, own: string | undefined) => {
+      if (wanted !== undefined) endCreation(wanted, own !== undefined);
+      if (own !== undefined && (boundRef.current.nonce ?? own) !== own)
+        boundRef.current = { id, nonce: own };
+      else {
+        // In place: what was started for this terminal before it had its name or its id is for it.
+        boundRef.current.id = id;
+        boundRef.current.nonce ??= own;
+      }
       answerRef.current = 'given';
       if (own === nonceRef.current) disownedRef.current = false;
       setReplaced(false);
-      ws.nameTerminal(own);
-      onAttachedRef.current?.(sessionId, own ?? null);
+      ws.nameTerminal(id, own);
+      onAttachedRef.current?.(id, own ?? null);
     };
     let exitTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -656,6 +659,13 @@ export const TerminalPane = ({
 
     ws.onBinary((buf) => {
       try {
+        if (link !== ws.link) {
+          const now = ws.link;
+          link = now;
+          instance.write('', () => {
+            parsedLinkRef.current = now;
+          });
+        }
         if (replayPendingRef.current) {
           replayPendingRef.current = false;
           staleScreen = false;
@@ -694,25 +704,27 @@ export const TerminalPane = ({
       }
     });
     ws.onMessage((msg) => {
-      if (msg.type === 'opened') opened(msg.nonce);
+      if (msg.type === 'opened') opened(msg.id, msg.nonce);
       else if (msg.type === 'ready') {
         answersDa1Ref.current = msg.answersDa1 === true;
         // A server that names no terminals took it without a word.
-        if (answerRef.current !== 'given') opened(undefined);
-      } else if (msg.type === 'snapshot') replayPendingRef.current = true;
-      else if (msg.type === 'exit') {
+        if (answerRef.current !== 'given') {
+          opened(boundRef.current.id, undefined);
+          runsRef.current = true;
+        }
+      } else if (msg.type === 'snapshot') {
+        replayPendingRef.current = true;
+        runsRef.current = true;
+      } else if (msg.type === 'exit') {
         ws.stopReconnect();
+        // One that ended before this window heard of it is not made again.
+        if (wanted !== undefined) endCreation(wanted, true);
         reportNone();
         // A closed ACTIVE tab navigates to its strip neighbor within a frame or
         // two (App's sessions handler) and unmounts this pane — delaying the
         // overlay means the user never sees a Reconnect flash mid-navigation.
         // A pane that STAYS (a no-neighbor race) still gets it.
         exitTimer = setTimeout(() => setExited(true), 250);
-      } else if (msg.type === 'idTaken') {
-        // Trying again would find the same terminal there, which is another window's.
-        cancelCreation(sessionId);
-        reportNone();
-        onIdTakenRef.current?.(sessionId);
       } else if (msg.type === 'spawnFailed') {
         // Nothing is coming from a shell that never started, and reconnecting by itself would try
         // the same spawn in a loop. No delay: the tab stays, so nothing navigates away from it.
@@ -774,6 +786,7 @@ export const TerminalPane = ({
       // would take this connection's live output for one, and an escape sequence would swallow it.
       replayPendingRef.current = false;
       answerRef.current = 'asked';
+      runsRef.current = false;
       abortSequence();
       setExited(false);
       setDetached(false);
@@ -785,11 +798,12 @@ export const TerminalPane = ({
       reportNone();
       const isRefused = answerRef.current !== 'given' && disownedRef.current;
       answerRef.current = 'none';
+      runsRef.current = false;
       if (!isRefused) return;
       ws.stopReconnect();
       setReplaced(true);
     });
-    if (!kept) ws.connect();
+    if (!asking) ws.connect();
     else if (ws.isOpen()) begin();
 
     return () => {
@@ -798,20 +812,14 @@ export const TerminalPane = ({
       if (wsRef.current === ws) wsRef.current = null;
       bridge.dispose();
       if (trzszRef.current === bridge) trzszRef.current = null;
-      if (creationOf(sessionId)?.ws === ws) {
-        leaveCreation(sessionId, {
-          onNamed: (own) => {
-            onAttachedRef.current?.(sessionId, own ?? null);
-            onAttachedRef.current?.(sessionId, null);
-          },
-          onTaken: () => onIdTakenRef.current?.(sessionId),
-        });
+      if (wanted !== undefined && creationOf(wanted) === ws) {
+        leaveCreation(wanted);
         return;
       }
       ws.retire();
       retired.add(ws);
     };
-  }, [instance, sessionId, reconnectNonce, clearLinks, clearOutputZone, clearImages, windowId]);
+  }, [instance, attachKey, reconnectNonce, clearLinks, clearOutputZone, clearImages, windowId]);
 
   // After the effect above, whose cleanup then runs first. A terminal that is gone parses nothing more.
   useEffect(() => {

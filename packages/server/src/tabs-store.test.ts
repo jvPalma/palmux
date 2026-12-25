@@ -116,36 +116,6 @@ describe('session identity in tabs.json', () => {
       ]).map((t) => t.command),
     ).toEqual([commands[0], ...Array.from({ length: 8 }, () => undefined)]);
   });
-
-  const closing: PersistedTab = { id: '0', kind: 'terminal', gen: '0a1b2c3d', closing: true };
-  const next: PersistedTab = {
-    id: '0',
-    kind: 'terminal',
-    name: 'new',
-    gen: 'aaaaaaaa',
-    command: 'tmux attach',
-  };
-
-  it('round-trips the new terminal that waits for the id of a closing one', () => {
-    const { dir, store } = open();
-    store.save([{ ...closing, next }, tab('1')]);
-    store.flush();
-    expect(createTabsStore(dir).load()).toEqual([{ ...closing, next }, tab('1')]);
-  });
-
-  it.each([
-    ['nothing', null],
-    ['a list', [next]],
-    ['a tab of another id', { ...next, id: '1' }],
-    ['a tab of an unknown kind', { ...next, kind: 'nope' }],
-    ['a second closing terminal', { ...next, closing: true }],
-  ])('keeps a closing terminal alone when what waits for its id is %s', (_label, waiting) => {
-    expect(load([{ ...closing, next: waiting }])).toEqual([closing]);
-  });
-
-  it('reads no waiting tab beside one that is not closing', () => {
-    expect(load([{ ...next, next }])).toEqual([next]);
-  });
 });
 
 describe('a file that cannot be read', () => {

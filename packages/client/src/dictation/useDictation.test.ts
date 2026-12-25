@@ -60,6 +60,32 @@ it('gives the words back with what the app answered when the recording was asked
   expect(onText.mock.calls).toEqual([['hello', 'first']]);
 });
 
+it.each([
+  ['cannot record it', true],
+  ['cannot even be asked', false],
+])('turns the microphone off where the browser %s', async (_name, canAsk) => {
+  const stop = vi.fn();
+  getUserMedia.mockResolvedValueOnce({ getTracks: () => [{ stop }] });
+  vi.stubGlobal(
+    'MediaRecorder',
+    class {
+      static isTypeSupported = () => {
+        if (canAsk) return true;
+        throw new Error('NotSupportedError');
+      };
+      constructor() {
+        throw new Error('NotSupportedError');
+      }
+    },
+  );
+  const onError = vi.fn();
+  const { result } = renderHook(() => useDictation({ onText: () => {}, onError, maxBytes: 0 }));
+  await act(async () => result.current.toggle());
+  expect(stop).toHaveBeenCalledTimes(1);
+  expect(onError.mock.calls).toEqual([['Recording failed to start']]);
+  expect(result.current.state).toBe('idle');
+});
+
 it('starts one recording, however often it is asked for while the microphone is', async () => {
   const { result } = renderHook(() =>
     useDictation({ onText: () => {}, onError: () => {}, maxBytes: 0 }),

@@ -108,8 +108,14 @@ export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult 
       to = paramsRef.current.destination(),
       prefix = '',
       from = document.activeElement,
+      lost: string[] = [],
     ): Promise<boolean> => {
-      const { maxBytes, onError } = paramsRef.current;
+      const { maxBytes } = paramsRef.current;
+      // One message is on screen at a time, so each names every path of the pick not inserted yet.
+      const onError = (message: string) =>
+        paramsRef.current.onError?.(
+          lost.length === 0 ? message : `${message} — path not inserted (${lost.join(', ')})`,
+        );
       // 0 is the server saying the user took the limit OFF (maxUploadBytes: 0), so
       // it must NOT fall back to the default — that would keep rejecting files the
       // server would happily accept. Only a missing value falls back.
@@ -117,7 +123,7 @@ export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult 
       // Reject oversize files before spending the round-trip. The server enforces
       // the same cap (413) as defense-in-depth.
       if (cap > 0 && file.size > cap) {
-        onError?.(`File too large (max ${formatSize(cap)})`);
+        onError(`File too large (max ${formatSize(cap)})`);
         return false;
       }
       const query = new URLSearchParams({ session: to.terminal.id });
@@ -130,11 +136,11 @@ export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult 
           body: file,
         });
       } catch {
-        onError?.('Upload failed — server unreachable');
+        onError('Upload failed — server unreachable');
         return false;
       }
       if (!res.ok) {
-        onError?.(
+        onError(
           res.status === 413
             ? `File too large (max ${formatSize(cap)})`
             : res.status === 404
@@ -147,26 +153,29 @@ export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult 
       try {
         path = ((await res.json()) as { path: string }).path;
       } catch {
-        onError?.('Upload failed — bad server response');
+        onError('Upload failed — bad server response');
         return false;
       }
       if (to.message) {
         if (to.message(prefix + path)) return true;
-        paramsRef.current.onError?.(`No conversation — path not inserted (${path})`);
+        lost.push(path);
+        onError('No conversation');
         return false;
       }
       // Re-read params: the user may have switched sessions while the POST was in
       // flight — injecting into the *new* session's PTY would type into whatever
       // runs there, so drop with an explicit message instead. A chat that has come over
       // the terminal since is no other terminal: the path is typed under it.
-      const { sendToPty, destination, onUploaded, onError: err } = paramsRef.current;
+      const { sendToPty, destination, onUploaded } = paramsRef.current;
       if (!sameTerminal(destination().terminal, to.terminal)) {
-        err?.(`Session changed — path not inserted (${path})`);
+        lost.push(path);
+        onError('Session changed');
         return false;
       }
       // No trailing newline — the user reviews and submits the path.
       if (!sendToPty(prefix + path)) {
-        err?.(`Disconnected — path not inserted (${path})`);
+        lost.push(path);
+        onError('Terminal not ready');
         return false;
       }
       // Somewhere else, the user went there meanwhile and types there.
@@ -184,8 +193,9 @@ export function useFileUpload(params: UseFileUploadParams): UseFileUploadResult 
     async (files: File[], to: Destination) => {
       const from = document.activeElement;
       let typed = false;
+      const lost: string[] = [];
       for (const file of files) {
-        if (await upload(file, to, typed ? ' ' : '', from)) typed = true;
+        if (await upload(file, to, typed ? ' ' : '', from, lost)) typed = true;
       }
     },
     [upload],

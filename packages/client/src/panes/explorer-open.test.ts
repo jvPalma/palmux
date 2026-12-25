@@ -71,9 +71,9 @@ describe('parseOpenRoots', () => {
   // is dropped like any other non-path; trailing whitespace inside the last segment is
   // the folder's own name and survives, apart from its sibling.
   it('drops an entry with leading whitespace and keeps a trailing-space name as itself', () => {
-    expect(parseOpenRoots('{"v":1,"open":["/work"," /x ","/work/report ","/work/report"]}')).toEqual(
-      ['/work', '/work/report ', '/work/report'],
-    );
+    expect(
+      parseOpenRoots('{"v":1,"open":["/work"," /x ","/work/report ","/work/report"]}'),
+    ).toEqual(['/work', '/work/report ', '/work/report']);
   });
 
   it('restores `report /.` as `report `, not as its sibling', () => {
@@ -407,7 +407,7 @@ describe('writeExpandedDir', () => {
   // next mount. This is the documented, accepted outcome (CLAUDE.md, Explorer
   // persistence): a future change to the scheme, a lock or a merge, makes this fail
   // and has to decide on purpose.
-  it('loses a collapse that lands inside another window\'s read-modify-write (outcome c)', () => {
+  it("loses a collapse that lands inside another window's read-modify-write (outcome c)", () => {
     writeExpandedDirs(['/work/a']);
     // Spied on the INSTANCE: happy-dom's Storage does not route through the prototype.
     const real = localStorage.getItem.bind(localStorage);

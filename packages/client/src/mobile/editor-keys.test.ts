@@ -28,7 +28,10 @@ describe('editorKeyAction', () => {
   });
 
   it('outdents on Shift+Tab rather than inserting a tab', () => {
-    expect(editorKeyAction('TAB', mods({ shift: true }))).toEqual({ kind: 'command', id: 'outdent' });
+    expect(editorKeyAction('TAB', mods({ shift: true }))).toEqual({
+      kind: 'command',
+      id: 'outdent',
+    });
   });
 
   // The one place an editor and a terminal genuinely disagree: in a shell Ctrl+A
@@ -40,7 +43,10 @@ describe('editorKeyAction', () => {
       id: 'editor.action.selectAll',
     });
     expect(editorKeyAction('z', mods({ ctrl: true }))).toEqual({ kind: 'command', id: 'undo' });
-    expect(editorKeyAction('f', mods({ ctrl: true }))).toEqual({ kind: 'command', id: 'actions.find' });
+    expect(editorKeyAction('f', mods({ ctrl: true }))).toEqual({
+      kind: 'command',
+      id: 'actions.find',
+    });
   });
 
   it('asks for bold and italic by name, which only a text with a format can answer', () => {

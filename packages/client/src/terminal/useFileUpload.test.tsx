@@ -88,11 +88,32 @@ describe('useFileUpload', () => {
     expect(sendToPty).toHaveBeenCalledWith('/tmp/ok.png');
   });
 
+  // One message is on screen at a time, and the next takes its place.
+  it('names all the files of one pick that were not inserted', async () => {
+    const { view, onError } = setup(vi.fn(() => false));
+    view.result.current.openPicker();
+    pick('upload-input', [file('a.png'), file('b.png')]);
+    await waitFor(() => expect(onError).toHaveBeenCalledTimes(2));
+    expect(onError).toHaveBeenLastCalledWith(
+      'Terminal not ready — path not inserted (/tmp/a.png, /tmp/b.png)',
+    );
+  });
+
+  it('still names it when a later file of the pick fails', async () => {
+    const { view, onError } = setup(vi.fn(() => false));
+    view.result.current.openPicker();
+    pick('upload-input', [file('a.png'), file('big.png', 2048)]);
+    await waitFor(() => expect(onError).toHaveBeenCalledTimes(2));
+    expect(onError).toHaveBeenLastCalledWith(
+      'File too large (max 1 KB) — path not inserted (/tmp/a.png)',
+    );
+  });
+
   // The server has the file, under a name nobody can guess.
   it('says where the file is when the terminal is disconnected by then', async () => {
     const { view, onError } = setup(vi.fn(() => false));
     await act(() => view.result.current.uploadFile(file('a.png')));
-    expect(onError.mock.calls).toEqual([['Disconnected — path not inserted (/tmp/a.png)']]);
+    expect(onError.mock.calls).toEqual([['Terminal not ready — path not inserted (/tmp/a.png)']]);
   });
 
   // The button that opened the picker would take the Enter meant for the path. A field the user has gone
