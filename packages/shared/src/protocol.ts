@@ -393,8 +393,8 @@ export interface PongMessage {
 /**
  * An opt-in self-update is in progress. Lets the client present the imminent
  * disconnect as an INTENTIONAL update ("updating / reconnecting") rather than a
- * lost connection. `restarting` is sent immediately before the handoff, so the
- * shells survive underneath.
+ * lost connection. `restarting` is sent immediately before the restart; the
+ * shells run on in the PTY host.
  */
 export interface UpdatingMessage {
   type: 'updating';

@@ -180,6 +180,8 @@ function toTree(node: JSONContent): JSONContent {
         ...(text === '' ? [] : [{ ...child, text }]),
       ]);
   });
+  // A `>` with nothing behind it is a quote to every reader. The schema wants a line in it.
+  if (node.type === 'blockquote' && content.length === 0) content.push({ type: 'paragraph' });
   return { ...node, content };
 }
 
@@ -236,6 +238,18 @@ function losesTab(source: string, code: string): boolean {
   });
 }
 
+/** The library writes a mark that goes over the end of another as `**a *b*** <em>c</em>`: no words. */
+function withTagMarks(tokens: readonly Token[]): readonly Token[] {
+  for (const [at, { type, raw }] of tokens.entries()) {
+    const name = type === 'html' ? /^<(strong|em)>$/.exec(raw)?.[1] : undefined;
+    const end = name ? tokens.findIndex((token, i) => i > at && token.raw === `</${name}>`) : -1;
+    if (name === undefined || end === -1) continue;
+    const mark = { type: name, raw: `</${name}>`, tokens: tokens.slice(at + 1, end) };
+    return [...tokens.slice(0, at), mark, ...withTagMarks(tokens.slice(end + 1))];
+  }
+  return tokens;
+}
+
 /**
  * Everything a text holds, in its order: its words with their marks, and what is not words. Two texts
  * that differ only in how they were written have the same. Null when one holds something that this
@@ -268,7 +282,8 @@ function meaningOf(source: string, lex: Lex): string | null {
       else if (!endsInSpace() && !parts.at(-1)?.endsWith('\n')) parts.push(' ');
     }
   };
-  const read = (children: readonly Token[], marks: readonly string[]): void => {
+  const read = (all: readonly Token[], marks: readonly string[]): void => {
+    const children = withTagMarks(all);
     for (const [at, token] of (children as readonly MarkedToken[]).entries()) {
       switch (token.type) {
         case 'space':
@@ -334,6 +349,14 @@ function meaningOf(source: string, lex: Lex): string | null {
           block('end');
           break;
         case 'list':
+          // Right under a line only a list from 1 is one to other readers: `2018) b` goes on with it.
+          if (
+            token.ordered &&
+            Number(token.start) !== 1 &&
+            /^(?:paragraph|text)$/.test(children[at - 1]?.type ?? '')
+          ) {
+            isHeld = false;
+          }
           token.items.forEach((item, index) => {
             const number = token.ordered ? Number(token.start) + index : null;
             block('item', number, item.task ? item.checked === true : null);
@@ -361,6 +384,29 @@ function meaningOf(source: string, lex: Lex): string | null {
 }
 
 // ── Writing ───────────────────────────────────────────────────────────────────
+
+/** What CommonMark takes for a tag, a comment or an instruction, which most readers then hide. */
+const TAG =
+  /(?<!\\)<(?:[a-z][\w-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?|\/[a-z][\w-]*\s*|!--(?:-?|[^]*?--)|!\[CDATA\[[^]*?\]\]|![a-z][^>]*|\?[^]*?\?)>/i;
+
+/** Markdown links these by itself and takes a backslash in one as part of the address. */
+const ADDRESS = /(?:https?:\/\/|ftp:\/\/|www\.)[^\s<*]+/i;
+
+/** What is written as one piece: these, and a formula, which many readers draw. */
+const PIECE = new RegExp(
+  `(${TAG.source}|${ADDRESS.source}|\\$[^\\s$<](?:[^$<\\n]*[^\\s$<])?\\$)`,
+  'i',
+);
+
+/**
+ * What may mean something where it stands. A `_` behind a letter opens nothing, and brackets are a link
+ * only before an address: a backslash in `[^1]`, `[!NOTE]` or `x_1` would break what others read there.
+ */
+const MARKUP =
+  /\\(?=[!-/:-@[-`{-~\n]|$)|[*`~]|(?<![\p{L}\p{N}])_|\](?=\()|&(?=#?\w+;)|<(?=[a-z/!?])/giu;
+
+/** What of a paragraph is escaped: tags alone, everything in `MARKUP` too, or all the library escapes. */
+type Escapes = 'tags' | 'markup' | 'all';
 
 /** A run of text that already is markdown: the serialiser writes it as it stands. */
 interface SourceRun extends JSONContent {
@@ -440,7 +486,7 @@ function toRun(node: JSONContent, breaks: string): SourceRun {
 function toSource(node: JSONContent): JSONContent {
   if (node.content === undefined || node.type === 'codeBlock') return node;
   if (node.type !== 'paragraph' && node.type !== 'heading') {
-    return { ...node, content: node.content.map(toSource) };
+    return { ...node, content: withMarkers(node.content.map(toSource)) };
   }
   const runs: SourceRun[] = [];
   const joined = new Set<SourceRun>();
@@ -516,12 +562,40 @@ function mayTouch(above: JSONContent, below: JSONContent): boolean {
   return below.type === 'paragraph' && ONE_PIECE.has(above.type ?? '');
 }
 
+const MARKERS: Partial<Record<string, string>> = {
+  bulletList: '-*+',
+  taskList: '-*+',
+  orderedList: '.)',
+};
+
+/** A list's marker, none of those `taken` beside it: with one marker two lists are one to markdown. */
+function markerFor(block: JSONContent, taken: string): string {
+  const markers = [...(MARKERS[block.type ?? ''] ?? '')];
+  return markers.find((marker) => !taken.includes(marker)) ?? markers[0] ?? '';
+}
+
+/**
+ * The lists of an item or a quote. Its bullets and tasks may be the author's one list, and stay one. So
+ * may its tasks: with blank lines between them the parser reads each as a list of its own.
+ */
+function withMarkers(blocks: readonly JSONContent[]): JSONContent[] {
+  let above: JSONContent | undefined;
+  return blocks.map((block) => {
+    if (isBlank(block)) return block;
+    const isApart = block.type !== 'taskList' && above?.type === block.type;
+    const marker = markerFor(block, isApart ? String(above?.['marker']) : '');
+    above = { ...block, marker };
+    return above;
+  });
+}
+
 /** A list, with everything in an item lined up under its first line. */
 function renderList(list: JSONContent, h: MarkdownRendererHelpers): string {
   const start = Number(list.attrs?.['start'] ?? 1);
+  const marker = String(list['marker']);
   const items = (list.content ?? []).map((item, at) => {
     const isTask = item.type === 'taskItem';
-    const bullet = list.type === 'orderedList' ? `${start + at}. ` : '- ';
+    const bullet = `${list.type === 'orderedList' ? start + at : ''}${marker} `;
     const blocks = item.content ?? [];
     let text = '';
     blocks.forEach((block, index) => {
@@ -539,6 +613,16 @@ function renderList(list: JSONContent, h: MarkdownRendererHelpers): string {
   return items.join('\n');
 }
 
+/** The cell without the empty paragraphs at its ends: each would be a line break that parts nothing. */
+function withoutEdges(cell: JSONContent): JSONContent {
+  const blocks = cell.content ?? [];
+  const isFull = (block: JSONContent): boolean => !isBlank(block);
+  return {
+    ...cell,
+    content: blocks.slice(blocks.findIndex(isFull), blocks.findLastIndex(isFull) + 1),
+  };
+}
+
 /** Stands for a space of a cell. Unicode gives it no meaning and never will. */
 const HELD_SPACE = '\uFDD0';
 
@@ -552,7 +636,11 @@ function renderTable(table: JSONContent, h: MarkdownRendererHelpers): string {
       held.push(space);
       return HELD_SPACE;
     });
-  return renderTableToMarkdown(table, { ...h, renderChildren }).replaceAll(
+  const content = (table.content ?? []).map((row) => ({
+    ...row,
+    content: (row.content ?? []).map(withoutEdges),
+  }));
+  return renderTableToMarkdown({ ...table, content }, { ...h, renderChildren }).replaceAll(
     HELD_SPACE,
     () => held.shift() ?? ' ',
   );
@@ -561,19 +649,19 @@ function renderTable(table: JSONContent, h: MarkdownRendererHelpers): string {
 /** Escape what would start a block at the start of a line, and a heading's closing hashes. */
 function escapeEdges(text: string, parent: JSONContent | undefined): string {
   const starts = text
-    .replace(/(^|\n)([ \t]*)(?=[-+#=|])/g, '$1$2\\')
+    .replace(/(^|\n)([ \t]*)(?=[-+#=|>])/g, '$1$2\\')
     .replace(/(^|\n)([ \t]*\d{1,9})(?=[.)])/g, '$1$2\\');
   return parent?.type === 'heading' ? starts.replace(/ (#+)$/, ' \\$1') : starts;
 }
 
 // ── The extensions ────────────────────────────────────────────────────────────
 
-/** Markdown links these by itself and takes a backslash in one as part of the address. */
-const ADDRESS = /((?:https?:\/\/|ftp:\/\/|www\.)[^\s<*]+)/i;
-
-/** Shared by the serialiser and the link rule: the paragraph being written needs no escapes. */
+/** Shared by the serialiser and the link rule. */
 interface Writing {
+  /** The paragraph being written reads back without every escape. */
   literal: boolean;
+  /** The tags that are words here and stood unescaped in the block's own text. */
+  tags: ReadonlySet<string>;
 }
 
 /** The rules replaced, by extension name. */
@@ -690,11 +778,11 @@ function extensionsFor(writing: Writing, views?: RichNodeViews): AnyExtension[] 
 
 /** The editor's extensions, drawn with `views`. */
 export const richExtensions = (views?: RichNodeViews): AnyExtension[] =>
-  extensionsFor({ literal: false }, views);
+  extensionsFor({ literal: false, tags: new Set() }, views);
 
 /** A codec whose nodes belong to `schema`: the editor's own, or one made from the same extensions. */
 export function markdownCodec(schema: Schema = getSchema(richExtensions())): MarkdownCodec {
-  const writing: Writing = { literal: false };
+  const writing: Writing = { literal: false, tags: new Set() };
   // An instance of its own: every manager adds its tokenizers to the one it is given, and the shared
   // instance is the viewer's.
   const parser = new Marked({ tokenizer: TOKENIZER });
@@ -712,42 +800,43 @@ export function markdownCodec(schema: Schema = getSchema(richExtensions())): Mar
 
   // The library escapes every character that could mean something: a paragraph that says
   // `snake_case` or `[^1]` would come back full of backslashes after one edit in it. So a paragraph
-  // is written as its plain text whenever that reads back as the same paragraph.
+  // is written with the fewest escapes that read back as the same paragraph. A tag always has one, as
+  // it is words to this view alone, unless it is the author's own.
   const internals = manager as unknown as {
     encodeTextForMarkdown: (text: string, node: JSONContent, parent?: JSONContent) => string;
   };
   const escape = internals.encodeTextForMarkdown.bind(manager);
-  const plain = new WeakMap<JSONContent, boolean>();
-  const readsBackPlain = (block: JSONContent): boolean => {
-    const known = plain.get(block);
+  const needed = new WeakMap<JSONContent, Escapes>();
+  const escapesFor = (block: JSONContent): Escapes => {
+    const known = needed.get(block);
     if (known !== undefined) return known;
-    const alone = { ...block };
-    // Written plain while it is tried, and once more with the escapes to have what it should say.
-    plain.set(alone, true);
-    const tried = parse(manager.renderNodeToMarkdown(alone));
-    const meant = { ...block };
-    plain.set(meant, false);
-    const same = sameContent(tried, parse(manager.renderNodeToMarkdown(meant)));
-    plain.set(block, same);
-    return same;
+    const read = (escapes: Escapes): ProseMirrorNode[] => {
+      const alone = { ...block };
+      needed.set(alone, escapes);
+      return parse(manager.renderNodeToMarkdown(alone));
+    };
+    const meant = read('all');
+    const fewest = (['tags', 'markup'] as const).find((few) => sameContent(read(few), meant));
+    needed.set(block, fewest ?? 'all');
+    return fewest ?? 'all';
   };
   internals.encodeTextForMarkdown = (text, node: SourceRun, parent) => {
     if (node.verbatim) return text;
-    writing.literal = parent !== undefined && readsBackPlain(parent);
-    const written = writing.literal
-      ? text
-      : escapeEdges(
-          text
-            .split(ADDRESS)
-            .map((part, at) => (at % 2 === 1 ? part : escape(part, node, parent)))
-            .join(''),
-          parent,
-        );
-    return written.replaceAll('\u00a0', '&nbsp;');
+    const escapes = parent === undefined ? 'all' : escapesFor(parent);
+    writing.literal = escapes !== 'all';
+    // In the brackets of a link nothing links by itself.
+    const isLinked = node.marks?.some(({ type }) => type === 'link');
+    const written = text.split(PIECE).map((part, at) => {
+      const isPiece = at % 2 === 1;
+      if (escapes === 'all') {
+        return isPiece && !isLinked && !/^[<$]/.test(part) ? part : escape(part, node, parent);
+      }
+      if (isPiece && part.startsWith('<')) return writing.tags.has(part) ? part : `\\${part}`;
+      return isPiece || escapes === 'tags' ? part : part.replace(MARKUP, '\\$&');
+    });
+    const line = written.join('');
+    return (escapes === 'tags' ? line : escapeEdges(line, parent)).replaceAll('\u00a0', '&nbsp;');
   };
-
-  const serialize = (node: ProseMirrorNode): string =>
-    manager.renderNodeToMarkdown(toSource(node.toJSON() as JSONContent)).replace(/^\n+|\n+$/g, '');
 
   // What the library's tokenizer for tasks misses is missing from its tokens too, so what a block says
   // is asked of a parser without it. The one for tables only keeps a `|` in code from ending a cell.
@@ -768,11 +857,31 @@ export function markdownCodec(schema: Schema = getSchema(richExtensions())): Mar
   });
   const lex: Lex = (text) => new reader.Lexer(reader.defaults).lex(text);
 
+  /** The tags of a text that are words to this view. */
+  const tagsIn = (text: string): ReadonlySet<string> => {
+    const tags = new Set<string>();
+    if (!text.includes('<')) return tags;
+    parser.walkTokens(lex(text), (token) => {
+      if (token.type !== 'html' && (token.type !== 'text' || token.tokens)) return;
+      for (const [tag] of token.raw.matchAll(new RegExp(TAG, 'gi'))) {
+        if (!HTML_BREAK.test(tag)) tags.add(tag);
+      }
+    });
+    return tags;
+  };
+
+  const serialize: MarkdownCodec['serialize'] = (node, { raw = '', taken = '' } = {}) => {
+    writing.tags = tagsIn(raw);
+    const tree = toSource(node.toJSON() as JSONContent);
+    const marker = markerFor(tree, taken);
+    return manager.renderNodeToMarkdown({ ...tree, marker }).replace(/^\n+|\n+$/g, '');
+  };
+
   /** One edit in a block writes all of it anew: whether that says everything the author's text does. */
   const keepsAll = (raw: string, node: ProseMirrorNode): boolean => {
     const meant = meaningOf(raw, lex);
     if (meant === null) return false;
-    const written = serialize(node);
+    const written = serialize(node, { raw });
     return written === raw.trimEnd() || meant === meaningOf(written, lex);
   };
 

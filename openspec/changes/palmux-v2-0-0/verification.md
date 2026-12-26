@@ -79,7 +79,7 @@ Command line, median on this machine: `palmux status` 0.05 s and 64 MB built, 0.
 
 Run again on the final code, 2026-12-25, 09:56Z to 10:00Z, against a production build on a new scratch server: two windows that ask at the same moment get a shell each and two tabs (`p17.mjs`); what is typed at once is not lost; a connection cut while a terminal is made leaves one terminal; a detached window has the same shell, keeps it over a reload and gives it back when closed; one request makes one terminal (`p13.mjs`); closing ends the shell (`p11.mjs`, `p14.mjs`); 120 keys typed during a replay arrive whole and no query is answered twice; the formatted edit, the HTML view, the Ghostty theme, the sidebar and Quick Open pass (`p101.mjs`, `p101b.mjs`). The 2.0 client against a real 1.4.0 server creates, types into, reloads and closes terminals. The 1.4 client that production serves, against the 2.0 server, neither makes nor closes a terminal until its window is reloaded, as designed.
 
-**Council inspection: rounds 1 to 30 by Codex all REVISE; round 31, by the fallback inspector, APPROVE (see below).** By `gpt-6.3-astra`. Rounds 1 and 2 looked at phases 3 to 9, rounds 3 to 6 at phases 2 to 10, rounds 7 to 23 at the repairs made after round 6 and what followed from them, and rounds 24 and 25 at these documents alone.
+**Council inspection: rounds 1 to 30 by Codex all REVISE; then, by the owner's decision of 2026-12-25, a council of Claude agents alone: APPROVE by every seat (rounds 32 to 35, below).** Rounds 1 to 30 were by `gpt-6.3-astra`. Rounds 1 and 2 looked at phases 3 to 9, rounds 3 to 6 at phases 2 to 10, rounds 7 to 23 at the repairs made after round 6 and what followed from them, and rounds 24 and 25 at these documents alone.
 
 After round 25 every finding still open got a repair, each with a test that failed before it. P9-05, P9-08, P10-01, P10-02 and P10-03 had one cause, that the server could refuse the id of a new terminal, and the refusal is gone (design D1, "Session identity"). P9-07 and P10-05 are closed by keeping a terminal with a pending tmux command and saving it at once. P9-01, P9-02, P9-03, P9-04, P9-06, P9-09, P9-10, P9-11, P10-04 and P24-03 are repaired one by one.
 
@@ -95,7 +95,19 @@ After round 25 every finding still open got a repair, each with a test that fail
 
 **Round 31** (`i34`): Codex reached its usage limit before it gave a verdict. By the owner's fallback order `claude-fable-5-2` at `xhigh` took its place, read-only. It is of the family that wrote the code, so it is no outside view. It answered REVISE with four findings, none high: P34-01 (these measures were from before the last changes; taken again, above), P34-02 (a terminal closed before it was shown was kept in memory; repaired, with a test), P34-03 (two sentences in these documents; corrected) and P34-04 ("Disconnected" said of a terminal that starts; it reads "Terminal not ready" now).
 
-Its second look at the repaired code answered **APPROVE** (2026-12-25, 10:12Z), with three low findings in the documents (P35-01 to P35-03), corrected after it; no code changed since. So version 2.0 has the approval of the fallback inspector and not of Codex, whose 30 verdicts were all REVISE. **An approval from another model family is still missing**; the Codex inspection of the final code waits for its quota (2026-12-26, 21:53).
+Its second look at the repaired code answered **APPROVE** (2026-12-25, 10:12Z), with three low findings in the documents (P35-01 to P35-03), corrected after it; no code changed since. So version 2.0 has the approval of the fallback inspector and not of Codex, whose 30 verdicts were all REVISE. The Codex inspection of that code, planned for 2026-12-26, was cancelled when the owner decided to go on without Codex.
+
+**Round 32** (2026-12-25, on `6ecd2c9`), three read-only seats, each on a part of its own. Terminal identity and input (`claude-fable-5-2`): APPROVE, 4 low. Specs and documents (`claude-fable-5-2`): APPROVE, 4 low. Markdown editor, chat, routes and PTY host (`claude-opus-5-6`): REVISE, two high (a fence indented past its list item, and the boxes of a numbered list, were deleted by an edit in Read) and three medium (the host refused a config directory with group write access, which this machine has; a pasted table with merged cells; pasted file names made links). All five are repaired, each with a test that failed before it. The server also drops what a 1.4 hand-over left in its environment, and logs `SIGUSR1` instead of opening the debugger.
+
+**Round 33**, on those repairs, two seats (`claude-opus-5-6`: the one that found them, and a fresh one; Fable had reached its limit): REVISE twice. The five were closed; three medium in the formatted view were new (a typed `<file>` that other readers hide, Enter at the edge of a table cell, tasks right behind bullets). Repaired with two low ones.
+
+**Round 34**, the same two: APPROVE, and REVISE for an empty quote, and for a wrapped line that starts with a number, which an edit changed without a word and these documents described wrongly. Repaired.
+
+**Round 35** (23:25Z and 23:39Z), the same two, on the final code: **APPROVE and APPROVE**, with low findings only, which are in the list below. After it only sentences in these documents changed. The two Fable seats of round 32 did not look again at what changed after them: the server repairs were read by both seats of round 33, and nothing else outside the formatted view changed but a comment.
+
+All seats are of the family that wrote the code. No model of another family has approved this version, and the owner accepted that on 2026-12-26 ("aceito").
+
+Gates on the final code: typecheck and lint 0; shared 304, client 6,562, server 2,106 tests. Live on 2026-12-25: the host starts from a config directory with mode 0775 and its shell outlives a `kill -9` of the server, with cold restore, back-pressure and in-process mode (19:45Z, the server code has not changed since); images in tmux and ntfy (21:49Z); creating, closing, detached windows, the formatted edit, the HTML view and Quick Open (23:04Z).
 
 Known limits of these repairs:
 
@@ -109,6 +121,10 @@ Known limits of these repairs:
 - Two terminals made on one machine with the same random 32-bit name would be taken for one (P33-03).
 - With the 2.0 client on a 1.4 server, a list from before another tab was closed can make the window ask twice, and a second shell runs on in a tab of its own (P32-07).
 - A detached window with two or more panes shows a terminal in its focused pane, and not in its own, after a crash of the server in which the terminal got another id (P31-06).
+- In the formatted markdown view: code with tabs turned into a list is written and the file then opens as source; a tab in inline code in a list becomes spaces, a loose list becomes tight, once that list is edited; pasted plain text loses its indentation; code marking over a picture is not kept; an address with a tag or a `*` behind it, or inside a typed tag, without backticks, is not always written, and the line under the header says so; a line that starts with a number other than 1, typed under the words of an item, is not written either, or, in a task, is written and the file then opens as source; a tag typed bare and escaped in one block is written bare in both places; an empty `*` or `1.` right under the words of an item is read as a list, where a stricter reader sees text.
+- The chat view shows a tag the agent wrote without backticks as other readers do: `Promise<User>` reads "Promise". The terminal shows it whole.
+- With a host binary that cannot be executed, the log line that names `pty-host.log` sends the reader to an empty file; the reason is on the line before it.
+- A paragraph of thousands of marked lines takes seconds to load in the formatted view, and again for each edit in it (8,000 lines: 4 to 17 s to load, 7 to 10 s an edit).
 - A file that is uploaded before the shell runs is not inserted; the message gives its path.
 - After 1,000 stored chat choices the oldest goes, also when its terminal is still there (P31-10).
 

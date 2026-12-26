@@ -14,11 +14,15 @@ The Read view of a `.md` or `.markdown` file tab SHALL be an editor showing the 
 - **THEN** the file's source shows `- [x]` on that line after the save
 
 ### Requirement: Untouched blocks keep their exact source
-Saving from the formatted view SHALL write every top-level block the owner did not change byte for byte as it was in the file, and SHALL write changed blocks in canonical markdown. If no such text parses back to the edited document, nothing SHALL be written and a line under the header SHALL say that markdown cannot hold the edit.
+Saving from the formatted view SHALL write every top-level block the owner did not change byte for byte as it was in the file (but for the scenario "Two lists brought together"), and SHALL write changed blocks in canonical markdown. If no such text parses back to the edited document, nothing SHALL be written and a line under the header SHALL say that markdown cannot hold the edit.
 
 #### Scenario: One paragraph edited
 - **WHEN** a file uses `*` bullets and `__bold__`, and the owner edits one unrelated paragraph
 - **THEN** the saved file differs from the original only in that paragraph
+
+#### Scenario: Two lists brought together
+- **WHEN** the owner deletes what stood between a bullet list and a task list that use the same marker
+- **THEN** the second list is written with another marker, so that the two stay two
 
 ### Requirement: A document the view cannot keep opens in Edit
 A document over 600 KB, one with more than 5,000 top-level blocks, or one that a load followed by an untouched save would not reproduce byte for byte, SHALL open in Edit with the note "Formatted editing would change this file; edit it as source", and its Read SHALL show the rendered, read-only form.

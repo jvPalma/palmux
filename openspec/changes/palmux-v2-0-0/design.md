@@ -291,7 +291,7 @@ Each key of `/agent/keys` is preceded by the same verification. **Residual race,
 Keys are the verification, then `send-keys -t <pane> <key>`. Without a pane (a terminal running Claude directly): the same verification against the terminal's own tty (its shell's `tpgid`), then `ESC[200~ text ESC[201~` written to the PTY, verify again, then `\r` after 150 ms; keys are written as bytes after a verification each.
 
 **Client.**
-- Drafts live in `chat/chat-drafts.ts`, a module-level store keyed by the session's `reg` and conversation `id` (not in `ChatView`), so toggling the chat view off and on, or switching tabs, keeps the text. Send, Stop and the answer keys need the nonce the pane got in `opened`; the draft can be edited without it and stays when the tab is another terminal.
+- Drafts live in `agent/chat-drafts.ts`, a module-level store keyed by the session's `reg` and conversation `id` (not in `ChatView`), so toggling the chat view off and on, or switching tabs, keeps the text. Send, Stop and the answer keys need the nonce the pane got in `opened`; the draft can be edited without it and stays when the tab is another terminal.
 - While a terminal pane shows the chat view, keyboard focus belongs to the composer: `TerminalPane` does not take a `tab-focus` request or focus its xterm while `chatOn` is true for that pane, and `ChatView` takes the request instead. The xterm stays mounted and attached, so output and terminal reports continue.
 
 **Interface.** `AgentReader { find(tab): AgentSession[]; read(session, from, fileId): Page }` has one implementation, `claudeReader`.

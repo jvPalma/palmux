@@ -30,8 +30,11 @@ const retyped = (block: ProseMirrorNode, text: string): ProseMirrorNode =>
 const paragraph = (text: string): ProseMirrorNode =>
   codec.schema.nodes['paragraph']!.create(null, text === '' ? null : codec.schema.text(text));
 
-/** The text of the file once `!` is typed behind the first `word`. */
-function typedBehind(word: string, text: string): string | null {
+const typesOf = (nodes: readonly ProseMirrorNode[]): string[] =>
+  nodes.map((node) => node.type.name);
+
+/** The text of the file once `words` are typed behind the first `word`. */
+function typedBehind(word: string, text: string, words = '!'): string | null {
   const { doc, source } = load(text);
   let end = -1;
   doc.descendants((node, at) => {
@@ -39,7 +42,7 @@ function typedBehind(word: string, text: string): string | null {
       end = at + node.text!.indexOf(word) + word.length;
     }
   });
-  const typed = codec.schema.text('!', doc.resolve(end).marks());
+  const typed = codec.schema.text(words, doc.resolve(end).marks());
   return reconcile(codec, source, doc.replace(end, end, new Slice(Fragment.from(typed), 0, 0)));
 }
 
@@ -199,9 +202,23 @@ describe('what the owner did not type inside an edited paragraph', () => {
     ['parentheses in pairs', '[x](./a(b(c)).md) text', '[x](./a(b(c)).md) text more'],
     ['a backslash in a destination', '[x](<a\\\\_b.md>) text', '[x](<a\\\\_b.md>) text more'],
     ['bold over a wrapped line', '**one\ntwo** three', '**one\ntwo** three more'],
+    ['a tag', '<config> two', '<config> two more'],
     ['the spaces of code over a wrapped line', 'a `b  c\n   d` e', 'a `b  c d` e more'],
   ])('keeps %s', (_name, text, expected) => {
     expect(editEnd(text)).toBe(expected);
+  });
+
+  // One escape that is needed is no reason for the others, which would break what they stand in.
+  it.each([
+    ['a footnote', 'See the docs[^1] here.'],
+    ['the kind of a note', '> [!NOTE]\n> Mind the gap here.'],
+    ['a formula', 'Let $x_1$ and $\\alpha_{2}$ be here.'],
+    ['names, brackets and signs', 'a snake_case [x] R&D 1 < 2 > 0 here.'],
+    ['an address', 'https://a.example/x_y here.'],
+  ])('keeps %s beside words that need an escape', (_name, text) => {
+    expect(typedBehind('here.', `${text}\n`, ' a*b*c and [d](e)')).toBe(
+      `${text} a\\*b\\*c and [d\\](e)\n`,
+    );
   });
 
   it.each([
@@ -238,6 +255,117 @@ describe('what the owner did not type inside an edited paragraph', () => {
     expect(reconcile(codec, source, docOf(blocks))).toBe(
       '__keep__\n\n````md\n```ts\nx\n```\n````\n',
     );
+  });
+});
+
+describe('words that another reader takes for a tag', () => {
+  it.each([
+    ['a placeholder', 'Run palmux open <file> now', 'Run palmux open \\<file> now'],
+    ['a type', 'Promise<User>', 'Promise\\<User>'],
+    ['html as it is typed', '<b class="x">y</b><br>', '\\<b class="x">y\\</b>\\<br>'],
+    ['a comment', 'a <!-- b --> c', 'a \\<!-- b --> c'],
+    ['an instruction', 'a <?php b ?> <!DOCTYPE c>', 'a \\<?php b ?> \\<!DOCTYPE c>'],
+    ['a tag between two signs of a formula', '$DIR/<name>$EXT', '$DIR/\\<name>$EXT'],
+    ['a tag behind a backslash', 'a \\<file>', 'a \\\\\\<file>'],
+    [
+      'a tag among words that need every escape',
+      '$a*b$ <file> $c*d$',
+      '$a\\*b$ &lt;file&gt; $c\\*d$',
+    ],
+    ['no tag', 'a <b and 1 < 2 > 0 <- c', 'a <b and 1 < 2 > 0 <- c'],
+  ])('are escaped where they are typed: %s', (_name, typed, expected) => {
+    expect(typedBehind('Here:', 'Here:\n', ` ${typed}`)).toBe(`Here: ${expected}\n`);
+  });
+
+  it.each([
+    ['a paragraph', 'Promise&lt;User&gt; or \\<file> end\n', 'Promise\\<User> or \\<file> end!\n'],
+    ['a list', '- Promise&lt;User>\n- end\n', '- Promise\\<User>\n- end!\n'],
+    ['a table', '| \\<file> | end |\n| --- | --- |\n', '| \\<file> | end! |\n| ------- | ---- |\n'],
+  ])('stay escaped where something else is edited: in %s', (_name, text, expected) => {
+    expect(typedBehind('end', text)).toBe(expected);
+  });
+
+  it('stay a tag where the author wrote one', () => {
+    const text = '- a <config>*b*</config> <Badge type="x" /> end\n';
+    expect(typedBehind('end', text, ' <file>')).toBe(text.replace('end', 'end \\<file>'));
+    expect(typedBehind('end', '<config> `<file>` end\n', ' <file>')).toBe(
+      '<config> `<file>` end \\<file>\n',
+    );
+  });
+});
+
+it('keeps an empty item at the end of a file that has no last newline', () => {
+  const { doc, source } = load('- a');
+  const [list] = blocksOf(doc);
+  const item = codec.schema.nodes['listItem']!.create(null, paragraph(''));
+  const out = reconcile(codec, source, docOf([list!.copy(list!.content.addToEnd(item))]));
+  expect(out).toBe('- a\n- \n');
+  expect(loadMarkdown(codec, out!)).not.toBeNull();
+});
+
+it('opens again with a quote that was left with no words', () => {
+  const { doc, source } = load('a\n\n> b\n');
+  const [first, quote] = blocksOf(doc);
+  const out = reconcile(codec, source, docOf([first!, quote!.copy(Fragment.from(paragraph('')))]));
+  expect(out).toBe('a\n\n>\n');
+  expect(typesOf(load(out!).doc.children)).toEqual(['paragraph', 'blockquote']);
+});
+
+describe('two lists side by side', () => {
+  const list = (type: string, item: string, ...texts: string[]) =>
+    codec.schema.nodes[type]!.create(
+      null,
+      texts.map((text) => codec.schema.nodes[item]!.create(null, paragraph(text))),
+    );
+  const bullets = (...texts: string[]) => list('bulletList', 'listItem', ...texts);
+  const tasks = (...texts: string[]) => list('taskList', 'taskItem', ...texts);
+  /** What is written, once it is known to open as the same blocks. */
+  const written = (text: string, blocks: (read: ProseMirrorNode[]) => ProseMirrorNode[]) => {
+    const { doc, source } = load(text);
+    const edited = blocks(blocksOf(doc));
+    const out = reconcile(codec, source, docOf(edited));
+    expect(typesOf(load(out!).doc.children)).toEqual(typesOf(edited));
+    return out;
+  };
+
+  it('stay two when tasks come behind bullets, or before them', () => {
+    expect(written('- one\n- two\n', ([one]) => [one!, tasks('call Ana')])).toBe(
+      '- one\n- two\n\n* [ ] call Ana\n',
+    );
+    expect(written('- [ ] one\n', ([one]) => [bullets('new'), one!])).toBe('* new\n\n- [ ] one\n');
+    expect(written('* one\n', ([one]) => [one!, tasks('new'), bullets('end')])).toBe(
+      '* one\n\n- [ ] new\n\n* end\n',
+    );
+    expect(
+      written('* one\n\nmiddle\n\n- end\n', ([one, , end]) => [one!, tasks('new'), end!]),
+    ).toBe('* one\n\n+ [ ] new\n\n- end\n');
+  });
+
+  it('stay two when what was between them is gone', () => {
+    expect(written('- one\n\nmiddle\n\n-   [ ] two\n', ([one, , two]) => [one!, two!])).toBe(
+      '- one\n\n* [ ] two\n',
+    );
+  });
+
+  it('stay two in an item and in a quote', () => {
+    const { bulletList, listItem, blockquote } = codec.schema.nodes;
+    const both = [paragraph('a'), bullets('b'), bullets('c')];
+    const inItem = bulletList!.create(null, listItem!.create(null, both));
+    expect(written('', () => [inItem])).toBe('- a\n  - b\n\n  * c\n');
+    expect(written('', () => [blockquote!.create(null, both)])).toBe('> a\n>\n> - b\n>\n> * c\n');
+  });
+
+  it('keep one marker where they are tasks apart in an item, which are one list to other readers', () => {
+    expect(typedBehind('a', '1. x\n\n   - [ ] a\n\n   - [ ] b\n\n   - [ ] c\n\n2. y\n')).toBe(
+      '1. x\n   - [ ] a!\n\n   - [ ] b\n\n   - [ ] c\n2. y\n',
+    );
+  });
+
+  it('stay two when one of them is edited', () => {
+    expect(typedBehind('c', '1. a\n2. b\n\n1) c\n')).toBe('1. a\n2. b\n\n1) c!\n');
+    expect(typedBehind('a', '1) a\n\n1. c\n')).toBe('1) a!\n\n1. c\n');
+    expect(typedBehind('b', '- a\n\n* b\n')).toBe('- a\n\n* b!\n');
+    expect(typedBehind('x', '- x\n  1. a\n\n  1) b\n')).toBe('- x!\n  1. a\n\n  1) b\n');
   });
 });
 
@@ -321,6 +449,23 @@ describe('one edited cell', () => {
       ];
     });
     expect(reconcile(codec, source, edited)).toBe('| a        |\n| -------- |\n| `x`<br>y |\n');
+  });
+
+  it.each([
+    ['nothing behind Enter', ['milk', ''], 'milk'],
+    ['nothing before it', ['', 'milk'], 'milk'],
+    ['a word behind two', ['milk', '', 'eggs'], 'milk<br><br>eggs'],
+    ['nothing at all', ['', ''], ''],
+  ])('is written with no line break at its edges: %s', (_name, texts, expected) => {
+    const { doc, source } = load('| a |\n| --- |\n| b |\n');
+    const cell = nodeOf('tableCell', ...texts.map(paragraph));
+    const out = reconcile(
+      codec,
+      source,
+      withRows(doc, ([head]) => [head!, nodeOf('tableRow', cell)]),
+    );
+    expect(out?.split('\n').at(-2)).toBe(`| ${expected.padEnd(3)} |`);
+    expect(loadMarkdown(codec, out!)).not.toBeNull();
   });
 
   it('may be in a row added under aligned columns', () => {
@@ -701,6 +846,11 @@ describe('the gate', () => {
     ],
     ['text past the last column of a table', '| a | b |\n| --- | --- |\n| 1 | 2 | 3 |\n'],
     ['the same in a list', '- x\n\n  a | b\n  --- | ---\n  1 \\| 2 | 3 | `4`\n'],
+    ['a sentence in a list with a number where a line starts', '- a (Dec 6,\n  2018) b.\n- c\n'],
+    ['the same with a blank line between the items', '- a (Dec 6,\n  2018) b.\n\n- c\n'],
+    ['the same in a task', '- [ ] a (Dec 6,\n  2018) b.\n- [ ] c\n'],
+    ['the same in a task with a blank line under it', '- [ ] a in\n  2018. b\n\n- [ ] c\n'],
+    ['the same in a list in a quote', '> - a (Dec 6,\n>   2018) b.\n> - c\n'],
   ])('refuses %s', (_name, text) => {
     expect(loadMarkdown(codec, text) === null).toBe(true);
   });
@@ -718,11 +868,23 @@ describe('the gate', () => {
     ['escaped pipes in a table', '| a | b |\n| --- | --- |\n| 1 \\| 2 | `3 \\| 4` |\n'],
     ['markdown between placeholders', 'a <config>*b*</config>\n'],
     ['an empty task', '- [ ] \n- [x] a\n'],
+    ['a sign behind an address that would end code', 'see \\`http://a.example` now\n'],
     ['an empty task ticked with a capital', '- [X] \n- [x] a\n'],
     ['code in a list that is a tab further in', '1. x\n\n\t```sh\n\tfoo\n\t```\n2. y\n'],
     ['code of its own with a tab on one line and spaces on another', '```\n\t}\n  }\n```\n'],
     ['blank lines of a list with a tab in them', '- x\n  \t\n- y\n'],
     ['the tabs of code in a quote', '> ```make\n> all:\n> \tcc a.c\n> ```\n'],
+    [
+      'a mark over the end of another',
+      '- **TH*EN*** <em>the drawer</em> [**a**](b.md) <strong>c</strong> d\n',
+    ],
+    ['an empty quote', 'a\n\n>\n\nb\n'],
+    ['an empty quote in a quote and in a list', '> >\n\n- >\n- b\n'],
+    ['a sentence in a quote with a number where a line starts', '> a (Dec 6,\n> 2018) b.\n'],
+    ['numbers from 5 in an item, under a blank line', '- a\n\n  5. b\n  6. c\n- d\n'],
+    ['the same with a tab on the blank line', '- a\n  \t\n  5. b\n  6. c\n- d\n'],
+    ['numbers from 5 under code in an item', '- a\n  ```\n  x\n  ```\n  5. b\n- c\n'],
+    ['numbers from 1 in an item, under its words', '- a\n  1. b\n- c\n'],
     ['marks in marks', '**a _b_ ~~c~~ [d](e.md "f")** ***g*** `h  i`\n'],
     ['every kind of break and entity', 'a  \nb\\\nc<br>d &copy; &#35; &amp; \\* <config>\n'],
     [

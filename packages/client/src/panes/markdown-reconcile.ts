@@ -26,6 +26,14 @@ export const MAX_BLOCKS = 5000;
 export const isTooBig = (text: string): boolean =>
   text.length > MAX_TEXT_BYTES || new Blob([text]).size > MAX_TEXT_BYTES;
 
+/** Where a block is written. */
+export interface Place {
+  /** The author's text of it: a tag that stands unescaped there stays one. */
+  raw?: string | undefined;
+  /** The markers of the lists beside it: with the same one they would be one list. */
+  taken?: string;
+}
+
 /** What this module needs of the markdown parser and serialiser (rich-markdown-schema.ts). */
 export interface MarkdownCodec {
   schema: Schema;
@@ -39,7 +47,7 @@ export interface MarkdownCodec {
   /** The top-level nodes of a text. */
   parse: (text: string) => readonly ProseMirrorNode[];
   /** One top-level node in canonical markdown, with no newline at either end. */
-  serialize: (node: ProseMirrorNode) => string;
+  serialize: (node: ProseMirrorNode, place?: Place) => string;
 }
 
 export interface MarkdownSource {
@@ -140,10 +148,22 @@ export function reconcile(
   // Markdown has no empty paragraph. The one Enter leaves while the owner thinks is not in the file.
   const blocks = doc.children.filter((node) => !isBlank(node));
   const kept = keptTexts(codec, source, blocks);
-  const texts = blocks.map((node, at) => kept[at] ?? codec.serialize(node));
+  const texts: string[] = [];
+  const markerAt = (at: number): string => markerOf(blocks[at], texts[at] ?? kept[at]);
+  blocks.forEach((node, at) => {
+    const raw = source.raws[indexOf(node) ?? -1];
+    const above = isOneList(source, blocks[at - 1], node) ? '' : markerAt(at - 1);
+    const below = isOneList(source, node, blocks[at + 1]) ? '' : markerAt(at + 1);
+    // Bullets and tasks under one marker are neither, and what was between these two is gone.
+    const isTaken = above !== '' && above === markerAt(at) && blocks[at - 1]?.type !== node.type;
+    if (isTaken) kept[at] = undefined;
+    texts.push(kept[at] ?? codec.serialize(node, { raw, taken: above + below }));
+  });
 
   const before = source.raws.length === 0 ? '' : (source.separators[0] ?? '');
-  const after = source.separators.at(-1) || (source.raws.length === 0 ? '\n' : '');
+  // The parser drops a space at the very end, and an empty item written there ends in one.
+  const isCut = kept.at(-1) === undefined && texts.at(-1)?.endsWith(' ');
+  const after = source.separators.at(-1) || (source.raws.length === 0 || isCut ? '\n' : '');
   if (blocks.length === 0) return source.raws.length === 0 ? (source.separators[0] ?? '') : after;
   const join = (between: (at: number) => string): string =>
     before + texts.map((text, at) => (at === 0 ? text : between(at) + text)).join('') + after;
@@ -288,6 +308,21 @@ function isUnchanged(
   return node.eq(original) || codec.serialize(node) === codec.serialize(original);
 }
 
+/** What tells a list from the one beside it. */
+const markerOf = (node: ProseMirrorNode | undefined, text = ''): string =>
+  (LISTS.has(node?.type.name ?? '') && /[-+*.)]/.exec(text)?.[0]) || '';
+
+/** Whether the author wrote the two under one marker: tasks and bullets of one list are two blocks. */
+function isOneList(
+  source: MarkdownSource,
+  above: ProseMirrorNode | undefined,
+  below: ProseMirrorNode | undefined,
+): boolean {
+  const at = above && indexOf(above);
+  if (typeof at !== 'number' || !below || indexOf(below) !== at + 1) return false;
+  return markerOf(above, source.raws[at]) === markerOf(below, source.raws[at + 1]);
+}
+
 /** The author's own spacing between two blocks that are still neighbours, a blank line otherwise. */
 function ownSeparator(
   source: MarkdownSource,
@@ -386,7 +421,10 @@ function tableShape(table: ProseMirrorNode): string {
 
 /** A cell is one line of source, and its paragraphs are written as line breaks in it. */
 const cellShape = (cell: ProseMirrorNode | undefined): string =>
-  (cell?.children ?? []).map(inlineShape).filter(Boolean).join(HARD);
+  (cell?.children ?? [])
+    .map(inlineShape)
+    .join(HARD)
+    .replace(/^\v+|\v+$/g, '');
 
 const isBlank = (node: ProseMirrorNode): boolean =>
   node.type.name === 'paragraph' && inlineShape(node) === '';

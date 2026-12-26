@@ -58,7 +58,8 @@ session, a desktop sidebar, Kitty images, and a markdown editor you type into as
 - **The desktop is denser.** Buttons, fields, tabs and menu items are 24px high (28px before). A phone
   keeps 36px.
 - **A markdown file that formatted editing would change opens in Edit** and says so: front matter (or
-  a rule on the first line with another one below), some HTML, link definitions, mixed line endings, or a very large file.
+  a rule on the first line with another one below), some HTML, link definitions, boxes in a
+  numbered list, table text past the last column, mixed line endings, or a very large file.
 - **A shell that cannot start says why.** The pane shows the error and keeps the tab and what it was
   running, so Reconnect can try again.
 - **A phone holds less for terminal images**: 2.4 megapixels an image and at most 30 MB a terminal.

@@ -1514,14 +1514,18 @@ are the source editor's and mean the same in both views. `EditorPane` therefore 
   forgotten how it was written (`*` or `-`, `__bold__`, blank lines, a table's widths), so writing the whole tree back
   would reformat a file on the first key. Every top-level block carries the index of the block it came from
   (`srcIndex`: an index and never the text, because `__same__` and `**same**` read alike), and only an edited block is
-  rewritten, whole, in one canonical style. Checked on 895 real documents: an untouched one saves byte-identical, and one edit in each block loses nothing else.
+  rewritten, whole, in one canonical style, with the fewest escapes that read back the same, a backslash before a tag
+  the owner typed (`<file>` would be hidden by every other reader), and another list marker beside a list that has the
+  first. One untouched block can change: when what stood between a bullet list and a task list with one marker is
+  deleted, the second is rewritten with another, or the two would be one list. Checked on 895 real documents: an untouched one saves byte-identical, and one edit in each block loses nothing else.
 - **A document a formatted edit could damage is not editable there.** Over 600 KB (the file's bytes, line ends and
   byte order mark included) or 5,000 blocks, front matter
   (`hasFrontMatter`: a `---` or `+++` on the first line, YAML directives above it included, with a second one or a
   `...` anywhere below; so a document that opens with a rule and has another one is refused too, because which of the
   two it is cannot be told for certain; an edit that brings such a pair to the top is written, and the view is
   read-only from then on),
-  HTML the schema has no place for, link definitions, mixed line endings, or any block that does not read back as
+  HTML the schema has no place for (`<strong>` and `<em>` pairs are read as bold and italic, because the library writes
+  them), link definitions, mixed line endings, or any block that does not read back as
   itself: the file opens in Edit, once, with the note "Formatted editing would change this file; edit it as source",
   and Read is the read-only viewer over the buffer. 249 of this repository's 258 documents pass (2026-12-25).
   **Passing means the block says what its source says, and nothing the schema dropped** (`keepsAll` in
@@ -1529,8 +1533,13 @@ are the source editor's and mean the same in both views. `EditorPane` therefore 
   compared with those of the block as it would be written, and a kind of token nobody has listed refuses it. The library
   drops what it does not know without a word: a fence indented past its list item and the boxes of `1. [ ]` were deleted
   by the first edit in the list. So these open as source too: boxes in a numbered list, a link with no text, table text
-  past the last column, a table right under a task's line, tabs in code under a list or right behind a quote's mark, a
-  list or quote line indented by a tab narrower than four columns, and a table one long cell would make huge.
+  past the last column, a table right under a task's line, tabs in code under a list or right behind a quote's mark, a wrapped line of an item that starts with
+  a number (`2018)`, which `marked` reads as a list), a plain bullet above a task in a
+  top-level list, an empty `- [ ]` with another item under it, a
+  list or quote line indented by a tab narrower than four columns, and a table one long cell would make huge. **Known limits:** code with tabs turned into a list is
+  written, and the file then opens as source; a tab in inline code in a list becomes spaces when that list is edited;
+  a loose list becomes tight; pasted plain text loses its indentation; the gate reads as `marked` does, and a
+  stricter reader can differ: pandoc takes the asterisks of a `*.js and **/*.js` written without backslashes for italics.
 - **Every write is read back first.** Blocks that are right alone can mean something else side by side. An edit
   that has no text which reads back as the document is NOT written: a line of its own under the header, beside a conflict or a save error, says "markdown cannot hold
   this edit; undo it or edit the file as source" (`onUnwritable`) and the buffer keeps its last good text. There is no fallback that writes the
